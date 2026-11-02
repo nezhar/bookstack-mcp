@@ -253,3 +253,16 @@ def test_edit_undone_by_bookstack_rewrites_needs_no_change() -> None:
     checks = checks_for_edits(page, after, edits, "html")
     assert checks.must_change is None
     assert verify(page, "html", checks).verified
+
+
+def test_full_replacement_must_equal_the_stored_text() -> None:
+    checks = Checks([], [], must_equal="Keep this.")
+    assert verify("Keep this.\n", "markdown", checks).verified
+    # The old text is still there: the replacement did not land.
+    assert not verify("Keep this. Delete this.", "markdown", checks).verified
+
+
+def test_full_html_replacement_detects_unchanged_attributes() -> None:
+    checks = Checks([], [], must_equal='<p><a href="new">Link</a></p><br/>')
+    assert verify('<p id="bkmrk-link"><a href="new">Link</a></p><br>', "html", checks).verified
+    assert not verify('<p id="bkmrk-link"><a href="old">Link</a></p><br>', "html", checks).verified
