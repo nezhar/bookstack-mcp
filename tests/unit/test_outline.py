@@ -85,6 +85,41 @@ def test_unclosed_markdown_comment_hides_the_rest() -> None:
     assert [h.text for h in build_outline("# A\n<!--\n# B\n", "markdown")] == ["A"]
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        "<pre>\n# Setup\n</pre>\n",
+        "<script>\n# Setup\n</script>\n",
+        "<div>\n# Setup\n</div>\n\n",
+        "<details><summary>More</summary>\n# Setup\n\n",
+        "<custom-box>\n# Setup\n\n",
+        "<?php\n# Setup\n?>\n",
+        "<![CDATA[\n# Setup\n]]>\n",
+    ],
+)
+def test_markdown_headings_inside_raw_html_blocks_are_ignored(block: str) -> None:
+    text = block + "# Setup\nBody\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", len(block))]
+
+
+def test_raw_html_block_closed_on_its_first_line() -> None:
+    text = "<pre>code</pre>\n# A\n<!-- note -->\n# B\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["A", "B"]
+
+
+def test_heading_after_the_blank_line_ending_an_html_block_counts() -> None:
+    text = "<div>\n\n# Inside the div, after a blank line\n\n</div>\n"
+    assert [h.text for h in build_outline(text, "markdown")] == [
+        "Inside the div, after a blank line"
+    ]
+
+
+def test_a_lone_inline_tag_does_not_interrupt_a_paragraph() -> None:
+    text = "Some text\n<span>\n# Heading\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Heading"]
+
+
 def test_comment_opener_inside_a_fence_is_code() -> None:
     text = "```\n<!--\n```\n# Real\n"
     assert [h.text for h in build_outline(text, "markdown")] == ["Real"]

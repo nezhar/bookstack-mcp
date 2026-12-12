@@ -40,8 +40,31 @@ _MD_NOT_PARAGRAPH = re.compile(r"^(?: {4}|\t| {0,3}(?:[-*+>|]|\d{1,9}[.)])(?:[ \
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
 _MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-# A line starting with "<!--" opens an HTML comment block that ends on the line holding "-->".
-_MD_COMMENT = re.compile(r"^ {0,3}<!--")
+# CommonMark's raw HTML blocks: what opens one, and what closes it (None: a blank line).
+# Their lines are HTML, never headings. The last kind cannot interrupt a paragraph.
+_MD_BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+    "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    "h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|"
+    "optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|"
+    "track|ul"
+)
+_MD_HTML_BLOCKS: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
+    (
+        re.compile(r" {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE),
+        re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE),
+    ),
+    (re.compile(r" {0,3}<!--"), re.compile(r"-->")),
+    (re.compile(r" {0,3}<\?"), re.compile(r"\?>")),
+    (re.compile(r" {0,3}<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r" {0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
+    (re.compile(rf" {{0,3}}</?(?:{_MD_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE), None),
+)
+_MD_HTML_TAG_LINE = re.compile(
+    r" {0,3}(?:<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t]+[A-Za-z_:][\w.:-]*(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"[ \t]*/?>|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
+)
 _HTML_HEADING = re.compile(r"<h([1-6])\b([^>]*)>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
 # Only \n (and \r\n) end a line; str.splitlines would also split on U+2028, \x0c and others.
 # An HTML comment: "<!-->" and "<!--->" close at once, an unclosed one runs to the end.
@@ -143,7 +166,8 @@ _RawHeading = tuple[int, str, str | None, int]
 def _markdown_headings(text: str) -> list[_RawHeading]:
     found: list[_RawHeading] = []
     fence: str | None = None
-    comment = False
+    # Inside a raw HTML block: the pattern that closes it, or None when a blank line does.
+    html_block: tuple[re.Pattern[str] | None] | None = None
     offset = 0
     # The previous line and its offset while it could be the text of a setext heading.
     paragraph: tuple[str, int] | None = None
@@ -152,13 +176,17 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
         fence_match = _MD_FENCE.match(stripped)
         candidate = paragraph
         paragraph = None
-        if comment:
-            comment = "-->" not in stripped
+        if html_block is not None:
+            closes = html_block[0]
+            if closes.search(stripped) if closes is not None else not stripped.strip():
+                html_block = None
         elif fence is None:
             if fence_match:
                 fence = fence_match.group(1)
-            elif _MD_COMMENT.match(stripped):
-                comment = "-->" not in stripped
+            elif opened := _html_block_start(stripped, after_paragraph=candidate is not None):
+                closes = opened[0]
+                if closes is None or not closes.search(stripped):
+                    html_block = opened
             elif heading := _MD_HEADING.match(stripped):
                 found.append((len(heading.group(1)), _heading_text(heading.group(2)), None, offset))
             elif candidate and (underline := _MD_SETEXT.match(stripped)):
@@ -177,6 +205,21 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
     return found
 
 
+def _html_block_start(line: str, *, after_paragraph: bool) -> tuple[re.Pattern[str] | None] | None:
+    """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``."""
+    for opens, closes in _MD_HTML_BLOCKS:
+        if opens.match(line):
+            return (closes,)
+    if not after_paragraph and _MD_HTML_TAG_LINE.match(line):
+        return (None,)
+    return None
+
+
+def mask_html_comments(text: str) -> str:
+    """``text`` with every HTML comment blanked out, newlines and offsets kept."""
+    return _HTML_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
 def _heading_text(source: str) -> str:
     """Markdown heading text: tags stripped and entities decoded, except inside code spans."""
     spans: list[str] = []
@@ -192,7 +235,7 @@ def _heading_text(source: str) -> str:
 def _html_headings(text: str) -> list[_RawHeading]:
     found: list[_RawHeading] = []
     # Blank out comments, keeping offsets, so a commented-out heading is not matched.
-    masked = _HTML_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    masked = mask_html_comments(text)
     for match in _HTML_HEADING.finditer(masked):
         id_match = _HTML_ID.search(match.group(2))
         anchor = next((g for g in id_match.groups() if g is not None), None) if id_match else None
