@@ -141,3 +141,12 @@ def test_after_heading_goes_below_a_setext_underline(underline: str) -> None:
 def test_section_end_of_empty_setext_section_stays_below_the_underline() -> None:
     out = insert("Intro\r\n=====\r\n", "x", "markdown", position="section_end", section="Intro")
     assert out == "Intro\r\n=====\n\nx\r\n"
+
+
+def test_after_heading_skips_a_commented_out_copy_of_the_heading() -> None:
+    html = "<!-- <h2>Setup</h2> -->\n<h2>Setup</h2>\n<p>Body</p>"
+    out = insert(html, "<p>x</p>", "html", position="after_heading", section="Setup")
+    assert out == "<!-- <h2>Setup</h2> -->\n<h2>Setup</h2>\n<p>x</p>\n<p>Body</p>"
+    md = "<!--\n## Setup\n-->\n## Setup\nBody\n"
+    out = insert(md, "x", "markdown", position="after_heading", section="Setup")
+    assert out == "<!--\n## Setup\n-->\n## Setup\n\nx\n\nBody\n"

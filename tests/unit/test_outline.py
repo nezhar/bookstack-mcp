@@ -69,6 +69,27 @@ def test_fence_with_trailing_text_does_not_close() -> None:
     assert [h.text for h in build_outline(text, "markdown")] == ["Out"]
 
 
+def test_markdown_headings_inside_comment_blocks_are_ignored() -> None:
+    text = "<!--\n## Setup\n-->\n## Setup\nBody\n<!-- # one line -->\n# End\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", 18), ("End", 52)]
+    assert text[outline[0].offset :].startswith("## Setup\nBody")
+
+
+def test_markdown_comment_block_ends_on_the_line_with_its_close() -> None:
+    text = "<!-- draft\n# Hidden\nstill hidden --> tail\n# Shown\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Shown"]
+
+
+def test_unclosed_markdown_comment_hides_the_rest() -> None:
+    assert [h.text for h in build_outline("# A\n<!--\n# B\n", "markdown")] == ["A"]
+
+
+def test_comment_opener_inside_a_fence_is_code() -> None:
+    text = "```\n<!--\n```\n# Real\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Real"]
+
+
 def test_markdown_heading_forms() -> None:
     text = "#NoSpace\n####### seven\n#\tTabbed  \n## Closed ##\n# C#\n# A &amp; <b>B</b>\r\n"
     outline = build_outline(text, "markdown")
@@ -110,6 +131,24 @@ def test_html_headings_with_nested_tags_entities_and_ids() -> None:
     assert intro.section_length == len(html) - intro.offset
     assert tom.length == deep.offset - tom.offset
     assert tom.section_length == nxt.offset - tom.offset
+
+
+def test_html_headings_inside_comments_are_ignored() -> None:
+    text = "<!-- <h2>Setup</h2> -->\n<h2>Setup</h2>\n<p>Body</p>"
+    outline = build_outline(text, "html")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", 24)]
+    assert outline[0].section_length == len(text) - 24
+
+
+def test_html_comment_forms() -> None:
+    text = (
+        "<h1>A<!-- note --></h1>"
+        "<!--><h2>B</h2>"
+        "<!---><h2>C</h2>"
+        "<!-- a\n<h2>Hidden</h2>\n--!><h2>D</h2>"
+        "<!-- unclosed <h2>Gone</h2>"
+    )
+    assert [h.text for h in build_outline(text, "html")] == ["A", "B", "C", "D"]
 
 
 def test_entities_are_not_double_decoded() -> None:
