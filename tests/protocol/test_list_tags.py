@@ -34,6 +34,17 @@ async def test_lists_names_by_usage(make_server: MakeServer, fake_bookstack: Fak
     assert content["total"] == 7
 
 
+async def test_name_contains_matches_wildcards_literally(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/tags/names", {"data": [], "total": 0})
+    async with Client(make_server(tools=[list_tags])) as mcp:
+        await mcp.call_tool("list_tags", {"name_contains": "team_owner 100%"})
+
+    params = dict(fake_bookstack.requests[0].url.params)
+    assert params["filter[name:like]"] == "%team\\_owner 100\\%%"
+
+
 async def test_lists_values_for_a_name(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:

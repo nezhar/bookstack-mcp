@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.client.http import list_params
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools.browse import escape_like
 
 
 class TagName(BaseModel):
@@ -98,7 +99,7 @@ async def list_tags(
             "Call list_tags(name=...) without name_contains to list all values of a tag."
         )
     if name is None:
-        filters = {"name:like": f"%{name_contains}%"} if name_contains else None
+        filters = {"name:like": f"%{escape_like(name_contains)}%"} if name_contains else None
         params = list_params(count=count, offset=offset, sort="-usages", filters=filters)
         rows, total = _rows(await deps.client.get_json("/tags/names", params))
         names = [
