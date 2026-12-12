@@ -33,6 +33,8 @@ from bookstack_mcp.editing.source import SourceField
 Position = Literal["end", "section_end", "after_heading"]
 
 _HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>|<!--")
+# An ATX heading line; any other heading in the outline is a setext one, underlined below.
+_MD_ATX = re.compile(r" {0,3}#")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*\r?\n[ \t]*\r?\n")
 _LINE_BREAK = re.compile(r"^\r?\n")
@@ -116,15 +118,26 @@ def plain_text_to_html(content: str) -> str:
 
 
 def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
-    """Offset just past the heading: end of its line (before the newline), or ``</hN>``."""
+    """Offset just past the heading: end of its last line (before the newline), or ``</hN>``.
+
+    A setext heading's last line is its underline, the line after its text.
+    """
     if field == "markdown":
-        newline = text.find("\n", heading.offset)
-        end = len(text) if newline == -1 else newline
-        return end - 1 if end > heading.offset and text[end - 1] == "\r" else end
+        end = _line_end(text, heading.offset)
+        if not _MD_ATX.match(text, heading.offset) and end < len(text):
+            end = _line_end(text, text.index("\n", end) + 1)
+        return end
     closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(text, heading.offset)
     # The outline only lists headings whose closing tag exists.
     assert closing is not None  # noqa: S101
     return closing.end()
+
+
+def _line_end(text: str, start: int) -> int:
+    """End of the line holding ``start``, before its ``\\n`` or ``\\r\\n``."""
+    newline = text.find("\n", start)
+    end = len(text) if newline == -1 else newline
+    return end - 1 if end > start and text[end - 1] == "\r" else end
 
 
 def _back_over_space(text: str, start: int, end: int) -> int:

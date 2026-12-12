@@ -2,6 +2,7 @@ import pytest
 
 from bookstack_mcp.editing.append import insert, plain_text_to_html, prepare_content
 from bookstack_mcp.editing.errors import InvalidArgument, SectionNotFound
+from bookstack_mcp.editing.outline import build_outline
 
 MD = """\
 # Title
@@ -127,3 +128,16 @@ def test_unknown_section() -> None:
 def test_invalid_arguments(content: str, position: str, section: str | None) -> None:
     with pytest.raises(InvalidArgument):
         insert(MD, content, "markdown", position=position, section=section)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("underline", ["=====", "-----"])
+def test_after_heading_goes_below_a_setext_underline(underline: str) -> None:
+    text = f"Intro\n{underline}\n\nBody text.\n"
+    out = insert(text, "New para", "markdown", position="after_heading", section="Intro")
+    assert out == f"Intro\n{underline}\n\nNew para\n\nBody text.\n"
+    assert [h.text for h in build_outline(out, "markdown")] == ["Intro"]
+
+
+def test_section_end_of_empty_setext_section_stays_below_the_underline() -> None:
+    out = insert("Intro\r\n=====\r\n", "x", "markdown", position="section_end", section="Intro")
+    assert out == "Intro\r\n=====\n\nx\r\n"
