@@ -182,3 +182,29 @@ def test_markup_compare_undoes_bookstack_rewrites() -> None:
     sent = "<p>caf&eacute; <br/> <a href='x'>l</a></p><hr/>"
     stored = '<p id="bkmrk-caf">café <br> <a href="x">l</a></p><hr id="bkmrk-">'
     assert contains(stored, sent, "html")
+
+
+def test_insert_of_text_already_on_the_page_needs_a_new_copy() -> None:
+    before = "Status\n\n- Deployed\n"
+    checks = checks_for_insert("- Deployed", "markdown", before=before)
+    assert not verify(before, "markdown", checks).verified
+    assert verify(insert(before, "- Deployed", "markdown"), "markdown", checks).verified
+
+
+def test_insert_of_html_text_already_on_the_page_needs_a_new_copy() -> None:
+    before = '<p id="bkmrk-done">Done</p>'
+    checks = checks_for_insert("Done", "html", before=before)
+    assert not verify(before, "html", checks).verified
+    stored = insert(before, "Done", "html").replace("<p>", '<p id="bkmrk-done-1">')
+    assert verify(stored, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [("- a\n- b", "- a\n  - b"), ("Intro text\n| a", "Intro text\n\n| a")]
+)
+def test_whitespace_only_markdown_edit_is_checked_exactly(old: str, new: str) -> None:
+    edits = [Edit(old, new)]
+    after = apply_edits(old, edits).text
+    checks = checks_for_edits(old, after, edits, "markdown")
+    assert not verify(old, "markdown", checks).verified
+    assert verify(after, "markdown", checks).verified

@@ -28,6 +28,7 @@ comparison is on normalised text, not bytes. Fragments carrying markup are compa
 the markup itself, with BookStack's rewrites undone on both sides.
 """
 
+import dataclasses
 import html
 import re
 from collections.abc import Sequence
@@ -52,20 +53,35 @@ class Removed:
     """A fragment that may occur at most ``remaining`` times in the stored text.
 
     Occurrences are counted on normalised text, or with ``raw`` on the raw text with
-    whitespace collapsed (for markup-only changes, whose normalised text is unchanged).
+    whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
+    or with ``exact`` on the raw text as it is (for whitespace-only markdown changes).
     """
 
     fragment: str
     remaining: int = 0
     raw: bool = False
+    exact: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Added:
+    """A fragment that must occur at least ``at_least`` times in the stored text."""
+
+    fragment: str
+    at_least: int
 
 
 @dataclass(frozen=True, slots=True)
 class Checks:
-    """Fragments that must appear in the stored text, and removed fragments that must not."""
+    """Fragments that must appear in the stored text, and removed fragments that must not.
+
+    ``must_grow`` is for inserted text that may already be on the page: the stored text
+    must hold more copies of it than before the write.
+    """
 
     must_contain: list[str]
     must_not_contain: list[Removed]
+    must_grow: list[Added] = dataclasses.field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +130,8 @@ def checks_for_edits(
     Occurrences are counted on normalised text, except when the old text's
     normalised form is empty or contained in the new one's (a markup-only change
     such as a link's ``href`` or ``<b>`` to ``<em>``): those are counted on the raw
-    text, which still shows whether the write stuck.
+    text, which still shows whether the write stuck. A markdown edit that changes only
+    whitespace (nesting a list item, a blank line before a table) is counted exactly.
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_not_contain: list[Removed] = []
@@ -122,30 +139,47 @@ def checks_for_edits(
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
         old_text = normalise(e.old_string, field)
+        exact = (
+            field == "markdown"
+            and e.old_string != e.new_string
+            and _collapse(e.old_string) == _collapse(e.new_string) != ""
+        )
         removed = Removed(
-            e.old_string, raw=not old_text or old_text in normalise(e.new_string, field)
+            e.old_string,
+            raw=not old_text or old_text in normalise(e.new_string, field),
+            exact=exact,
         )
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
-            must_not_contain.append(Removed(removed.fragment, left, removed.raw))
+            must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
     return Checks(must_contain, must_not_contain)
 
 
-def checks_for_insert(content: str, field: SourceField) -> Checks:
-    """Build the checks for an insert: the content, as ``insert`` wrote it, must be stored."""
-    return Checks([prepare_content(content, field)], [])
+def checks_for_insert(content: str, field: SourceField, before: str | None = None) -> Checks:
+    """Build the checks for an insert: the content, as ``insert`` wrote it, must be stored.
+
+    With ``before``, the page before the insert, the stored page must instead hold one more
+    copy of the content than ``before`` did, so text already on the page proves nothing.
+    """
+    prepared = prepare_content(content, field)
+    if before is None:
+        return Checks([prepared], [])
+    return Checks([], [], [Added(prepared, _occurrences(before, prepared, field) + 1)])
 
 
 def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     """Run ``checks`` against the source read back after the write. Never raises."""
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
-    failures = missing + present
+    short = sum(1 for a in checks.must_grow if _occurrences(stored, a.fragment, field) < a.at_least)
+    failures = missing + present + short
     return Verification(failures == 0, failures)
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
-    """Count ``removed.fragment`` in ``text`` on normalised or whitespace-collapsed raw text."""
+    """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact raw text."""
+    if removed.exact:
+        return text.count(removed.fragment)
     if not removed.raw:
         return normalise(text, field).count(normalise(removed.fragment, field))
     needle = _collapse(removed.fragment)
@@ -154,6 +188,20 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
     if field == "html":
         return _markup(text).count(_markup(removed.fragment))
     return _collapse(text).count(needle)
+
+
+def _occurrences(text: str, fragment: str, field: SourceField) -> int:
+    """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
+    if field == "html" and (_TAG.search(fragment) or not normalise(fragment, field)):
+        haystack, needle = _markup(text), _markup(fragment)
+    else:
+        haystack, needle = normalise(text, field), normalise(fragment, field)
+    if not needle:
+        return 0
+    count, at = 0, haystack.find(needle)
+    while at != -1:
+        count, at = count + 1, haystack.find(needle, at + 1)
+    return count
 
 
 def _collapse(text: str) -> str:
