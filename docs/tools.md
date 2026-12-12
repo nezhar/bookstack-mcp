@@ -205,8 +205,10 @@ Search pages, chapters, books and shelves. Give at most one of book_id, chapter_
 Query syntax:
 - Plain words match any of them (OR), best matches first; they cannot be excluded.
 - "exact phrase" must appear in the name or content; -"phrase" excludes it.
-- Tags: [name] or [name=value], with operators =, !=, &lt;, &gt;, &lt;=, &gt;= and like,
-  e.g. [status=draft] or [review like 2026%]; -[status=draft] excludes.
+- Tags: [name] or [name=value], with operators =, !=, &lt;, &gt;, &lt;=, &gt;= and like
+  (% is the wildcard), e.g. [status=draft] or [reviewlike2026%]. No spaces around
+  the operator: BookStack keeps them as part of the name and value, and the tag
+  then matches nothing. -[status=draft] excludes.
 - Filters in braces: {type:page|chapter}, {in_name:term}, {in_body:term},
   {created_by:me}, {updated_by:me}, {owned_by:me}, {created_after:2026-10-01},
   {updated_before:2026-01-01}, {is_template}, {is_restricted}, {viewed_by_me},
