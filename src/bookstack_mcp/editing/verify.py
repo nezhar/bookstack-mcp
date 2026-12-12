@@ -224,9 +224,15 @@ def _occurrences(text: str, fragment: str, field: SourceField) -> int:
 
 
 def _equal(stored: str, sent: str, field: SourceField) -> bool:
+    """Whether the stored text is the text sent, allowing for BookStack's save-time changes.
+
+    BookStack trims leading and trailing whitespace from every request field (Laravel's
+    TrimStrings) and keeps markdown otherwise as sent, so markdown is compared exactly inside:
+    indentation, blank lines and hard line breaks carry meaning there.
+    """
     if field == "html":
         return _markup(stored) == _markup(sent)
-    return _collapse(stored) == _collapse(sent)
+    return stored.strip() == sent.strip()
 
 
 def _collapse(text: str) -> str:
