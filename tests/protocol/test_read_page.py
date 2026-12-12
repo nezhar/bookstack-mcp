@@ -149,6 +149,28 @@ async def test_section_of_html_markdown_view(make_server: MakeServer, pages: Any
     assert out["content"] == "## Usage\n\n{{@7#bkmrk-x}}\n"
 
 
+async def test_html_section_named_as_the_outline_lists_it(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack
+) -> None:
+    raw_html = (
+        "<h2>Install <strong>the tool</strong></h2>\n<p>Run it.</p>\n<h2>Usage</h2>\n<p>Use.</p>"
+    )
+    export = "# Tool page\n\n## Install **the tool**\n\nRun it.\n\n## Usage\n\nUse.\n"
+    fake_bookstack.add(
+        "GET", "/api/pages/5", page(5, name="Tool page", editor="wysiwyg", raw_html=raw_html)
+    )
+    fake_bookstack.add_text("GET", "/api/pages/5/export/markdown", export)
+    server = make_server(tools=[read_page])
+    outline = await call(server, page_id=5, format="outline")
+    name = outline["outline"][0]["text"]
+    assert name == "Install the tool"
+    for args in ({}, {"format": "source"}, {"grep": "Run"}):
+        out = await call(server, page_id=5, section=name, **args)
+        assert out["section"] == "Install the tool"
+    out = await call(server, page_id=5, section=name)
+    assert out["content"] == "## Install **the tool**\n\nRun it.\n\n"
+
+
 async def test_section_of_outline(make_server: MakeServer, pages: Any) -> None:
     out = await call(make_server(tools=[read_page]), page_id=1, format="outline", section="Setup")
     assert [h["text"] for h in out["outline"]] == ["Setup", "Linux"]

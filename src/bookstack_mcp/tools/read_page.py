@@ -10,10 +10,11 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.content.markdown_view import strip_export_title
+from bookstack_mcp.editing.errors import SectionNotFound
 from bookstack_mcp.editing.grep import CONTEXT_MAX, CONTEXT_MIN, MAX_MATCHES_MAX, MAX_MATCHES_MIN
 from bookstack_mcp.editing.grep import grep as grep_text
 from bookstack_mcp.editing.outline import Heading, build_outline, find_section
-from bookstack_mcp.editing.source import SourceField, select_source
+from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 MAX_CHARS_LIMIT = 100_000
@@ -163,10 +164,13 @@ async def read_page(
         notes.append(HTML_ANCHOR_NOTE)
 
     heading: Heading | None = None
+    section_name: str | None = None
     base = 0
-    outline = build_outline(text, field)
+    # Only a section or an outline needs the headings; building them costs time on long pages.
+    outline = build_outline(text, field) if section is not None or format == "outline" else []
     if section is not None:
-        heading = find_section(outline, section)
+        exported = source if field != source.field else None
+        heading, section_name = _find_section(outline, section, exported)
         base = heading.offset
         text = text[base : base + heading.section_length]
 
@@ -219,7 +223,7 @@ async def read_page(
         updated_at=str(page.get("updated_at") or ""),
         revision_count=int(page.get("revision_count") or 0),
         format=format,
-        section=heading.text if heading else None,
+        section=section_name,
         content=content,
         outline=outline_out,
         grep=grep_out,
@@ -230,6 +234,29 @@ async def read_page(
         truncated=truncated,
         notes=notes,
     )
+
+
+def _find_section(
+    outline: Sequence[Heading], section: str, exported_from: PageSource | None
+) -> tuple[Heading, str]:
+    """The heading for ``section`` in ``outline``, and the heading text to report.
+
+    For an HTML page read through its markdown export, ``section`` is matched against the
+    stored HTML's headings, as format="outline" lists them ("Install the tool", not the
+    export's "Install **the tool**"), and the export's heading at the same position is used.
+    """
+    if exported_from is not None:
+        stored = build_outline(exported_from.text, exported_from.field)
+        try:
+            wanted = find_section(stored, section)
+        except SectionNotFound:
+            pass
+        else:
+            if len(stored) == len(outline):
+                index = next(i for i, h in enumerate(stored) if h is wanted)
+                return outline[index], wanted.text
+    heading = find_section(outline, section)
+    return heading, heading.text
 
 
 def _outline_out(outline: Sequence[Heading], within: Heading | None) -> list[OutlineHeading]:
