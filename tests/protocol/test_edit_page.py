@@ -264,6 +264,23 @@ async def test_missing_anchor_shows_the_near_miss(
     assert "'Hello\\n   world'" in result.content[0].text
 
 
+async def test_near_miss_text_stays_out_of_the_logs(
+    make_server: MakeServer, fake_bookstack: PageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    fake_bookstack.page(8, raw_html="<p>salary of Ann:\n   91k</p>")
+    result = await call(
+        make_server(tools=[edit_page]),
+        page_id=8,
+        edits=[{"old_string": "salary of Ann: 91k", "new_string": "Hi"}],
+    )
+    assert result.is_error
+    assert "91k" in result.content[0].text  # the caller sees the near miss
+    assert caplog.records
+    for record in caplog.records:
+        assert "91k" not in record.getMessage() + repr(record.__dict__)
+
+
 async def test_shrink_is_refused_with_both_sizes(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:
