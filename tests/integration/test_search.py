@@ -94,6 +94,18 @@ async def test_tag_filter_finds_the_tagged_page(
     assert "<" not in hit["preview"]
 
 
+async def test_like_tag_operator_needs_no_spaces(
+    bookstack: BookStackInstance, corpus: Corpus
+) -> None:
+    # The description's example: BookStack keeps spaces around the operator as part of the
+    # tag name and value, so only the spaceless form matches.
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        spaceless = await _search(mcp, query=f"{corpus.word} [statuslikedra%]")
+        spaced = await _search(mcp, query=f"{corpus.word} [status like dra%]")
+    assert [r["id"] for r in spaceless["results"]] == [corpus.draft_id]
+    assert spaced["results"] == []
+
+
 async def test_type_filter_and_word(bookstack: BookStackInstance, corpus: Corpus) -> None:
     async with _mcp(bookstack, bookstack.admin) as mcp:
         # Plain words are OR'ed in BookStack and can't be negated; a phrase can.
