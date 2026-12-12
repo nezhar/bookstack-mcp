@@ -80,12 +80,16 @@ class Checks:
 
     ``must_change`` is the page as it was before a write that changes it: a stored text
     identical to it means the write did not land, whatever the fragments say.
+
+    ``must_equal`` is for a full replacement: the stored text must be that text, allowing
+    for BookStack's rewrites (whitespace, and for HTML ids, ``/>`` endings and quoting).
     """
 
     must_contain: list[str]
     must_not_contain: list[Removed]
     must_grow: list[Added] = dataclasses.field(default_factory=list)
     must_change: str | None = None
+    must_equal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,9 +188,10 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
     short = sum(1 for a in checks.must_grow if _occurrences(stored, a.fragment, field) < a.at_least)
-    failures = missing + present + short
+    differs = checks.must_equal is not None and not _equal(stored, checks.must_equal, field)
+    failures = missing + present + short + int(differs)
     if failures == 0 and stored == checks.must_change:
-        failures = 1  # every fragment check passed, but the page is as it was
+        failures = 1  # every other check passed, but the page is as it was
     return Verification(failures == 0, failures)
 
 
@@ -216,6 +221,18 @@ def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     while at != -1:
         count, at = count + 1, haystack.find(needle, at + 1)
     return count
+
+
+def _equal(stored: str, sent: str, field: SourceField) -> bool:
+    """Whether the stored text is the text sent, allowing for BookStack's save-time changes.
+
+    BookStack trims leading and trailing whitespace from every request field (Laravel's
+    TrimStrings) and keeps markdown otherwise as sent, so markdown is compared exactly inside:
+    indentation, blank lines and hard line breaks carry meaning there.
+    """
+    if field == "html":
+        return _markup(stored) == _markup(sent)
+    return stored.strip() == sent.strip()
 
 
 def _collapse(text: str) -> str:
