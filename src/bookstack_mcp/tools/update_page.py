@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
@@ -9,6 +10,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.editing.errors import PageStale
 from bookstack_mcp.editing.guards import check_stale
@@ -16,7 +18,12 @@ from bookstack_mcp.editing.source import PageSource, SourceField
 from bookstack_mcp.editing.verify import Checks
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_page import TagInput
-from bookstack_mcp.tools.page_write import PageChange, PageWriteResult, write_page
+from bookstack_mcp.tools.page_write import (
+    PageChange,
+    PageWriteResult,
+    reread_failed_note,
+    write_page,
+)
 
 DEFAULT_CHANGELOG = "Updated via bookstack-mcp"
 
@@ -47,7 +54,10 @@ class UpdatedPage(BaseModel):
     dry_run: bool
     written: bool
     verified: bool | None = Field(
-        description="Whether the re-read page holds every change; null when nothing was written."
+        description=(
+            "Whether the re-read page holds every change; null when nothing was written or the "
+            "page could not be read back."
+        )
     )
     updated_at: str | None = Field(description="Pass as expected_updated_at to later edits.")
     revision_count: int | None
@@ -198,13 +208,18 @@ async def update_page(
         if dry_run:
             return _result(page_id, deps, changed, content, None, None, notes, content=content)
         stored: Mapping[str, Any] | None = None
-        verified = bool(content.verified)
-        if set(meta) - {"name"}:
-            stored = await deps.client.get_json(f"/pages/{page_id}")
-            mismatches = _check_metadata(stored, meta)
-            notes += mismatches
-            verified = verified and not mismatches
-        elif name is not None and content.name.strip() != name.strip():
+        verified = content.verified  # None when the write's re-read failed
+        if verified is not None and set(meta) - {"name"}:
+            try:
+                stored = await deps.client.get_json(f"/pages/{page_id}")
+            except BookStackError as exc:
+                notes.append(reread_failed_note(exc))
+                verified = None
+            else:
+                mismatches = _check_metadata(stored, meta)
+                notes += mismatches
+                verified = verified and not mismatches
+        elif verified is not None and name is not None and content.name.strip() != name.strip():
             notes.append(f"name: sent {name!r}, but the page is named {content.name!r}.")
             verified = False
         return _result(
@@ -217,34 +232,43 @@ async def update_page(
             notes,
             content=content,
             meta=meta,
+            written=True,
         )
 
-    page: Mapping[str, Any] | None = None
-    if expected_updated_at is not None or dry_run:
-        page = await deps.client.get_json(f"/pages/{page_id}")
+    # The same per-page lock as write_page: a guarded update sees an earlier one's write.
+    async with deps.page_locks(page_id):
+        page: Mapping[str, Any] | None = None
+        if expected_updated_at is not None or dry_run:
+            page = await deps.client.get_json(f"/pages/{page_id}")
+            try:
+                check_stale(str(page.get("updated_at")), expected_updated_at)
+            except PageStale as exc:
+                raise ToolError(
+                    f"Page {page_id} changed since it was read: its updated_at is "
+                    f"{exc.page_updated_at}, but expected_updated_at was "
+                    f"{exc.expected_updated_at}. Read the page again and decide whether the "
+                    "update still applies.",
+                    log_level=logging.WARNING,
+                ) from exc
+        if page is not None and dry_run:
+            notes.append("Dry run: nothing was written.")
+            return _result(page_id, deps, changed, page, None, None, notes)
+
+        body = dict(meta)
+        if deps.features.changelog:
+            body["changelog"] = changelog
+        else:
+            notes.append(
+                f"changelog not sent: BookStack {deps.system.version} does not accept it "
+                "(needs 26.09 or later)."
+            )
+        await deps.client.put_json(f"/pages/{page_id}", body)
         try:
-            check_stale(str(page.get("updated_at")), expected_updated_at)
-        except PageStale as exc:
-            raise ToolError(
-                f"Page {page_id} changed since it was read: its updated_at is "
-                f"{exc.page_updated_at}, but expected_updated_at was "
-                f"{exc.expected_updated_at}. Read the page again and decide whether the "
-                "update still applies."
-            ) from exc
-    if page is not None and dry_run:
-        notes.append("Dry run: nothing was written.")
-        return _result(page_id, deps, changed, page, None, None, notes)
-
-    body = dict(meta)
-    if deps.features.changelog:
-        body["changelog"] = changelog
-    else:
-        notes.append(
-            f"changelog not sent: BookStack {deps.system.version} does not accept it "
-            "(needs 26.09 or later)."
-        )
-    await deps.client.put_json(f"/pages/{page_id}", body)
-    stored = await deps.client.get_json(f"/pages/{page_id}")
+            stored = await deps.client.get_json(f"/pages/{page_id}")
+        except BookStackError as exc:
+            notes.append(reread_failed_note(exc))
+            sent = {"name": meta.get("name", (page or {}).get("name", ""))}
+            return _result(page_id, deps, changed, sent, None, None, notes, written=True)
     mismatches = _check_metadata(stored, meta)
     notes += mismatches
     return _result(page_id, deps, changed, stored, stored, not mismatches, notes, meta=meta)
@@ -261,8 +285,12 @@ def _result(
     *,
     content: PageWriteResult | None = None,
     meta: Mapping[str, Any] | None = None,
+    written: bool | None = None,
 ) -> UpdatedPage:
-    """Build the result from the latest page (or write result) and the re-read page."""
+    """Build the result from the latest page (or write result) and the re-read page.
+
+    `written` defaults to "verified is not None"; pass it when a write was not verified.
+    """
     if isinstance(source, PageWriteResult):
         name, updated_at, revisions = source.name, source.updated_at, source.revision_count
     else:
@@ -281,7 +309,8 @@ def _result(
                 TagInput(name=str(t.get("name", "")), value=str(t.get("value") or ""))
                 for t in stored.get("tags") or []
             ]
-    written = verified is not None  # verified is None exactly on a dry run
+    if written is None:
+        written = verified is not None
     return UpdatedPage(
         page_id=page_id,
         name=name,

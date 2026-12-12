@@ -6,6 +6,7 @@ proven by tests/integration/test_update_page.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -14,9 +15,11 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import MakeServer
+from .conftest import BASE_URL, MakeServer, make_settings, system_info
 from .test_edit_page import LATER, UPDATED, PageStore
 
 
@@ -184,6 +187,68 @@ async def test_stale_page_is_refused(
     assert result.is_error
     assert LATER in result.content[0].text and UPDATED in result.content[0].text
     assert fake_bookstack.puts == []
+
+
+async def test_parallel_renames_with_the_same_read_refuse_the_second() -> None:
+    store = MetaPageStore()
+    add_page(store, 7, markdown="text")
+
+    async def slow(request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(0.01)
+        return store.handler(request)
+
+    async with BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(slow)
+    ) as client:
+        server = build_server(make_settings(), client, system_info(), tools=[update_page])
+        async with Client(server) as mcp:
+            results = await asyncio.gather(
+                *(
+                    mcp.call_tool(
+                        "update_page",
+                        {"page_id": 7, "name": name, "expected_updated_at": UPDATED},
+                        raise_on_error=False,
+                    )
+                    for name in ("First", "Second")
+                )
+            )
+    assert sorted(r.is_error for r in results) == [False, True]
+    [refused] = [r for r in results if r.is_error]
+    assert "changed since it was read" in refused.content[0].text
+    assert len(store.puts) == 1
+    assert [r.method for r in store.requests] == ["GET", "PUT", "GET", "GET"]
+
+
+async def test_failed_re_read_after_a_rename_reports_the_write(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, markdown="text")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(make_server(tools=[update_page]), page_id=7, name="New name")
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["written"], data["verified"], data["dry_run"]) == (True, None, False)
+    assert data["name"] == "New name"
+    assert (data["updated_at"], data["revision_count"]) == (None, None)
+    assert any("Read the page before retrying" in note for note in data["notes"])
+
+
+async def test_failed_re_read_after_a_content_update_reports_the_write(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(
+        make_server(tools=[update_page]),
+        page_id=7,
+        markdown="New body.",
+        tags=[{"name": "status", "value": "done"}],
+    )
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["written"], data["verified"], data["dry_run"]) == (True, None, False)
+    assert any("Read the page before retrying" in note for note in data["notes"])
+    assert len(fake_bookstack.puts) == 1
 
 
 @pytest.mark.parametrize(

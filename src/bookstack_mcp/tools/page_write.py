@@ -34,6 +34,7 @@ __all__ = [
     "Compute",
     "PageChange",
     "PageWriteResult",
+    "reread_failed_note",
     "write_page",
 ]
 
@@ -93,6 +94,15 @@ class PageWriteResult(BaseModel):
     updated_at: str | None = Field(description="The page's updated_at after the write.")
     revision_count: int | None = Field(description="The page's revision count after the write.")
     notes: list[str] = Field(default_factory=list)
+
+
+def reread_failed_note(exc: BookStackError) -> str:
+    """The note for a write whose re-read failed: it most likely landed, so don't repeat it."""
+    return (
+        f"The page was written, but reading it back to verify failed ({exc}). Read the page "
+        "before retrying: the change is most likely stored, and repeating it could apply it "
+        "twice."
+    )
 
 
 async def write_page(
@@ -179,11 +189,7 @@ async def write_page(
         try:
             stored_page = await deps.client.get_json(f"/pages/{page_id}")
         except BookStackError as exc:
-            notes.append(
-                f"The page was written, but reading it back to verify failed ({exc}). Read "
-                "the page before retrying: the change is most likely stored, and repeating "
-                "it could apply it twice."
-            )
+            notes.append(reread_failed_note(exc))
             return result.model_copy(
                 update={"written": True, "updated_at": None, "revision_count": None, "notes": notes}
             )
