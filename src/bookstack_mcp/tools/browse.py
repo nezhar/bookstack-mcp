@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Annotated, Any, Literal
 
 from fastmcp.exceptions import ToolError
@@ -133,7 +134,10 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
         "chapters and pages."
     ]
     if offset + count < max(shelves.total, books.total):
-        next_steps.append(f"More results: call browse with offset={offset + count}.")
+        args = f"offset={offset + count}, count={count}"
+        if name_contains:
+            args += f", name_contains={json.dumps(name_contains, ensure_ascii=False)}"
+        next_steps.append(f"More results: call browse with {args}.")
     return BrowseResult(
         level="library",
         shelves=BrowseListing(

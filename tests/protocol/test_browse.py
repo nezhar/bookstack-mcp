@@ -72,8 +72,22 @@ async def test_library_says_how_to_page_on(
         "GET", "/api/books", {"data": [{"id": 1, "name": "A", "slug": "a"}], "total": 5}
     )
     result = await _call(make_server, {"count": 1})
-    assert "offset=1" in result.structured_content["next"]
+    assert "offset=1, count=1." in result.structured_content["next"]
+    assert "name_contains" not in result.structured_content["next"]
     assert "filter[name:like]" not in fake_bookstack.requests[0].url.params
+
+
+async def test_library_paging_hint_keeps_the_name_filter(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add(
+        "GET", "/api/shelves", {"data": [{"id": 1, "name": "Ops", "slug": "ops"}], "total": 4}
+    )
+    fake_bookstack.add("GET", "/api/books", {"data": [], "total": 0})
+    result = await _call(make_server, {"name_contains": 'ops "1"', "count": 1})
+    assert result.structured_content["next"].endswith(
+        'More results: call browse with offset=1, count=1, name_contains="ops \\"1\\"".'
+    )
 
 
 async def test_shelf_lists_its_books(
