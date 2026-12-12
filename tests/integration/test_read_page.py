@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
@@ -12,9 +13,9 @@ from fastmcp import Client
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.read_page import HTML_ANCHOR_NOTE, read_page
+from bookstack_mcp.tools.read_page import EXPORT_DENIED_NOTE, HTML_ANCHOR_NOTE, read_page
 
-from .conftest import BookStackInstance, _expect, api
+from .conftest import BookStackInstance, Credentials, _expect, api
 
 pytestmark = pytest.mark.integration
 
@@ -27,19 +28,24 @@ HTML = (
 )
 
 
-@pytest.fixture
-async def mcp(bookstack: BookStackInstance) -> AsyncIterator[Client[Any]]:
-    admin = bookstack.admin
-    async with BookStackClient(bookstack.base_url, admin.token_id, admin.token_secret) as client:
+@asynccontextmanager
+async def _mcp(bookstack: BookStackInstance, creds: Credentials) -> AsyncIterator[Client[Any]]:
+    async with BookStackClient(bookstack.base_url, creds.token_id, creds.token_secret) as client:
         settings = Settings(
             url=bookstack.base_url,
-            token_id=admin.token_id,
-            token_secret=admin.token_secret,
+            token_id=creds.token_id,
+            token_secret=creds.token_secret,
             _env_file=None,
         )
         server = build_server(settings, client, await client.system(), tools=[read_page])
         async with Client(server) as mcp_client:
             yield mcp_client
+
+
+@pytest.fixture
+async def mcp(bookstack: BookStackInstance) -> AsyncIterator[Client[Any]]:
+    async with _mcp(bookstack, bookstack.admin) as mcp_client:
+        yield mcp_client
 
 
 def create_page(admin_client: httpx2.Client, book_id: int, **fields: Any) -> dict[str, Any]:
@@ -81,6 +87,21 @@ async def test_html_page_markdown_view(
     assert "## Setup" in out["content"]
     assert "**the tool**" in out["content"]
     assert HTML_ANCHOR_NOTE in out["notes"]
+
+
+async def test_html_page_without_export_permission_reads_the_source(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The viewer role can see pages but has no "Export content" permission.
+    page = create_page(admin_client, sandbox_book, name="HTML page", html=HTML)
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)
+
+    async with _mcp(bookstack, bookstack.viewer) as viewer:
+        out = await read(viewer, page_id=page["id"])
+
+    assert out["source_field"] == "html"
+    assert out["content"] == stored["raw_html"]
+    assert out["notes"] == [EXPORT_DENIED_NOTE]
 
 
 async def test_outline_offsets_point_at_headings(

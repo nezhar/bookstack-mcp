@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.errors import BookStackForbidden
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.content.markdown_view import strip_export_title
@@ -25,6 +26,11 @@ ReadFormat = Literal["markdown", "outline", "source"]
 HTML_ANCHOR_NOTE = (
     "This page is stored as HTML; the markdown view is BookStack's conversion of it. "
     'Copy edit anchors (old_string) from grep or format="source", not from this view.'
+)
+EXPORT_DENIED_NOTE = (
+    'This page is stored as HTML, and its markdown view needs the "Export content" role '
+    "permission, which the API token's role lacks: this is the stored HTML source instead. "
+    "Give the role that permission to get the markdown view."
 )
 
 
@@ -159,9 +165,14 @@ async def read_page(
     if grep is not None or format != "markdown" or source.field == "markdown":
         text, field = source.text, source.field
     else:
-        export = await deps.client.get_text(f"/pages/{page_id}/export/markdown")
-        text, field = strip_export_title(export, name), "markdown"
-        notes.append(HTML_ANCHOR_NOTE)
+        try:
+            export = await deps.client.get_text(f"/pages/{page_id}/export/markdown")
+        except BookStackForbidden:  # the role can view the page but not export it
+            text, field = source.text, source.field
+            notes.append(EXPORT_DENIED_NOTE)
+        else:
+            text, field = strip_export_title(export, name), "markdown"
+            notes.append(HTML_ANCHOR_NOTE)
 
     heading: Heading | None = None
     section_name: str | None = None

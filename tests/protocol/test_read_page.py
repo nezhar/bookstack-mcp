@@ -11,7 +11,7 @@ import httpx2
 import pytest
 from fastmcp import Client
 
-from bookstack_mcp.tools.read_page import HTML_ANCHOR_NOTE, read_page
+from bookstack_mcp.tools.read_page import EXPORT_DENIED_NOTE, HTML_ANCHOR_NOTE, read_page
 
 from .conftest import FakeBookStack, MakeServer
 
@@ -116,6 +116,25 @@ async def test_html_page_markdown_view_uses_the_export(make_server: MakeServer, 
     assert out["content"] == EXPORT.removeprefix("# HTML page\n\n")
     assert "{{@7#bkmrk-x}}" in out["content"]
     assert HTML_ANCHOR_NOTE in out["notes"]
+
+
+async def test_html_page_without_export_permission_gets_the_source(
+    make_server: MakeServer, pages: TextFakeBookStack
+) -> None:
+    del pages.texts[("GET", "/api/pages/2/export/markdown")]
+    pages.add(
+        "GET",
+        "/api/pages/2/export/markdown",
+        {"error": {"code": 403, "message": "You do not have permission to access this page."}},
+        status=403,
+    )
+    out = await call(make_server(tools=[read_page]), page_id=2)
+    assert out["content"] == RAW_HTML
+    assert out["source_field"] == "html"
+    assert out["notes"] == [EXPORT_DENIED_NOTE]
+    section = await call(make_server(tools=[read_page]), page_id=2, section="Setup")
+    assert section["content"].startswith('<h2 id="bkmrk-setup">Setup</h2>')
+    assert "Usage" not in section["content"]
 
 
 async def test_source_returns_raw_html(make_server: MakeServer, pages: Any) -> None:
