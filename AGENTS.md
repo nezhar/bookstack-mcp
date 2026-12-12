@@ -123,7 +123,7 @@ a server with only the given tools around a real `BookStackClient` whose transpo
 ```python
 from fastmcp import Client
 
-from bookstack_mcp.tools.core_write import rename_page
+from bookstack_mcp.tools.rename_page import rename_page
 
 
 async def test_rename_page(make_server, fake_bookstack):

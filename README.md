@@ -40,6 +40,8 @@ Until the first PyPI release, run it with [uv](https://docs.astral.sh/uv/) strai
 uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 ```
 
+The commands on this page use the `v0.1.0` tag. Until that tag exists, use `@main` in its place.
+
 The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, or from a `.env` file in the working directory (see [`.env.example`](.env.example)).
 
 ### 3. Add it to Claude Desktop
@@ -102,8 +104,8 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends per minute (1 to 10000). Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
-| `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
-| `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack. |
+| `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
+| `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack. When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
 
 Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left.
