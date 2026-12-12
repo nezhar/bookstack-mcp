@@ -111,7 +111,8 @@ async def append_to_page(
         except (SectionNotFound, SectionAmbiguous) as exc:
             raise ToolError(f"{exc} {OUTLINE_HINT}") from exc
         landed = _landing_context(source.text, text)
-        return PageChange(text, checks_for_insert(content, source.field), [landed])
+        checks = checks_for_insert(content, source.field, before=source.text)
+        return PageChange(text, checks, [landed])
 
     result = await write_page(
         deps,

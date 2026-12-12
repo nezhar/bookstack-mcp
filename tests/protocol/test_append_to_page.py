@@ -260,6 +260,16 @@ async def test_unstored_append_is_reported_unverified(
     assert (data["written"], data["verified"], data["unverified_count"]) == (True, False, 1)
 
 
+async def test_unstored_append_of_text_already_on_the_page_is_unverified(
+    make_server: MakeServer, fake_bookstack: PageStore
+) -> None:
+    fake_bookstack.page(7, markdown="- Deployed\n\nNotes")
+    fake_bookstack.ignore_puts = True
+    result = await call(make_server(tools=[append_to_page]), page_id=7, content="- Deployed")
+    data = result.structured_content
+    assert (data["written"], data["verified"]) == (True, False)
+
+
 async def test_long_content_is_cut_in_the_context(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:
