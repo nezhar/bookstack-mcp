@@ -32,6 +32,9 @@ SYSTEM_ATTEMPTS = 3
 SYSTEM_RETRY_DELAY_S = 2.0
 SYSTEM_TIMEOUT_S = 10.0
 """Per-attempt timeout at startup, so a hanging BookStack cannot stall the MCP handshake."""
+SYSTEM_DEADLINE_S = 30.0
+"""Wall-clock limit on the whole startup probe: the HTTP timeout only bounds the pause between
+reads, so a response that trickles in could otherwise hold up startup forever."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -111,7 +114,16 @@ def fallback_system(settings: Settings) -> SystemInfo:
 async def startup_system(settings: Settings, client: BookStackClient) -> SystemInfo:
     """Read `/api/system`, falling back to the oldest supported version with a warning."""
     try:
-        system = await read_system(client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S)
+        async with asyncio.timeout(SYSTEM_DEADLINE_S):
+            system = await read_system(
+                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S
+            )
+    except TimeoutError:
+        logger.warning(
+            f"BookStack did not answer /api/system within {SYSTEM_DEADLINE_S:g} s; starting "
+            f"anyway and assuming the oldest supported BookStack version {OLDEST_SUPPORTED_VERSION}"
+        )
+        return fallback_system(settings)
     except BookStackError as exc:
         logger.warning(
             "could not read /api/system; starting anyway and assuming the oldest supported "

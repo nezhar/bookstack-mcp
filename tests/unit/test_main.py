@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +167,35 @@ async def test_startup_retry_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     async with client_for(lambda _request: answers.pop(0)) as client:
         system = await cli.startup_system(settings(), client)
     assert system.version == "v26.09.2"
+
+
+async def test_startup_gives_up_on_a_response_that_never_ends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(cli, "SYSTEM_DEADLINE_S", 0.2)
+
+    async def trickle() -> AsyncIterator[bytes]:
+        yield b'{"version": '
+        while True:  # each chunk comes well within the read timeout
+            await asyncio.sleep(0.01)
+            yield b" "
+
+    async def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=trickle())
+
+    async with BookStackClient(
+        BASE_URL,
+        "id",
+        "secret",
+        transport=httpx2.MockTransport(handler),
+        retry=RetryPolicy(max_attempts=1),
+    ) as client:
+        system = await asyncio.wait_for(cli.startup_system(settings(), client), timeout=5)
+    assert system.version == "v26.05.0"
+    assert any(
+        r.levelname == "WARNING" and "did not answer /api/system within 0.2 s" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 async def test_startup_warns_about_old_versions(caplog: pytest.LogCaptureFixture) -> None:
