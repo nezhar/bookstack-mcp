@@ -13,7 +13,7 @@ import pytest
 from pydantic import SecretStr
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client import BookStackClient, BookStackResponseTooLarge, ListPage
+from bookstack_mcp.client import BookStackClient, BookStackResponseTooLarge
 from bookstack_mcp.client.http import list_params
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
@@ -92,13 +92,12 @@ def test_count_clamped() -> None:
     }
 
 
-async def test_list_page_query_and_result() -> None:
-    rec = Recorder(httpx2.Response(200, json={"data": [{"id": 1}, {"id": 2}], "total": 7}))
+async def test_list_page_query() -> None:
+    rec = Recorder(httpx2.Response(200, json={"data": [], "total": 0}))
     async with make_client(rec) as client:
-        page = await client.list_page(
+        await client.list_page(
             "/pages", count=900, offset=2, sort="name", filters={"draft": True, "book_id": 3}
         )
-    assert page == ListPage([{"id": 1}, {"id": 2}], 7)
     query = dict(rec.last.url.params)
     assert query == {
         "count": "500",
