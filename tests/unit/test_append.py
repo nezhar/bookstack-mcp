@@ -150,3 +150,15 @@ def test_after_heading_skips_a_commented_out_copy_of_the_heading() -> None:
     md = "<!--\n## Setup\n-->\n## Setup\nBody\n"
     out = insert(md, "x", "markdown", position="after_heading", section="Setup")
     assert out == "<!--\n## Setup\n-->\n## Setup\n\nx\n\nBody\n"
+
+
+def test_after_heading_skips_a_closing_tag_inside_a_comment() -> None:
+    html = "<h2>Setup<!-- </h2> --></h2><p>Body</p>"
+    out = insert(html, "<p>x</p>", "html", position="after_heading", section="Setup")
+    assert out == "<h2>Setup<!-- </h2> --></h2>\n<p>x</p>\n<p>Body</p>"
+
+
+def test_after_heading_skips_a_heading_inside_a_pre_block() -> None:
+    md = "<pre>\n# Setup\n</pre>\n\n# Setup\nBody\n"
+    out = insert(md, "Added", "markdown", position="after_heading", section="Setup")
+    assert out == "<pre>\n# Setup\n</pre>\n\n# Setup\n\nAdded\n\nBody\n"

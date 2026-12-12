@@ -27,7 +27,12 @@ import re
 from typing import Literal
 
 from bookstack_mcp.editing.errors import InvalidArgument
-from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+from bookstack_mcp.editing.outline import (
+    Heading,
+    build_outline,
+    find_section,
+    mask_html_comments,
+)
 from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
@@ -127,7 +132,10 @@ def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
         if not _MD_ATX.match(text, heading.offset) and end < len(text):
             end = _line_end(text, text.index("\n", end) + 1)
         return end
-    closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(text, heading.offset)
+    # Search past comments, as the outline did: a "</hN>" inside one is not the end.
+    closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(
+        mask_html_comments(text), heading.offset
+    )
     # The outline only lists headings whose closing tag exists.
     assert closing is not None  # noqa: S101
     return closing.end()
