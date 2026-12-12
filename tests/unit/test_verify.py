@@ -1,0 +1,255 @@
+import pytest
+
+from bookstack_mcp.editing.append import insert
+from bookstack_mcp.editing.replace import Edit, apply_edits
+from bookstack_mcp.editing.verify import (
+    Checks,
+    Removed,
+    Verification,
+    checks_for_edits,
+    checks_for_insert,
+    contains,
+    normalise,
+    verify,
+)
+
+
+def test_normalise() -> None:
+    assert normalise("<p>a&amp;b&nbsp; <b>c</b></p>\n", "html") == "a&b c"
+    assert normalise("  # T\n\n  x  ", "markdown") == "# T x"
+
+
+def test_verification_after_bookstack_rewrites_html() -> None:
+    before = "<h2>Old title</h2>\n<p>Body text</p>"
+    edits = [Edit("<h2>Old title</h2>", "<h2>New title</h2>")]
+    after = apply_edits(before, edits).text
+    stored = '<h2 id="bkmrk-new-title">New title</h2>\n<p id="bkmrk-body-text">Body   text</p>'
+    result = verify(stored, "html", checks_for_edits(before, after, edits, "html"))
+    assert result.verified
+    assert result.unverified_count == 0
+
+
+def test_missing_fragment_is_counted_not_raised() -> None:
+    checks = Checks(["<p>gone</p>"], [])
+    result = verify("<p>other</p>", "html", checks)
+    assert not result.verified
+    assert result.unverified_count == 1
+
+
+def test_chained_edit_only_requires_the_final_fragment() -> None:
+    before = "one two"
+    edits = [Edit("two", "deux"), Edit("deux", "zwei")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert checks.must_contain == ["zwei"]
+    # Edit 0 was overwritten, so its old anchor's absence is the evidence.
+    assert checks.must_not_contain == [Removed("two")]
+    assert verify(after, "markdown", checks).verified
+    assert not verify(before, "markdown", checks).verified
+
+
+def test_deletion_requires_old_string_gone() -> None:
+    before = "keep drop keep"
+    edits = [Edit(" drop", "")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert checks == Checks([], [Removed(" drop")], must_change=before)
+    assert verify(after, "markdown", checks).verified
+    assert verify(before, "markdown", checks).unverified_count == 1
+
+
+def test_replacement_already_in_text_requires_old_string_gone() -> None:
+    before = "fixed bug fixed"
+    edits = [Edit("bug", "fixed")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert checks == Checks(["fixed"], [Removed("bug")], must_change=before)
+
+
+def test_new_text_proves_edit_so_old_string_not_checked() -> None:
+    before = "a old b"
+    edits = [Edit("old", "new")]
+    after = apply_edits(before, edits).text
+    assert checks_for_edits(before, after, edits, "markdown") == Checks(
+        ["new"], [], must_change=before
+    )
+
+
+def test_restored_anchor_is_not_required_gone() -> None:
+    before = "x A y"
+    edits = [Edit("A", "B"), Edit("B", "A")]
+    after = apply_edits(before, edits).text
+    # Edit 0's anchor was restored by edit 1; edit 1's "A" existed before, so "B" must be gone.
+    assert checks_for_edits(before, after, edits, "markdown") == Checks(["A"], [Removed("B")])
+
+
+def test_markup_only_fragment_is_checked_on_raw_text() -> None:
+    assert contains("<p>a</p>\n<hr>\n<p>b</p>", "<hr>", "html")
+    assert not contains("<p>a</p><p>b</p>", "<hr>", "html")
+    assert contains("<p>a</p>  <hr>", "</p>\n<hr>", "html")
+    # Markup-only replacement already present before: the old anchor must be gone.
+    before = "<p>a</p><hr><p>b</p>"
+    edits = [Edit("<p>b</p>", "<hr>")]
+    after = apply_edits(before, edits).text
+    assert checks_for_edits(before, after, edits, "html") == Checks(
+        ["<hr>"], [Removed("<p>b</p>")], must_change=before
+    )
+
+
+def test_insert_checks_use_the_wrapped_plain_text() -> None:
+    content = "x<y and z>w & co"
+    written = insert("<p>a</p>", content, "html")
+    stored = written.replace("<p>", '<p id="bkmrk-1">')
+    assert verify(stored, "html", checks_for_insert(content, "html")).verified
+    assert checks_for_insert("**b**", "markdown") == Checks(["**b**"], [])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('<a href="http://old">Link</a>', '<a href="http://new">Link</a>'),
+        ("<b>word</b>", "<em>word</em>"),
+        ("<p>word</p>", "<h2>word</h2>"),
+    ],
+)
+def test_markup_only_html_edit_is_checked_on_markup(old: str, new: str) -> None:
+    before = f"<p>See</p>\n{old}\n<p>word Link</p>"
+    edits = [Edit(old, new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The new markup itself must be stored, which proves the edit.
+    assert checks.must_contain == [new]
+    stored = after.replace("<p>", '<p id="bkmrk-1">')
+    assert verify(stored, "html", checks).verified
+    # A write that did not stick still holds the old markup.
+    assert verify(before, "html", checks).unverified_count == 1
+
+
+def test_removed_text_that_occurs_elsewhere_is_counted() -> None:
+    before = "Tip  one\n\nTip one\n"
+    edits = [Edit("Tip one\n", "")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert checks.must_not_contain == [Removed("Tip one\n", 1)]
+    assert verify(after, "markdown", checks).verified
+    assert not verify(before, "markdown", checks).verified
+
+
+def test_deleted_html_whose_words_occur_elsewhere_is_counted() -> None:
+    before = "<p>We use Docker.</p><ul><li>Docker</li><li>uv</li></ul>"
+    edits = [Edit("<li>Docker</li>", "")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert checks.must_not_contain == [Removed("<li>Docker</li>", 1)]
+    assert verify(after.replace("<p>", '<p id="bkmrk-x">'), "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+def test_whitespace_only_deletion_is_counted_exactly() -> None:
+    before = "a\n\n\nb"
+    edits = [Edit("\n\n\n", "\n\n")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert checks.must_not_contain == [Removed("\n\n\n", 0, raw=True)]
+    assert verify(after, "markdown", checks).verified
+    assert not verify(before, "markdown", checks).verified
+
+
+def test_unchanged_count_without_proof_adds_no_check() -> None:
+    # "A" -> "B" -> "A": the page ends as it started, so nothing distinguishes the write.
+    before = "x A y"
+    edits = [Edit("A", "B"), Edit("B", "A")]
+    checks = checks_for_edits(before, apply_edits(before, edits).text, edits, "markdown")
+    assert Removed("A") not in checks.must_not_contain
+
+
+def test_attribute_only_html_edit_verifies_on_markup() -> None:
+    before = '<p><a href="old">Link</a></p>'
+    edits = [Edit('href="old"', 'href="new"')]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    stored = after.replace("<p>", '<p id="bkmrk-link">')
+    assert verify(stored, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+def test_added_formatting_needs_the_markup_stored() -> None:
+    before = "<p>ab</p>"
+    edits = [Edit("a", "<b>a</b>")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify('<p id="bkmrk-ab"><b>a</b>b</p>', "html", checks).verified
+    # Same visible text, but the formatting was not stored.
+    assert not verify(before, "html", checks).verified
+
+
+def test_markup_compare_undoes_bookstack_rewrites() -> None:
+    sent = "<p>caf&eacute; <br/> <a href='x'>l</a></p><hr/>"
+    stored = '<p id="bkmrk-caf">café <br> <a href="x">l</a></p><hr id="bkmrk-">'
+    assert contains(stored, sent, "html")
+
+
+def test_insert_of_text_already_on_the_page_needs_a_new_copy() -> None:
+    before = "Status\n\n- Deployed\n"
+    checks = checks_for_insert("- Deployed", "markdown", before=before)
+    assert not verify(before, "markdown", checks).verified
+    assert verify(insert(before, "- Deployed", "markdown"), "markdown", checks).verified
+
+
+def test_insert_of_html_text_already_on_the_page_needs_a_new_copy() -> None:
+    before = '<p id="bkmrk-done">Done</p>'
+    checks = checks_for_insert("Done", "html", before=before)
+    assert not verify(before, "html", checks).verified
+    stored = insert(before, "Done", "html").replace("<p>", '<p id="bkmrk-done-1">')
+    assert verify(stored, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [("- a\n- b", "- a\n  - b"), ("Intro text\n| a", "Intro text\n\n| a")]
+)
+def test_whitespace_only_markdown_edit_is_checked_exactly(old: str, new: str) -> None:
+    edits = [Edit(old, new)]
+    after = apply_edits(old, edits).text
+    checks = checks_for_edits(old, after, edits, "markdown")
+    assert not verify(old, "markdown", checks).verified
+    assert verify(after, "markdown", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("page", "old", "new"),
+    [
+        ("- a\n- b\n- c\n", "- b", "  - b"),
+        ("def f():\nreturn 1\n", "return 1", "    return 1"),
+        ("text\n| a | b |\n", "\n| a | b |", "\n\n| a | b |"),
+        ("Line one\nLine two\n", "Line one", "Line one  "),
+        ("- [ ] Deploy\n- [ ] Deploy to staging\n", "- [ ] Deploy\n", "- [ ] Deploy to staging\n"),
+    ],
+)
+def test_ignored_markdown_write_is_unverified_when_old_is_inside_new(
+    page: str, old: str, new: str
+) -> None:
+    edits = [Edit(old, new)]
+    after = apply_edits(page, edits).text
+    checks = checks_for_edits(page, after, edits, "markdown")
+    assert verify(page, "markdown", checks) == Verification(False, 1)
+    assert verify(after, "markdown", checks).verified
+
+
+def test_deleted_html_attribute_is_counted_on_the_markup() -> None:
+    page = '<p class="warning">Notice</p>'
+    edits = [Edit(' class="warning"', "")]
+    after = apply_edits(page, edits).text
+    checks = checks_for_edits(page, after, edits, "html")
+    assert verify(page, "html", checks) == Verification(False, 1)
+    assert verify('<p id="bkmrk-notice">Notice</p>', "html", checks).verified
+    # Changed elsewhere, but the attribute is still there.
+    assert not verify('<p class="warning">Notice!</p>', "html", checks).verified
+
+
+def test_edit_undone_by_bookstack_rewrites_needs_no_change() -> None:
+    page = '<p id="bkmrk-a">A</p>'
+    edits = [Edit(' id="bkmrk-a"', "")]
+    after = apply_edits(page, edits).text
+    checks = checks_for_edits(page, after, edits, "html")
+    assert checks.must_change is None
+    assert verify(page, "html", checks).verified

@@ -1,0 +1,337 @@
+import pytest
+
+from bookstack_mcp.editing.errors import SectionAmbiguous, SectionNotFound
+from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+
+MD = """\
+# Title
+
+intro
+## Setup
+setup text
+### Details
+details
+## Usage
+usage
+# Appendix
+end
+"""
+
+
+def test_markdown_levels_offsets_and_lengths() -> None:
+    outline = build_outline(MD, "markdown")
+    assert [(h.level, h.text) for h in outline] == [
+        (1, "Title"),
+        (2, "Setup"),
+        (3, "Details"),
+        (2, "Usage"),
+        (1, "Appendix"),
+    ]
+    for h in outline:
+        assert MD[h.offset :].startswith("#" * h.level + " " + h.text)
+        assert h.anchor is None
+    title, setup, details, usage, appendix = outline
+    assert title.length == setup.offset - title.offset
+    assert title.section_length == appendix.offset - title.offset
+    # section_length spans the subsection, length stops at it
+    assert setup.length == details.offset - setup.offset
+    assert setup.section_length == usage.offset - setup.offset
+    assert details.section_length == details.length == usage.offset - details.offset
+    assert usage.section_length == appendix.offset - usage.offset
+    assert appendix.length == appendix.section_length == len(MD) - appendix.offset
+    assert MD[setup.offset : setup.offset + setup.section_length].endswith("details\n")
+
+
+def test_markdown_headings_inside_fences_are_ignored() -> None:
+    text = (
+        "# Real\n"
+        "```bash\n"
+        "# a shell comment\n"
+        "~~~\n"
+        "## still code\n"
+        "```\n"
+        "~~~~\n"
+        "# tilde code\n"
+        "```\n"
+        "~~~\n"  # too short to close a four-tilde fence
+        "~~~~~\n"
+        "## After\n"
+    )
+    assert [h.text for h in build_outline(text, "markdown")] == ["Real", "After"]
+
+
+def test_unclosed_fence_hides_the_rest() -> None:
+    assert [h.text for h in build_outline("# A\n```\n# B\n", "markdown")] == ["A"]
+
+
+def test_fence_with_trailing_text_does_not_close() -> None:
+    text = "```\n``` not a close\n# code\n```\n# Out\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Out"]
+
+
+def test_markdown_headings_inside_comment_blocks_are_ignored() -> None:
+    text = "<!--\n## Setup\n-->\n## Setup\nBody\n<!-- # one line -->\n# End\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", 18), ("End", 52)]
+    assert text[outline[0].offset :].startswith("## Setup\nBody")
+
+
+def test_markdown_comment_block_ends_on_the_line_with_its_close() -> None:
+    text = "<!-- draft\n# Hidden\nstill hidden --> tail\n# Shown\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Shown"]
+
+
+def test_unclosed_markdown_comment_hides_the_rest() -> None:
+    assert [h.text for h in build_outline("# A\n<!--\n# B\n", "markdown")] == ["A"]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "<pre>\n# Setup\n</pre>\n",
+        "<script>\n# Setup\n</script>\n",
+        "<div>\n# Setup\n</div>\n\n",
+        "<details><summary>More</summary>\n# Setup\n\n",
+        "<?php\n# Setup\n?>\n",
+        "<![CDATA[\n# Setup\n]]>\n",
+    ],
+)
+def test_markdown_headings_inside_raw_html_blocks_are_ignored(block: str) -> None:
+    text = block + "# Setup\nBody\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", len(block))]
+
+
+def test_raw_html_block_closed_on_its_first_line() -> None:
+    text = "<pre>code</pre>\n# A\n<!-- note -->\n# B\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["A", "B"]
+
+
+def test_heading_after_the_blank_line_ending_an_html_block_counts() -> None:
+    text = "<div>\n\n# Inside the div, after a blank line\n\n</div>\n"
+    assert [h.text for h in build_outline(text, "markdown")] == [
+        "Inside the div, after a blank line"
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Some text\n<span>\n# Next\n",
+        '## Install\n1. Click Save\n<img src="a.png" alt="">\n# Next\n',
+        "- item\n<br>\n# Next\n",
+        "> Note\n<img>\n# Next\n",
+        "<custom-box>\n# Next\n",
+        "<x a\u00e4>\n# Next\n",
+        "<\u017fcript>\n# Next\n",
+    ],
+)
+def test_a_lone_tag_line_hides_no_heading(text: str) -> None:
+    assert build_outline(text, "markdown")[-1].text == "Next"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- Step\n  <details>\n  text\n  </details>\n# Next\n",
+        "- x\n  <pre>\n  code\n# Next\n",
+        "- x\n  <!--\n# Next\n",
+    ],
+)
+def test_html_indented_inside_a_list_item_hides_no_heading(text: str) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == ["Next"]
+
+
+def test_a_no_break_space_line_does_not_end_an_html_block() -> None:
+    text = "<div>\n\u00a0\n# Hidden\n\n# Shown\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Shown"]
+
+
+def test_comment_opener_inside_a_fence_is_code() -> None:
+    text = "```\n<!--\n```\n# Real\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Real"]
+
+
+def test_markdown_heading_forms() -> None:
+    text = "#NoSpace\n####### seven\n#\tTabbed  \n## Closed ##\n# C#\n# A &amp; <b>B</b>\r\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.level, h.text) for h in outline] == [
+        (1, "Tabbed"),
+        (2, "Closed"),
+        (1, "C#"),
+        (1, "A & B"),
+    ]
+
+
+def test_only_newlines_end_markdown_lines() -> None:
+    text = "intro\u2028# Fake\nform\x0c# Feed\n# Real\r\nbody\n## Last"
+    outline = build_outline(text, "markdown")
+    assert [(h.text, h.offset) for h in outline] == [("Real", 25), ("Last", 38)]
+    assert text[25:31] == "# Real"
+    assert text[38:] == "## Last"
+
+
+def test_html_headings_with_nested_tags_entities_and_ids() -> None:
+    html = (
+        '<h1 id="bkmrk-intro">Intro &amp; <em>Overview</em></h1><p>a</p>'
+        "<H2 class='x'>Tom&#39;s&nbsp;&lt;tips&gt;\n  and &quot;tricks&quot;</H2><p>b</p>"
+        "<h3 data-id=\"no\" id='bkmrk-deep'>Deep &#039;one&#039;</h3><p>c</p>"
+        "<h2 id=bare>Next</h2><p>d</p>"
+        '<h2 data-id="nope">No id</h2>'
+    )
+    outline = build_outline(html, "html")
+    assert [(h.level, h.text, h.anchor) for h in outline] == [
+        (1, "Intro & Overview", "bkmrk-intro"),
+        (2, 'Tom\'s <tips> and "tricks"', None),
+        (3, "Deep 'one'", "bkmrk-deep"),
+        (2, "Next", "bare"),
+        (2, "No id", None),
+    ]
+    for h in outline:
+        assert html[h.offset : h.offset + 2].lower() == "<h"
+    intro, tom, deep, nxt, _ = outline
+    assert intro.section_length == len(html) - intro.offset
+    assert tom.length == deep.offset - tom.offset
+    assert tom.section_length == nxt.offset - tom.offset
+
+
+def test_html_headings_inside_comments_are_ignored() -> None:
+    text = "<!-- <h2>Setup</h2> -->\n<h2>Setup</h2>\n<p>Body</p>"
+    outline = build_outline(text, "html")
+    assert [(h.text, h.offset) for h in outline] == [("Setup", 24)]
+    assert outline[0].section_length == len(text) - 24
+
+
+def test_html_comment_forms() -> None:
+    text = (
+        "<h1>A<!-- note --></h1>"
+        "<!--><h2>B</h2>"
+        "<!---><h2>C</h2>"
+        "<!-- a\n<h2>Hidden</h2>\n--!><h2>D</h2>"
+        "<!-- unclosed <h2>Gone</h2>"
+    )
+    assert [h.text for h in build_outline(text, "html")] == ["A", "B", "C", "D"]
+
+
+def test_entities_are_not_double_decoded() -> None:
+    [h] = build_outline("<h1>&amp;lt;b&amp;gt;</h1>", "html")
+    assert h.text == "&lt;b&gt;"
+
+
+def test_mismatched_html_heading_tags_are_skipped() -> None:
+    assert build_outline("<h1>bad</h2><p>x</p>", "html") == []
+
+
+def test_empty_text() -> None:
+    assert build_outline("", "markdown") == []
+    assert build_outline("", "html") == []
+
+
+def _outline() -> list[Heading]:
+    return build_outline(
+        "# Install\n## Install on Linux\n## Install on macOS\n# Usage\n# Usage notes\n",
+        "markdown",
+    )
+
+
+def test_find_section_exact_case_insensitive_beats_substring() -> None:
+    assert find_section(_outline(), "install").text == "Install"
+    assert find_section(_outline(), "  USAGE ").text == "Usage"
+
+
+def test_find_section_unique_substring() -> None:
+    assert find_section(_outline(), "linux").text == "Install on Linux"
+
+
+def test_find_section_ambiguous() -> None:
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(_outline(), "install on")
+    assert err.value.candidates == ["Install on Linux", "Install on macOS"]
+    assert "Install on macOS" in str(err.value)
+
+
+def test_find_section_not_found_lists_headings() -> None:
+    with pytest.raises(SectionNotFound) as err:
+        find_section(_outline(), "deploy")
+    assert err.value.available == [
+        "Install",
+        "Install on Linux",
+        "Install on macOS",
+        "Usage",
+        "Usage notes",
+    ]
+    assert "'Usage notes'" in str(err.value)
+
+
+def test_find_section_on_page_without_headings() -> None:
+    with pytest.raises(SectionNotFound, match="no headings"):
+        find_section([], "x")
+
+
+def test_indented_atx_heading_is_found() -> None:
+    text = "# First\n\n   ## Second\n\n    # code, not a heading\n"
+    assert [(h.level, h.text) for h in build_outline(text, "markdown")] == [
+        (1, "First"),
+        (2, "Second"),
+    ]
+
+
+def test_setext_headings_are_found_with_their_offsets() -> None:
+    text = "Intro\n\nFirst\n=====\n\nbody\n\nSecond\n---\n\nmore\n\n---\n\n- item\n---\n"
+    outline = build_outline(text, "markdown")
+    assert [(h.level, h.text) for h in outline] == [(1, "First"), (2, "Second")]
+    assert text[outline[0].offset :].startswith("First\n=====")
+    assert text[outline[1].offset :].startswith("Second\n---")
+    assert outline[0].section_length == len(text) - outline[0].offset
+    assert find_section(outline, "second") is outline[1]
+
+
+def test_setext_underline_inside_code_fence_is_ignored() -> None:
+    text = "```\nTitle\n=====\n```\n"
+    assert build_outline(text, "markdown") == []
+
+
+def test_code_span_in_heading_keeps_its_content() -> None:
+    outline = build_outline("# Using `List<T>` and `&amp;`\n\n## a<b>c</b>d\n", "markdown")
+    assert [h.text for h in outline] == ["Using `List<T>` and `&amp;`", "acd"]
+    assert find_section(outline, "List<T>") is outline[0]
+
+
+API = (
+    "# API\n## GET /books\n### Example\nget\n### Notes\n"
+    "## POST /books\n### Example\npost\n### Notes\n"
+)
+
+
+def test_repeated_heading_is_ambiguous_and_lists_paths() -> None:
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(build_outline(API, "markdown"), "example")
+    assert err.value.candidates == ["API > GET /books > Example", "API > POST /books > Example"]
+    assert "' > '" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "path", ["POST /books > Example", "api>post /books>example", "API > POST /books > Example"]
+)
+def test_repeated_heading_is_found_by_its_path(path: str) -> None:
+    outline = build_outline(API, "markdown")
+    heading = find_section(outline, path)
+    assert API[heading.offset :].startswith("### Example\npost")
+
+
+def test_path_matching_several_headings_is_ambiguous() -> None:
+    text = "# A\n## B\n### C\n# D\n## B\n### C\n"
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(build_outline(text, "markdown"), "B > C")
+    assert err.value.candidates == ["A > B > C", "D > B > C"]
+
+
+def test_unknown_path_falls_back_to_not_found() -> None:
+    with pytest.raises(SectionNotFound):
+        find_section(build_outline(API, "markdown"), "PUT /books > Example")
+
+
+def test_heading_text_with_the_separator_matches_exactly() -> None:
+    outline = build_outline("# a > b\n## c\n", "markdown")
+    assert find_section(outline, "a > b") is outline[0]
+    assert find_section(outline, "a > b > c") is outline[1]
