@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.client.version import Features
@@ -196,15 +197,29 @@ def _tool_section(spec: ToolSpec, tool: Any) -> list[str]:
     return lines
 
 
+class _DocSettings(Settings):
+    """Settings from the arguments alone: the reference never depends on the environment."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
+
+
 async def render() -> str:
-    settings = Settings(
+    settings = _DocSettings(
         url=BASE_URL,
         token_id=PLACEHOLDER,
         token_secret=PLACEHOLDER,
         toolsets=frozenset(Toolset),
         read_only=False,
         allow_delete=True,
-        _env_file=None,
     )
     client = BookStackClient(
         BASE_URL, PLACEHOLDER, PLACEHOLDER, transport=httpx2.MockTransport(_fail_transport)
