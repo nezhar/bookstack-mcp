@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.config import Toolset
-from bookstack_mcp.editing.errors import AnchorAmbiguous
+from bookstack_mcp.editing.errors import AnchorAmbiguous, AnchorNotFound
 from bookstack_mcp.editing.replace import apply_edits
 from bookstack_mcp.editing.source import PageSource
 from bookstack_mcp.editing.verify import checks_for_edits
@@ -84,8 +85,17 @@ async def edit_page(
         except AnchorAmbiguous as exc:
             shown = "\n".join(f"{n}. {m!r}" for n, m in enumerate(exc.matches, 1))
             raise ToolError(
-                f"Edit {exc.edit_index}: old_string occurs {exc.count} times in the stored "
-                f"source. First matches:\n{shown}\n{exc.hint}"
+                f"Edit {exc.edit_index}: old_string occurs {exc.count} times in "
+                f"{_matched_against(exc.edit_index)}. First matches:\n{shown}\n{exc.hint}",
+                log_level=logging.WARNING,
+            ) from exc
+        except AnchorNotFound as exc:
+            if exc.edit_index == 0:
+                raise
+            raise ToolError(
+                f"{exc} Edits apply in order: edit {exc.edit_index} was matched against "
+                f"{_matched_against(exc.edit_index)}, not against the stored page.",
+                log_level=logging.WARNING,
             ) from exc
         contexts = [
             ChangeContext(
@@ -106,3 +116,11 @@ async def edit_page(
         allow_shrink=allow_shrink,
         rebuild="anchors",
     )
+
+
+def _matched_against(index: int) -> str:
+    """What edit `index` was matched against: the page, or the result of the edits before it."""
+    if index == 0:
+        return "the stored source"
+    earlier = "edit 0" if index == 1 else f"edits 0 to {index - 1}"
+    return f"the source as {earlier} left it"

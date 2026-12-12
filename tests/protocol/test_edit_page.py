@@ -6,6 +6,7 @@ stores is proven by tests/integration/test_edit_page.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -15,9 +16,11 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.edit_page import edit_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
 
 UPDATED = "2026-10-01T10:00:00.000000Z"
 LATER = "2026-10-02T10:00:00.000000Z"
@@ -32,6 +35,8 @@ class PageStore(FakeBookStack):
         self.puts: list[dict[str, Any]] = []
         self.ignore_puts = False
         self.markdown_as_html = False
+        self.other_save_before_put: str | None = None
+        self.reads_fail_after_put = False
 
     def page(self, page_id: int, **fields: Any) -> dict[str, Any]:
         page = {
@@ -54,9 +59,15 @@ class PageStore(FakeBookStack):
             return super().handler(request)
         self.requests.append(request)
         page = self.pages[int(match.group(1))]
+        if request.method == "GET" and self.reads_fail_after_put and self.puts:
+            return httpx2.Response(403, json={"error": {"code": 403, "message": "No permission"}})
         if request.method == "PUT":
             body = json.loads(request.content)
             self.puts.append(body)
+            if self.other_save_before_put is not None:  # someone else saves first
+                page["markdown"] = self.other_save_before_put
+                page["revision_count"] += 1
+                self.other_save_before_put = None
             if not self.ignore_puts:
                 if "markdown" in body and self.markdown_as_html:
                     page["markdown"] = ""
@@ -212,6 +223,140 @@ async def test_stale_page_is_refused_with_both_timestamps(
     assert UPDATED in message
     assert "Read the page again and rebuild the anchors." in message
     assert fake_bookstack.puts == []
+
+
+async def _parallel_edits(store: PageStore, **extra: Any) -> list[Any]:
+    """Two edit_page calls on page 7 at once, over a transport that yields on every request."""
+
+    async def slow(request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(0.01)
+        return store.handler(request)
+
+    store.page(7, markdown="## A\nalpha: todo\n\n## B\nbeta: todo\n")
+    async with BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(slow)
+    ) as client:
+        server = build_server(make_settings(), client, system_info(), tools=[edit_page])
+        async with Client(server) as mcp:
+            return list(
+                await asyncio.gather(
+                    *(
+                        mcp.call_tool(
+                            "edit_page",
+                            {
+                                "page_id": 7,
+                                "edits": [{"old_string": f"{w}: todo", "new_string": f"{w}: done"}],
+                                **extra,
+                            },
+                            raise_on_error=False,
+                        )
+                        for w in ("alpha", "beta")
+                    )
+                )
+            )
+
+
+async def test_parallel_edits_of_one_page_both_land() -> None:
+    store = PageStore()
+    results = await _parallel_edits(store)
+    assert [r.is_error for r in results] == [False, False]
+    assert [r.structured_content["verified"] for r in results] == [True, True]
+    assert store.pages[7]["markdown"] == "## A\nalpha: done\n\n## B\nbeta: done\n"
+    # Each call reads, writes and re-reads before the other one starts.
+    assert [r.method for r in store.requests] == ["GET", "PUT", "GET"] * 2
+
+
+async def test_parallel_edits_with_the_same_read_refuse_the_second() -> None:
+    store = PageStore()
+    results = await _parallel_edits(store, expected_updated_at=UPDATED)
+    assert sorted(r.is_error for r in results) == [False, True]
+    [refused] = [r for r in results if r.is_error]
+    assert "changed since it was read" in refused.content[0].text
+    assert len(store.puts) == 1
+    assert store.pages[7]["markdown"].count(": done") == 1
+
+
+async def test_another_save_between_read_and_write_is_reported(
+    make_server: MakeServer, fake_bookstack: PageStore
+) -> None:
+    fake_bookstack.page(7, markdown="Hello world.\n")
+    fake_bookstack.other_save_before_put = "Hello world. Someone else's line.\n"
+    result = await call(
+        make_server(tools=[edit_page]),
+        page_id=7,
+        edits=[{"old_string": "world", "new_string": "there"}],
+    )
+    data = result.structured_content
+    assert data["verified"] is True
+    assert data["revision_count"] == 5
+    assert any("revision count went from 3 to 5, not 4" in note for note in data["notes"])
+
+
+async def test_failed_re_read_reports_the_write_and_no_error(
+    make_server: MakeServer, fake_bookstack: PageStore
+) -> None:
+    fake_bookstack.page(7, markdown="See the docs.\n")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(
+        make_server(tools=[edit_page]),
+        page_id=7,
+        edits=[{"old_string": "docs.", "new_string": "docs. Updated in v2."}],
+    )
+    assert not result.is_error
+    data = result.structured_content
+    assert (data["written"], data["verified"]) == (True, None)
+    assert (data["updated_at"], data["revision_count"]) == (None, None)
+    assert any("Read the page before retrying" in note for note in data["notes"])
+    assert len(fake_bookstack.puts) == 1
+
+
+async def test_errors_in_later_edits_name_what_they_were_matched_against(
+    make_server: MakeServer, fake_bookstack: PageStore
+) -> None:
+    fake_bookstack.page(7, markdown="Use foo here. Use bar there.\n")
+    server = make_server(tools=[edit_page])
+    ambiguous = await call(
+        server,
+        page_id=7,
+        edits=[
+            {"old_string": "foo", "new_string": "bar"},
+            {"old_string": "bar", "new_string": "qux"},
+        ],
+    )
+    assert "Edit 1: old_string occurs 2 times in the source as edit 0 left it." in (
+        ambiguous.content[0].text
+    )
+    missing = await call(
+        server,
+        page_id=7,
+        edits=[
+            {"old_string": "foo", "new_string": "foo!"},
+            {"old_string": "foo! here. Use", "new_string": "foo! here. Then use"},
+            {"old_string": "Use bar", "new_string": "Use baz"},
+        ],
+    )
+    assert missing.is_error
+    assert "edit 2 was matched against the source as edits 0 to 1 left it" in (
+        missing.content[0].text
+    )
+    assert fake_bookstack.puts == []
+
+
+async def test_refusals_are_logged_as_warnings(
+    make_server: MakeServer, fake_bookstack: PageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    fake_bookstack.page(7, markdown="TODO TODO", updated_at=LATER)
+    server = make_server(tools=[edit_page])
+    for args in (
+        {"edits": [{"old_string": "TODO", "new_string": "done"}]},
+        {"edits": [{"old_string": "x", "new_string": "y"}], "expected_updated_at": UPDATED},
+    ):
+        result = await call(server, page_id=7, **args)
+        assert result.is_error
+    errors = [r for r in caplog.records if "Error calling tool" in r.getMessage()]
+    assert len(errors) == 2
+    assert {r.levelno for r in errors} == {logging.WARNING}
 
 
 async def test_ambiguous_anchor_lists_the_first_three_matches(

@@ -13,6 +13,7 @@ guards, writes only the source field and verifies what BookStack stored. `edit_p
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.editing import diff
 from bookstack_mcp.editing.errors import PageStale
 from bookstack_mcp.editing.guards import check_shrink, check_stale
@@ -82,7 +84,10 @@ class PageWriteResult(BaseModel):
     dry_run: bool
     written: bool
     verified: bool | None = Field(
-        description="Whether the re-read page holds the change; null when nothing was written."
+        description=(
+            "Whether the re-read page holds the change; null when nothing was written or the "
+            "page could not be read back."
+        )
     )
     unverified_count: int = Field(description="How many verification checks failed.")
     updated_at: str | None = Field(description="The page's updated_at after the write.")
@@ -110,82 +115,111 @@ async def write_page(
     4. `PUT /pages/{id}` with only the source field (`markdown`, or `html` for `raw_html`
        sources), `changelog` on BookStack 26.09+, and `extra_body` (such as `name` or `tags`
        for `update_page`).
-    5. Re-read the page and verify the stored source against the change's checks.
+    5. Re-read the page and verify the stored source against the change's checks. A failed
+       re-read is reported as written but unverified, never as a failed write, so the
+       caller does not repeat a change that was stored.
+
+    Calls for the same page run one at a time in this process (`Deps.page_locks`), so two
+    of them cannot both read the old page and overwrite each other's change. A save from
+    elsewhere between the read and the write cannot be prevented (the API has no
+    conditional update); when the revision count shows one, the result says so.
 
     `rebuild` names what the caller must redo after a stale refusal ("anchors" for
     edit_page). Errors from `compute` and the guards propagate for `tool_call` to map.
     """
-    page = await deps.client.get_json(f"/pages/{page_id}")
-    try:
-        check_stale(str(page.get("updated_at")), expected_updated_at)
-    except PageStale as exc:
-        raise ToolError(
-            f"Page {page_id} changed since it was read: its updated_at is "
-            f"{exc.page_updated_at}, but expected_updated_at was {exc.expected_updated_at}. "
-            f"Read the page again and rebuild the {rebuild}."
-        ) from exc
+    async with deps.page_locks(page_id):
+        page = await deps.client.get_json(f"/pages/{page_id}")
+        try:
+            check_stale(str(page.get("updated_at")), expected_updated_at)
+        except PageStale as exc:
+            raise ToolError(
+                f"Page {page_id} changed since it was read: its updated_at is "
+                f"{exc.page_updated_at}, but expected_updated_at was {exc.expected_updated_at}. "
+                f"Read the page again and rebuild the {rebuild}.",
+                log_level=logging.WARNING,
+            ) from exc
 
-    source = select_source(page)
-    change = compute(source)
-    write_field = change.field or source.field
-    check_shrink(source.text, change.text, allow_shrink)
+        source = select_source(page)
+        change = compute(source)
+        write_field = change.field or source.field
+        check_shrink(source.text, change.text, allow_shrink)
 
-    notes: list[str] = []
-    result = PageWriteResult(
-        page_id=page_id,
-        name=str(page.get("name", "")),
-        url=deps.links.page(page_id),
-        source_field=write_field,
-        chars_before=len(source.text),
-        chars_after=len(change.text),
-        delta=len(change.text) - len(source.text),
-        contexts=list(change.contexts),
-        diff=diff.summary(source.text, change.text),
-        dry_run=dry_run,
-        written=False,
-        verified=None,
-        unverified_count=0,
-        updated_at=page.get("updated_at"),
-        revision_count=page.get("revision_count"),
-    )
-    if dry_run:
-        return result.model_copy(update={"notes": ["Dry run: nothing was written."]})
-
-    body: dict[str, Any] = dict(extra_body or {})
-    body[write_field] = change.text
-    if deps.features.changelog:
-        body["changelog"] = changelog
-    else:
-        notes.append(
-            f"changelog not sent: BookStack {deps.system.version} does not accept it "
-            "(needs 26.09 or later)."
+        notes: list[str] = []
+        result = PageWriteResult(
+            page_id=page_id,
+            name=str(page.get("name", "")),
+            url=deps.links.page(page_id),
+            source_field=write_field,
+            chars_before=len(source.text),
+            chars_after=len(change.text),
+            delta=len(change.text) - len(source.text),
+            contexts=list(change.contexts),
+            diff=diff.summary(source.text, change.text),
+            dry_run=dry_run,
+            written=False,
+            verified=None,
+            unverified_count=0,
+            updated_at=page.get("updated_at"),
+            revision_count=page.get("revision_count"),
         )
-    await deps.client.put_json(f"/pages/{page_id}", body)
+        if dry_run:
+            return result.model_copy(update={"notes": ["Dry run: nothing was written."]})
 
-    stored_page = await deps.client.get_json(f"/pages/{page_id}")
-    stored = select_source(stored_page)
-    checks = change.checks
-    if stored.field != write_field:
-        verified, failures = False, max(1, len(checks.must_contain) + len(checks.must_not_contain))
-        notes.append(
-            f"The page was written as {write_field} but BookStack stored it as {stored.field}."
+        body: dict[str, Any] = dict(extra_body or {})
+        body[write_field] = change.text
+        if deps.features.changelog:
+            body["changelog"] = changelog
+        else:
+            notes.append(
+                f"changelog not sent: BookStack {deps.system.version} does not accept it "
+                "(needs 26.09 or later)."
+            )
+        await deps.client.put_json(f"/pages/{page_id}", body)
+
+        try:
+            stored_page = await deps.client.get_json(f"/pages/{page_id}")
+        except BookStackError as exc:
+            notes.append(
+                f"The page was written, but reading it back to verify failed ({exc}). Read "
+                "the page before retrying: the change is most likely stored, and repeating "
+                "it could apply it twice."
+            )
+            return result.model_copy(
+                update={"written": True, "updated_at": None, "revision_count": None, "notes": notes}
+            )
+        stored = select_source(stored_page)
+        checks = change.checks
+        if stored.field != write_field:
+            verified, failures = (
+                False,
+                max(1, len(checks.must_contain) + len(checks.must_not_contain)),
+            )
+            notes.append(
+                f"The page was written as {write_field} but BookStack stored it as {stored.field}."
+            )
+        else:
+            verification = verify(stored.text, stored.field, checks)
+            verified, failures = verification.verified, verification.unverified_count
+        before, after = page.get("revision_count"), stored_page.get("revision_count")
+        if isinstance(before, int) and isinstance(after, int) and after > before + 1:
+            notes.append(
+                f"Another save reached the page while this one was written: its revision "
+                f"count went from {before} to {after}, not {before + 1}. One of the two may "
+                "have overwritten the other; check the page's revisions."
+            )
+        if not verified:
+            notes.append(
+                f"{failures} verification check(s) failed: the page was written, but the stored "
+                "source does not show every change. Read the page to see what BookStack stored."
+            )
+        return result.model_copy(
+            update={
+                "name": str(stored_page.get("name", result.name)),
+                "written": True,
+                "verified": verified,
+                "unverified_count": failures,
+                "updated_at": stored_page.get("updated_at"),
+                "revision_count": stored_page.get("revision_count"),
+                "notes": notes,
+            }
         )
-    else:
-        verification = verify(stored.text, stored.field, checks)
-        verified, failures = verification.verified, verification.unverified_count
-    if not verified:
-        notes.append(
-            f"{failures} verification check(s) failed: the page was written, but the stored "
-            "source does not show every change. Read the page to see what BookStack stored."
-        )
-    return result.model_copy(
-        update={
-            "name": str(stored_page.get("name", result.name)),
-            "written": True,
-            "verified": verified,
-            "unverified_count": failures,
-            "updated_at": stored_page.get("updated_at"),
-            "revision_count": stored_page.get("revision_count"),
-            "notes": notes,
-        }
-    )

@@ -8,12 +8,14 @@ module needs no wiring. See "Writing a tool" in AGENTS.md for the full pattern.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import functools
 import inspect
 import logging
 import secrets
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +57,23 @@ ToolFn = Callable[..., Awaitable[Any]]
 # -- dependencies ----------------------------------------------------------------------
 
 
+class PageLocks:
+    """One `asyncio.Lock` per page id, so this process writes to a page one call at a time.
+
+    A lock lives only while a call holds or waits for it, so the map stays small.
+    """
+
+    def __init__(self) -> None:
+        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def __call__(self, page_id: int) -> asyncio.Lock:
+        lock = self._locks.get(page_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[page_id] = lock
+        return lock
+
+
 @dataclass(frozen=True)
 class Deps:
     """What a tool may use. Request it with a `deps: Deps = CurrentDeps()` parameter."""
@@ -63,6 +82,8 @@ class Deps:
     client: BookStackClient
     system: SystemInfo
     """`/api/system` as read at startup (or the fallback when BookStack was unreachable)."""
+    page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
+    """Serialises page writes (`tools.page_write.write_page`) within this process."""
 
     @property
     def features(self) -> Features:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -69,6 +70,36 @@ async def test_markdown_edit_is_verified_and_adds_one_revision(
     after = read_page(admin_client, page["id"])
     assert "Hello there." in after["markdown"]
     assert after["revision_count"] == before["revision_count"] + 1
+
+
+async def test_parallel_edits_of_one_page_both_land(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="alpha: todo\n\nbeta: todo\n")
+    before = read_page(admin_client, page["id"])
+
+    async with Client(server) as mcp:
+        results = await asyncio.gather(
+            *(
+                mcp.call_tool(
+                    "edit_page",
+                    {
+                        "page_id": page["id"],
+                        "edits": [{"old_string": f"{w}: todo", "new_string": f"{w}: done"}],
+                    },
+                    raise_on_error=False,
+                )
+                for w in ("alpha", "beta")
+            )
+        )
+
+    for result in results:
+        assert not result.is_error, result.content
+        assert result.structured_content["verified"] is True
+        assert not any("Another save" in n for n in result.structured_content["notes"])
+    after = read_page(admin_client, page["id"])
+    assert after["markdown"].strip() == "alpha: done\n\nbeta: done"  # BookStack trims
+    assert after["revision_count"] == before["revision_count"] + 2
 
 
 async def test_html_edit_verifies_despite_bookstack_ids(
