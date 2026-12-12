@@ -49,13 +49,18 @@ class TokenBucket:
         self._tokens = min(float(self.burst), self._tokens + elapsed * self.rate_per_s)
         self._updated = now
 
-    async def acquire(self) -> float:
-        """Take one token, waiting for it if the bucket is empty. Returns the seconds waited."""
+    async def acquire(self, max_wait: float | None = None) -> float | None:
+        """Take one token, waiting for it if the bucket is empty. Returns the seconds waited.
+
+        With ``max_wait``, returns ``None`` without a token instead of waiting longer than that.
+        """
         waited = 0.0
         async with self._lock:  # first come, first served
             self._refill()
             while self._tokens < 1:
                 wait = (1 - self._tokens) / self.rate_per_s
+                if max_wait is not None and waited + wait > max_wait:
+                    return None
                 await self._sleep(wait)
                 waited += wait
                 self._refill(min_elapsed=wait)

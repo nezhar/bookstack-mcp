@@ -2,7 +2,8 @@
 
 Taken from pnocera/bookstack-mcp-server (MIT), ``src/api/client.ts``: at most 4 attempts,
 exponential backoff from 500 ms with up to 25% jitter, at most 30 s of waiting per call, and a
-server-directed wait (``Retry-After`` or ``X-RateLimit-Reset``) wins over the backoff.
+server-directed wait (``Retry-After`` or ``X-RateLimit-Reset``) wins over the backoff. A server
+wait longer than what is left of the 30 s ends the retries: asking earlier would be refused again.
 """
 
 from __future__ import annotations
@@ -72,7 +73,8 @@ class RetryPolicy:
             else None
         )
         if server_wait is not None:
-            return min(server_wait + self.server_margin_s, remaining)
+            wait = server_wait + self.server_margin_s
+            return wait if wait <= remaining else None
         wait = self.backoff(attempt)
         if wait > remaining:
             return None

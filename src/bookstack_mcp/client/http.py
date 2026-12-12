@@ -238,6 +238,7 @@ class BookStackClient:
         Each attempt first takes a token from the rate limiter. A failed attempt is retried as
         ``RetryPolicy`` allows: 429 for any method, 5xx, connection errors and timeouts only for
         GET, HEAD and OPTIONS. An upload is retried only if every file stream can be rewound.
+        Waiting for a retry's token counts against the retry budget like the retry waits do.
         Logs one line per attempt and one per retry. With ``max_bytes`` the body is streamed and
         the read stops with ``BookStackResponseTooLarge`` past the limit.
         """
@@ -245,8 +246,15 @@ class BookStackClient:
         file_positions = _file_positions(files)
         waited_s = 0.0
         attempt = 1
+        last_error: BookStackError | None = None
         while True:
-            await self._limiter.acquire()
+            if last_error is None:
+                await self._limiter.acquire()
+            else:
+                took = await self._limiter.acquire(max_wait=self._retry.budget_s - waited_s)
+                if took is None:  # the token would come after the budget is spent
+                    raise last_error
+                waited_s += took
             try:
                 return await self._send(
                     method,
@@ -274,6 +282,7 @@ class BookStackClient:
                 await self._sleep(delay)
                 waited_s += delay
                 attempt += 1
+                last_error = error
 
     async def _send(
         self,

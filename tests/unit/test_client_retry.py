@@ -192,21 +192,32 @@ async def test_503_retry_after_is_honoured() -> None:
     assert fake.sleeps == [pytest.approx(2.25)]
 
 
-async def test_budget_caps_server_directed_wait() -> None:
+async def test_server_wait_past_the_budget_ends_the_retries() -> None:
     fake = FakeTime()
     script = Script(status(429, **{"Retry-After": "100"}))
     async with make_client(script, fake) as client:
         with pytest.raises(BookStackRateLimited):
             await client.get_json("/pages/1")
-    # The first wait is capped at the 30 s budget, after which nothing is left.
-    assert fake.sleeps == [30.0]
-    assert len(script.requests) == 2
+    # Asking again before the server's 100 s would only be refused, so the error surfaces.
+    assert fake.sleeps == []
+    assert len(script.requests) == 1
 
 
 async def test_budget_stops_early_when_backoff_would_pass_it() -> None:
     fake = FakeTime()
-    # 20 s server wait, then backoff of 1 s fits (21 s), then a 9.5 s server wait is capped to
-    # the 9 s left; the 4th attempt fails and the error surfaces.
+    # 20 s server wait, then backoff of 1 s fits (21 s), then an 8.75 s server wait fits the
+    # 9 s left and the 4th attempt succeeds.
+    script = Script(
+        status(429, **{"Retry-After": "19.75"}),
+        status(503),
+        status(429, **{"Retry-After": "8.5"}),
+        OK,
+    )
+    async with make_client(script, fake) as client:
+        assert await client.get_json("/pages/1") == {"ok": True}
+    assert fake.sleeps == [pytest.approx(20.0), 1.0, pytest.approx(8.75)]
+    # A 9.5 s server wait would pass the 9 s left: the 429 surfaces instead.
+    fake = FakeTime()
     script = Script(
         status(429, **{"Retry-After": "19.75"}),
         status(503),
@@ -214,8 +225,10 @@ async def test_budget_stops_early_when_backoff_would_pass_it() -> None:
         OK,
     )
     async with make_client(script, fake) as client:
-        assert await client.get_json("/pages/1") == {"ok": True}
-    assert fake.sleeps == [pytest.approx(20.0), 1.0, pytest.approx(9.0)]
+        with pytest.raises(BookStackRateLimited):
+            await client.get_json("/pages/1")
+    assert fake.sleeps == [pytest.approx(20.0), 1.0]
+    assert len(script.requests) == 3
 
     policy = RetryPolicy(random=lambda: 0.0)
     error = BookStackServerError("x", status=503)
@@ -407,3 +420,26 @@ async def test_retries_take_tokens_too() -> None:
         await client.get_json("/pages/2")  # 503 (token 10), retry after 0.5 s
     # The retry found half a token after its 0.5 s backoff and waited 0.5 s more.
     assert fake.sleeps == [0.5, pytest.approx(0.5)]
+
+
+async def test_waiting_for_a_retry_token_counts_against_the_budget() -> None:
+    fake = FakeTime()
+    script = Script(*[OK] * 9, status(503))
+    async with make_client(script, fake, requests_per_minute=1) as client:
+        for _ in range(9):
+            await client.get_json("/pages/1")  # 9 of the 10 burst tokens
+        with pytest.raises(BookStackServerError):
+            await client.get_json("/pages/2")  # 503 with the last token
+    # The retry's token would take about a minute, past the 30 s budget: the 503 surfaces
+    # after the 0.5 s backoff instead of attempts a minute apart.
+    assert fake.sleeps == [0.5]
+    assert len(script.requests) == 10
+
+
+async def test_token_wait_within_the_budget_is_taken() -> None:
+    bucket_time = FakeTime()
+    bucket = TokenBucket(60, burst=1, clock=bucket_time.clock, sleep=bucket_time.sleep)
+    assert await bucket.acquire() == 0
+    assert await bucket.acquire(max_wait=0.5) is None  # needs 1 s
+    assert bucket_time.sleeps == []
+    assert await bucket.acquire(max_wait=1.0) == pytest.approx(1.0)
