@@ -41,7 +41,10 @@ _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
 _MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # CommonMark's raw HTML blocks: what opens one, and what closes it (None: a blank line).
-# Their lines are HTML, never headings. The last kind cannot interrupt a paragraph.
+# Their lines are HTML, never headings. Only blocks at the start of a line count: one indented
+# inside a list item ends with the item, which this line-based parser does not track, so it is
+# left alone. CommonMark's seventh kind (any lone tag) is left out for the same reason: after a
+# list item or quote it is part of that item's paragraph, not a block.
 _MD_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
     "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
@@ -51,24 +54,19 @@ _MD_BLOCK_TAGS = (
 )
 _MD_HTML_BLOCKS: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
     (
-        re.compile(r" {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE),
-        re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE),
+        re.compile(r"<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE | re.ASCII),
+        re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE | re.ASCII),
     ),
-    (re.compile(r" {0,3}<!--"), re.compile(r"-->")),
-    (re.compile(r" {0,3}<\?"), re.compile(r"\?>")),
-    (re.compile(r" {0,3}<![A-Za-z]"), re.compile(r">")),
-    (re.compile(r" {0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
-    (re.compile(rf" {{0,3}}</?(?:{_MD_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE), None),
-)
-_MD_HTML_TAG_LINE = re.compile(
-    r" {0,3}(?:<[A-Za-z][A-Za-z0-9-]*"
-    r"(?:[ \t]+[A-Za-z_:][\w.:-]*(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
-    r"[ \t]*/?>|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
+    (re.compile(r"<!--"), re.compile(r"-->")),
+    (re.compile(r"<\?"), re.compile(r"\?>")),
+    (re.compile(r"<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
+    (re.compile(rf"</?(?:{_MD_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE | re.ASCII), None),
 )
 _HTML_HEADING = re.compile(r"<h([1-6])\b([^>]*)>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
-# Only \n (and \r\n) end a line; str.splitlines would also split on U+2028, \x0c and others.
 # An HTML comment: "<!-->" and "<!--->" close at once, an unclosed one runs to the end.
 _HTML_COMMENT = re.compile(r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)")
+# Only \n (and \r\n) end a line; str.splitlines would also split on U+2028, \x0c and others.
 _LINE = re.compile(r"[^\n]*\n|[^\n]+")
 _HTML_ID = re.compile(r"""(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.IGNORECASE)
 
@@ -178,12 +176,12 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
         paragraph = None
         if html_block is not None:
             closes = html_block[0]
-            if closes.search(stripped) if closes is not None else not stripped.strip():
+            if closes.search(stripped) if closes is not None else not stripped.strip(" \t"):
                 html_block = None
         elif fence is None:
             if fence_match:
                 fence = fence_match.group(1)
-            elif opened := _html_block_start(stripped, after_paragraph=candidate is not None):
+            elif opened := _html_block_start(stripped):
                 closes = opened[0]
                 if closes is None or not closes.search(stripped):
                     html_block = opened
@@ -205,13 +203,11 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
     return found
 
 
-def _html_block_start(line: str, *, after_paragraph: bool) -> tuple[re.Pattern[str] | None] | None:
+def _html_block_start(line: str) -> tuple[re.Pattern[str] | None] | None:
     """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``."""
     for opens, closes in _MD_HTML_BLOCKS:
         if opens.match(line):
             return (closes,)
-    if not after_paragraph and _MD_HTML_TAG_LINE.match(line):
-        return (None,)
     return None
 
 

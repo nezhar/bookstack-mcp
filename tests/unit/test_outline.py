@@ -92,7 +92,6 @@ def test_unclosed_markdown_comment_hides_the_rest() -> None:
         "<script>\n# Setup\n</script>\n",
         "<div>\n# Setup\n</div>\n\n",
         "<details><summary>More</summary>\n# Setup\n\n",
-        "<custom-box>\n# Setup\n\n",
         "<?php\n# Setup\n?>\n",
         "<![CDATA[\n# Setup\n]]>\n",
     ],
@@ -115,9 +114,37 @@ def test_heading_after_the_blank_line_ending_an_html_block_counts() -> None:
     ]
 
 
-def test_a_lone_inline_tag_does_not_interrupt_a_paragraph() -> None:
-    text = "Some text\n<span>\n# Heading\n"
-    assert [h.text for h in build_outline(text, "markdown")] == ["Heading"]
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Some text\n<span>\n# Next\n",
+        '## Install\n1. Click Save\n<img src="a.png" alt="">\n# Next\n',
+        "- item\n<br>\n# Next\n",
+        "> Note\n<img>\n# Next\n",
+        "<custom-box>\n# Next\n",
+        "<x a\u00e4>\n# Next\n",
+        "<\u017fcript>\n# Next\n",
+    ],
+)
+def test_a_lone_tag_line_hides_no_heading(text: str) -> None:
+    assert build_outline(text, "markdown")[-1].text == "Next"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- Step\n  <details>\n  text\n  </details>\n# Next\n",
+        "- x\n  <pre>\n  code\n# Next\n",
+        "- x\n  <!--\n# Next\n",
+    ],
+)
+def test_html_indented_inside_a_list_item_hides_no_heading(text: str) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == ["Next"]
+
+
+def test_a_no_break_space_line_does_not_end_an_html_block() -> None:
+    text = "<div>\n\u00a0\n# Hidden\n\n# Shown\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Shown"]
 
 
 def test_comment_opener_inside_a_fence_is_code() -> None:

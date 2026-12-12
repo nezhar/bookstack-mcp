@@ -162,3 +162,11 @@ def test_after_heading_skips_a_heading_inside_a_pre_block() -> None:
     md = "<pre>\n# Setup\n</pre>\n\n# Setup\nBody\n"
     out = insert(md, "Added", "markdown", position="after_heading", section="Setup")
     assert out == "<pre>\n# Setup\n</pre>\n\n# Setup\n\nAdded\n\nBody\n"
+
+
+def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
+    md = '## Install\n1. Click Save\n<img src="a.png" alt="">\n## Configure\nConfigure body\n'
+    out = insert(md, "Added", "markdown", position="section_end", section="Install")
+    assert out.startswith(
+        '## Install\n1. Click Save\n<img src="a.png" alt="">\n\nAdded\n## Configure'
+    )
