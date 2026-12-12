@@ -77,11 +77,15 @@ class Checks:
 
     ``must_grow`` is for inserted text that may already be on the page: the stored text
     must hold more copies of it than before the write.
+
+    ``must_change`` is the page as it was before a write that changes it: a stored text
+    identical to it means the write did not land, whatever the fragments say.
     """
 
     must_contain: list[str]
     must_not_contain: list[Removed]
     must_grow: list[Added] = dataclasses.field(default_factory=list)
+    must_change: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,10 +132,14 @@ def checks_for_edits(
     removed text that also occurs elsewhere checkable.
 
     Occurrences are counted on normalised text, except when the old text's
-    normalised form is empty or contained in the new one's (a markup-only change
-    such as a link's ``href`` or ``<b>`` to ``<em>``): those are counted on the raw
-    text, which still shows whether the write stuck. A markdown edit that changes only
-    whitespace (nesting a list item, a blank line before a table) is counted exactly.
+    normalised form is empty, contained in the new one's (a markup-only change such as
+    a link's ``href`` or ``<b>`` to ``<em>``) or not visible in ``before``'s normalised
+    text (an attribute): those are counted on the raw text, which still shows whether
+    the write stuck. A markdown edit that changes only whitespace (nesting a list item,
+    a blank line before a table) is counted exactly.
+
+    When the edits change the page, the stored text must also differ from ``before``,
+    so a write that was ignored never passes, even when every fragment check would.
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_not_contain: list[Removed] = []
@@ -139,6 +147,9 @@ def checks_for_edits(
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
         old_text = normalise(e.old_string, field)
+        hidden = (
+            bool(old_text) and e.old_string in before and old_text not in normalise(before, field)
+        )
         exact = (
             field == "markdown"
             and e.old_string != e.new_string
@@ -146,13 +157,14 @@ def checks_for_edits(
         )
         removed = Removed(
             e.old_string,
-            raw=not old_text or old_text in normalise(e.new_string, field),
+            raw=not old_text or hidden or old_text in normalise(e.new_string, field),
             exact=exact,
         )
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
             must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
-    return Checks(must_contain, must_not_contain)
+    changed = after != before if field == "markdown" else _markup(after) != _markup(before)
+    return Checks(must_contain, must_not_contain, must_change=before if changed else None)
 
 
 def checks_for_insert(content: str, field: SourceField, before: str | None = None) -> Checks:
@@ -173,6 +185,8 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
     short = sum(1 for a in checks.must_grow if _occurrences(stored, a.fragment, field) < a.at_least)
     failures = missing + present + short
+    if failures == 0 and stored == checks.must_change:
+        failures = 1  # every fragment check passed, but the page is as it was
     return Verification(failures == 0, failures)
 
 
