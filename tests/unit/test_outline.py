@@ -233,3 +233,43 @@ def test_code_span_in_heading_keeps_its_content() -> None:
     outline = build_outline("# Using `List<T>` and `&amp;`\n\n## a<b>c</b>d\n", "markdown")
     assert [h.text for h in outline] == ["Using `List<T>` and `&amp;`", "acd"]
     assert find_section(outline, "List<T>") is outline[0]
+
+
+API = (
+    "# API\n## GET /books\n### Example\nget\n### Notes\n"
+    "## POST /books\n### Example\npost\n### Notes\n"
+)
+
+
+def test_repeated_heading_is_ambiguous_and_lists_paths() -> None:
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(build_outline(API, "markdown"), "example")
+    assert err.value.candidates == ["API > GET /books > Example", "API > POST /books > Example"]
+    assert "' > '" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "path", ["POST /books > Example", "api>post /books>example", "API > POST /books > Example"]
+)
+def test_repeated_heading_is_found_by_its_path(path: str) -> None:
+    outline = build_outline(API, "markdown")
+    heading = find_section(outline, path)
+    assert API[heading.offset :].startswith("### Example\npost")
+
+
+def test_path_matching_several_headings_is_ambiguous() -> None:
+    text = "# A\n## B\n### C\n# D\n## B\n### C\n"
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(build_outline(text, "markdown"), "B > C")
+    assert err.value.candidates == ["A > B > C", "D > B > C"]
+
+
+def test_unknown_path_falls_back_to_not_found() -> None:
+    with pytest.raises(SectionNotFound):
+        find_section(build_outline(API, "markdown"), "PUT /books > Example")
+
+
+def test_heading_text_with_the_separator_matches_exactly() -> None:
+    outline = build_outline("# a > b\n## c\n", "markdown")
+    assert find_section(outline, "a > b") is outline[0]
+    assert find_section(outline, "a > b > c") is outline[1]

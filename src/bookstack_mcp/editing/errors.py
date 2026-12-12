@@ -22,14 +22,15 @@ class SectionNotFound(EditingError, LookupError):
 
 
 class SectionAmbiguous(EditingError, LookupError):
-    """Several headings contain the requested section name and none matches exactly."""
+    """Several headings match the requested section name equally well."""
 
     def __init__(self, name: str, candidates: Sequence[str]) -> None:
         self.name = name
         self.candidates = list(candidates)
         listing = ", ".join(repr(h) for h in self.candidates)
         super().__init__(
-            f"Section name {name!r} matches several headings: {listing}. Use the full heading text."
+            f"Section name {name!r} matches several headings: {listing}. Use the full heading "
+            "text, or a path of headings joined with ' > ' as listed here."
         )
 
 

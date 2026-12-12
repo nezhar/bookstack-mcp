@@ -86,19 +86,55 @@ def build_outline(text: str, field: SourceField) -> list[Heading]:
 def find_section(outline: Sequence[Heading], name: str) -> Heading:
     """Find a heading by exact case-insensitive text, falling back to a unique substring.
 
-    Raises ``SectionNotFound`` when nothing matches and ``SectionAmbiguous`` when
-    several headings contain ``name`` and none matches exactly.
+    A heading text used more than once is told apart by a path: the texts of the headings
+    above it and its own, joined with " > " ("POST /books > Example"), from any level
+    down. Raises ``SectionNotFound`` when nothing matches and ``SectionAmbiguous`` when
+    several headings match equally well, listing their paths.
     """
     wanted = name.strip().casefold()
-    for heading in outline:
-        if heading.text.casefold() == wanted:
-            return heading
+    paths = _paths(outline)
+    exact = [i for i, h in enumerate(outline) if h.text.casefold() == wanted]
+    if len(exact) == 1:
+        return outline[exact[0]]
+    if exact:
+        raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in exact])
+    if ">" in name:
+        wanted_path = _path_key(name)
+        by_path = [
+            i
+            for i, path in enumerate(paths)
+            if any(_path_key(">".join(path[-k:])) == wanted_path for k in range(1, len(path) + 1))
+        ]
+        if len(by_path) == 1:
+            return outline[by_path[0]]
+        if by_path:
+            raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in by_path])
     partial = [h for h in outline if wanted in h.text.casefold()]
     if not partial:
         raise SectionNotFound(name, [h.text for h in outline])
     if len(partial) > 1:
         raise SectionAmbiguous(name, [h.text for h in partial])
     return partial[0]
+
+
+_PATH_SEP = " > "
+
+
+def _paths(outline: Sequence[Heading]) -> list[list[str]]:
+    """Each heading's path: the texts of the headings it sits under, then its own."""
+    paths: list[list[str]] = []
+    above: list[Heading] = []
+    for heading in outline:
+        while above and above[-1].level >= heading.level:
+            above.pop()
+        paths.append([h.text for h in above] + [heading.text])
+        above.append(heading)
+    return paths
+
+
+def _path_key(path: str) -> str:
+    """A path compared case-insensitively, whatever the spacing around its '>'."""
+    return _PATH_SEP.join(part.strip() for part in path.split(">")).casefold()
 
 
 _RawHeading = tuple[int, str, str | None, int]
