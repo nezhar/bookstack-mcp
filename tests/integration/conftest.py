@@ -114,7 +114,7 @@ def run_tinker(php: str) -> str:
     return result.stdout + result.stderr
 
 
-def _token_php(email: str, credentials: Credentials) -> str:
+def _token_php(email: str, credentials: Credentials, expires: str) -> str:
     # forceFill: ApiToken only mass-assigns name and expires_at, so create()/fill() would save a
     # token without token_id/secret/user_id that never authenticates. The secret is stored hashed.
     return f"""
@@ -127,16 +127,18 @@ $token->forceFill([
   "token_id" => "{credentials.token_id}",
   "secret" => \\Illuminate\\Support\\Facades\\Hash::make("{credentials.token_secret}"),
   "user_id" => $user->id,
-  "expires_at" => \\Illuminate\\Support\\Carbon::now()->addYears(5)->format("Y-m-d"),
+  "expires_at" => \\Illuminate\\Support\\Carbon::now()->{expires}->format("Y-m-d"),
 ])->save();
 echo "PROVISION_OK id=" . $token->id . PHP_EOL;
 """
 
 
-def _provision_token(email: str, credentials: Credentials) -> None:
+def _provision_token(email: str, credentials: Credentials, *, expires: str = "addYears(5)") -> None:
+    """Create or reset ``credentials`` for the user ``email``. ``expires`` is a Carbon call on
+    now, such as ``subDay()`` for a token that has already expired."""
     output = ""
     for attempt in range(PROVISION_ATTEMPTS):
-        output = run_tinker(_token_php(email, credentials))
+        output = run_tinker(_token_php(email, credentials, expires))
         if "PROVISION_OK" in output:
             return
         if attempt + 1 < PROVISION_ATTEMPTS:

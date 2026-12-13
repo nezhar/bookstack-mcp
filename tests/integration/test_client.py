@@ -4,11 +4,12 @@ import asyncio
 import struct
 import uuid
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import pytest
 
 from bookstack_mcp.client import (
+    BookStackAuthError,
     BookStackClient,
     BookStackForbidden,
     BookStackNotFound,
@@ -17,9 +18,12 @@ from bookstack_mcp.client import (
     parse_version,
 )
 
-from .conftest import BookStackInstance, Credentials
+from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _provision_token
 
 pytestmark = pytest.mark.integration
+
+# A test-only token for the admin user, provisioned already expired.
+EXPIRED = Credentials("bsmcp-it-expired-00000000000000", "bsmcp-it-expired-secret-0000000")
 
 
 def _client(bookstack: BookStackInstance, credentials: Credentials) -> BookStackClient:
@@ -77,6 +81,25 @@ async def test_viewer_cannot_create(viewer: BookStackClient) -> None:
     with pytest.raises(BookStackForbidden) as info:
         await viewer.post_json("/books", {"name": f"it-viewer-{uuid.uuid4().hex}"})
     assert info.value.message
+
+
+async def test_expired_token_is_an_auth_error_with_a_renew_hint(
+    bookstack: BookStackInstance, tinker: Callable[[str], str]
+) -> None:
+    _provision_token(ADMIN_EMAIL, EXPIRED, expires="subDay()")
+    try:
+        async with _client(bookstack, EXPIRED) as client:
+            with pytest.raises(BookStackAuthError) as info:
+                await client.system()
+    finally:
+        tinker(
+            "\\BookStack\\Api\\ApiToken::query()"
+            f'->where("token_id", "=", "{EXPIRED.token_id}")->delete();'
+        )
+    # BookStack answers an expired token with a 403, not a 401.
+    assert info.value.status == 403
+    assert info.value.message == "The authorization token used has expired"
+    assert "renew" in info.value.hint.lower()
 
 
 async def test_system_returns_a_version(admin: BookStackClient, viewer: BookStackClient) -> None:

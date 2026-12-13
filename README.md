@@ -145,7 +145,8 @@ Run `bookstack-mcp check` first: it shows BookStack's answer and a hint. Tool er
 
 | Status | Meaning | Fix |
 | --- | --- | --- |
-| 401 | The token is wrong or expired. | Check `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`, or create a new token on the user. |
+| 401 | The token is wrong. | Check `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`, or create a new token on the user. |
+| 403 "The authorization token used has expired" | The token is past its expiry date. | Give the token a later expiry date, or create a new token and update `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. |
 | 403 "does not have permission to make API calls" | The user's role lacks "Access system API". | Add "Access system API" to the assistant's role. |
 | 403 on a write | The role may not create or update there. | Grant create or update permission on that book, chapter or page, or on the role. |
 | 404 | The item does not exist, or the assistant's user may not see it. | Check the id, and the view permissions of the assistant's role on that item. |

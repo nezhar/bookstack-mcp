@@ -99,6 +99,16 @@ async def test_forbidden_keeps_message_and_hints_api_access() -> None:
     assert "Access system API" in exc.hint
 
 
+async def test_expired_token_is_an_auth_error_with_a_renew_hint() -> None:
+    # BookStack's ApiTokenGuard answers an expired token with a 403, not a 401.
+    exc = await raised(bs_error(403, "The authorization token used has expired"))
+    assert type(exc) is BookStackAuthError
+    assert exc.status == 403
+    assert exc.message == "The authorization token used has expired"
+    assert "renew" in exc.hint.lower()
+    assert "BOOKSTACK_TOKEN_SECRET" in exc.hint
+
+
 async def test_validation_field_errors() -> None:
     exc = await raised(
         bs_error(
