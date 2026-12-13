@@ -298,6 +298,39 @@ async def test_retries_of_timed_out_reads_fit_the_budget() -> None:
     assert fake.now - 1000.0 == pytest.approx(30.0)
 
 
+class Timeouts(Script):
+    """A script that also records each attempt's read timeout."""
+
+    def __init__(self, *responses: httpx2.Response | Exception) -> None:
+        super().__init__(*responses)
+        self.timeouts: list[float] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.timeouts.append(request.extensions["timeout"]["read"])
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_a_retried_write_keeps_the_full_timeout(method: str) -> None:
+    # A 429 is refused before BookStack runs the route, so the write is sent again. The retry
+    # may store the page; cutting its timeout to what is left of the budget would report a
+    # stored write as failed, and the model might write it again.
+    fake = FakeTime()
+    script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
+    async with make_client(script, fake) as client:
+        send = client.post_json if method == "POST" else client.put_json
+        assert await send("/pages", {"name": "x"}) == {"ok": True}
+    assert script.timeouts == [30.0, 30.0]
+
+
+async def test_a_retried_read_gets_what_is_left_of_the_budget() -> None:
+    fake = FakeTime()
+    script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
+    async with make_client(script, fake) as client:
+        assert await client.get_json("/pages/1") == {"ok": True}
+    assert script.timeouts == [30.0, pytest.approx(1.75)]
+
+
 def test_backoff_steps_and_cap() -> None:
     policy = RetryPolicy(random=lambda: 0.0)
     assert [policy.backoff(n) for n in range(1, 8)] == [0.5, 1, 2, 4, 8, 8, 8]

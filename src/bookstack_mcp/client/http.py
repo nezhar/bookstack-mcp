@@ -37,7 +37,7 @@ from bookstack_mcp.client.ratelimit import (
     Sleep,
     TokenBucket,
 )
-from bookstack_mcp.client.retry import RetryPolicy
+from bookstack_mcp.client.retry import IDEMPOTENT_METHODS, RetryPolicy
 from bookstack_mcp.client.version import Features, Version, parse_version
 
 logger = logging.getLogger(__name__)
@@ -248,7 +248,8 @@ class BookStackClient:
         GET, HEAD and OPTIONS. An upload is retried only if every file stream can be rewound.
         The retry budget bounds the whole call from its first attempt: the attempts, the waits
         between them and the waits for a retry's token all count, no retry starts once it is
-        spent, and a retry's timeout is cut to what is left of it. Logs one line per attempt
+        spent, and a retried read's timeout is cut to what is left of it (a retried write
+        keeps the full timeout, since it may be stored). Logs one line per attempt
         and one per retry. With ``max_bytes`` the body is streamed and the read stops with
         ``BookStackResponseTooLarge`` past the limit.
         """
@@ -298,7 +299,10 @@ class BookStackClient:
                 left = self._retry.budget_s - spent_s()
                 if left <= 0:
                     raise
-                timeout = min(self._timeout, left)
+                if method.upper() in IDEMPOTENT_METHODS:
+                    # A retried write (after a 429) may be stored; cutting its timeout could
+                    # report a stored write as failed, so it keeps the full timeout.
+                    timeout = min(self._timeout, left)
                 attempt += 1
 
     async def _send(
