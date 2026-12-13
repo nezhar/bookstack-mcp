@@ -586,3 +586,46 @@ async def test_renamed_heading_still_pairs_when_nothing_else_reads_the_same(
     )
     assert out["content"] == "## Usage #\n\nusage text\n\n"
     assert out["notes"] == [HTML_ANCHOR_NOTE]
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "export", "section", "content"),
+    [
+        # Text after a line break reads as a heading in the view, as the quoted one does not.
+        (
+            "<h2>Usage</h2><p>usage text</p><p>x<br> ## Setup</p><p>more usage</p>"
+            "<blockquote><h2>Setup</h2><p>quoted setup</p></blockquote>",
+            "## Usage\n\nusage text\n\nx  \n ## Setup\n\nmore usage\n\n"
+            "> ## Setup\n> \n> quoted setup",
+            "Setup",
+            "<h2>Setup</h2><p>quoted setup</p></blockquote>",
+        ),
+        (
+            "<h1>Usage</h1><p>usage text</p><p>Setup<br>===</p><p>more usage</p>"
+            "<blockquote><h1>Setup</h1><p>quoted setup</p></blockquote>",
+            "# Usage\n\nusage text\n\nSetup  \n===\n\nmore usage\n\n> # Setup\n> \n> quoted setup",
+            "Setup",
+            "<h1>Setup</h1><p>quoted setup</p></blockquote>",
+        ),
+        # The view's section would end at that text.
+        (
+            "<h2>Usage</h2><p>usage text</p><p>x<br> ## Setup</p><p>more usage</p>"
+            "<blockquote><h2>Setup</h2><p>quoted setup</p></blockquote>",
+            "## Usage\n\nusage text\n\nx  \n ## Setup\n\nmore usage\n\n"
+            "> ## Setup\n> \n> quoted setup",
+            "Usage",
+            "<h2>Usage</h2><p>usage text</p><p>x<br> ## Setup</p><p>more usage</p><blockquote>",
+        ),
+    ],
+)
+async def test_text_that_reads_as_a_heading_in_the_view_is_no_heading(
+    make_server: MakeServer,
+    fake_bookstack: TextFakeBookStack,
+    raw_html: str,
+    export: str,
+    section: str,
+    content: str,
+) -> None:
+    out = await _html_section(make_server, fake_bookstack, raw_html, export, section)
+    assert out["content"] == content
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]

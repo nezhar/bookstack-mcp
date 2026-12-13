@@ -304,3 +304,23 @@ async def test_html_heading_is_never_paired_with_one_the_view_renames(
         assert out["notes"] == [SECTION_FROM_SOURCE_NOTE], section
         assert own in out["content"]
         assert other not in out["content"]
+
+
+async def test_text_that_reads_as_a_heading_in_the_view_is_never_paired(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The text after "x<br>" reads as a heading in the view, as the quoted one does not.
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        name="Paragraph",
+        html="<h2>Usage</h2><p>usage text</p><p>x<br> ## Setup</p><p>more usage</p>"
+        "<blockquote><h2>Setup</h2><p>quoted setup</p></blockquote>",
+    )
+    usage = await read(mcp, page_id=page["id"], section="Usage")
+    setup = await read(mcp, page_id=page["id"], section="Setup")
+
+    assert usage["notes"] == setup["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert "more usage" in usage["content"]
+    assert "quoted setup" in setup["content"]
+    assert "more usage" not in setup["content"]

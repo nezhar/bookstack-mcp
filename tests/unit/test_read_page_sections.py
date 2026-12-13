@@ -28,7 +28,9 @@ def test_long_outlines_are_paired_in_linear_time() -> None:
     view = build_outline(view_markdown, "markdown")
 
     started = time.perf_counter()
-    wanted, heading = _view_section(stored_html, stored, view, "GET /api/thing1200 > Example")
+    wanted, heading = _view_section(
+        stored_html, stored, view_markdown, view, "GET /api/thing1200 > Example"
+    )
     elapsed = time.perf_counter() - started
 
     assert wanted is stored[1200 * 4 + 2]

@@ -52,7 +52,8 @@ EXPORT_TOO_LARGE_NOTE = (
 SECTION_FROM_SOURCE_NOTE = (
     "This page is stored as HTML, and its markdown view cannot be matched to this section for "
     "sure (a heading there is no heading in the view, as in a quote, list, table or raw HTML, "
-    "reads differently, or repeats): this is the section of the stored HTML source instead."
+    "reads differently, or repeats, or the view reads text as a heading): this is the section "
+    "of the stored HTML source instead."
 )
 
 
@@ -214,7 +215,7 @@ async def read_page(
             section_name = heading.text
         else:
             stored = build_outline(source.text, source.field)
-            wanted, heading = _view_section(source.text, stored, outline, section)
+            wanted, heading = _view_section(source.text, stored, text, outline, section)
             section_name = wanted.text
             if heading is None:
                 text, field, heading = source.text, source.field, wanted
@@ -318,11 +319,11 @@ async def markdown_view(deps: Deps, page_id: int, name: str, source: PageSource)
 
 
 def _view_section(
-    html: str, stored: Sequence[Heading], view: Sequence[Heading], section: str
+    html: str, stored: Sequence[Heading], markdown: str, view: Sequence[Heading], section: str
 ) -> tuple[Heading, Heading | None]:
     """For an HTML page read as its markdown view: the heading ``section`` names, and the
     view's heading of the same section, or ``None`` when the view cannot be told to hold it.
-    ``stored`` is the outline of ``html``.
+    ``stored`` and ``view`` are the outlines of ``html`` and ``markdown``.
 
     ``section`` is matched against the stored HTML's headings, as format="outline" lists
     them ("Install the tool", not the view's "Install **the tool**"). A name found only in
@@ -339,7 +340,7 @@ def _view_section(
         return heading, heading
     index = next(i for i, h in enumerate(stored) if h is wanted)
     stored_keys = _stored_keys(html, stored)
-    view_keys = [_heading_key(h.level, h.text) for h in view]
+    view_keys = _view_keys(markdown, view)
     return wanted, _view_heading(stored, stored_keys, view, view_keys, index)
 
 
@@ -347,6 +348,9 @@ _VIEW_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _VIEW_MARKUP = re.compile(r"[\\*_`~]")
 # The view drops a closing run of "#" ("## Usage #" is "Usage" there), so neither side keeps one.
 _CLOSING_HASHES = re.compile(r"(?: #+)+$")
+# The view writes every HTML heading as an ATX line ("## Title"); a setext or indented heading
+# there is paragraph text that reads as one, as "Title<br>===" does.
+_VIEW_ATX = re.compile(r"#{1,6}[ \t]")
 _HTML_HEADING = re.compile(r"<h([1-6])\b[^>]*>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
 _HTML_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
 
@@ -375,23 +379,32 @@ def _stored_keys(html: str, stored: Sequence[Heading]) -> list[_HeadingKey]:
     return keys
 
 
+def _view_keys(markdown: str, view: Sequence[Heading]) -> list[_HeadingKey | None]:
+    """The keys of the view's headings; ``None`` for one the view did not write for an HTML
+    heading."""
+    return [
+        _heading_key(h.level, h.text) if _VIEW_ATX.match(markdown, h.offset) else None for h in view
+    ]
+
+
 def _view_heading(
     stored: Sequence[Heading],
     stored_keys: Sequence[_HeadingKey],
     view: Sequence[Heading],
-    view_keys: Sequence[_HeadingKey],
+    view_keys: Sequence[_HeadingKey | None],
     index: int,
 ) -> Heading | None:
     """The view's heading for ``stored[index]`` when the view's section under it is surely the
     same section; else ``None``.
 
     The view's headings are the stored ones in order, less those it writes as no heading
-    (empty ones, and ones in a quote, list item, table cell or raw HTML). ``_sure_pairs`` pairs
-    the headings that can stand for only one stored heading. The section is the view's when
-    its heading is so paired with ``stored[index]``, and the heading that ends it in the view
-    with the one that ends it in the HTML (an empty heading does not count there, as the view
-    leaves it out), or when both run to the end. Otherwise a missing, repeated or differently
-    written heading could make the view's section another one, or longer.
+    (empty ones, and ones in a quote, list item, table cell or raw HTML), plus paragraph text
+    that reads as one (with no key). ``_sure_pairs`` pairs the headings that can stand for only
+    one stored heading. The section is the view's when its heading is so paired with
+    ``stored[index]``, and the heading that ends it in the view with the one that ends it in
+    the HTML (an empty heading does not count there, as the view leaves it out), or when both
+    run to the end. Otherwise a missing, repeated or differently written heading could make the
+    view's section another one, or longer.
     """
     sure = _sure_pairs(stored_keys, view_keys)
     start = next((j for j, i in sure.items() if i == index), None)
@@ -412,15 +425,17 @@ def _view_heading(
     return view[start] if sure.get(view_end) == stored_end else None
 
 
-def _sure_pairs(stored: Sequence[_HeadingKey], view: Sequence[_HeadingKey]) -> dict[int, int]:
+def _sure_pairs(
+    stored: Sequence[_HeadingKey], view: Sequence[_HeadingKey | None]
+) -> dict[int, int]:
     """The view's headings that can stand for one stored heading only: view index to stored
-    index.
+    index. A view heading with no key (``None``) stands for none.
 
     Each view heading is matched, in order, to the earliest stored heading it can be, and then
     from the end to the latest one. Where both agree, every in-order matching pairs the two.
     Takes O(n log n) time for n headings.
     """
-    places: defaultdict[_HeadingKey, list[int]] = defaultdict(list)
+    places: defaultdict[_HeadingKey | None, list[int]] = defaultdict(list)
     for i, stored_key in enumerate(stored):
         places[stored_key].append(i)
     earliest: list[int | None] = []
