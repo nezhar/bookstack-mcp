@@ -253,3 +253,32 @@ async def test_names_bookstack_would_cut_or_drop_are_refused(
     result = await _call(server, {**base, **longest})
     assert not result.is_error
     assert _posted(fake_bookstack)["tags"] == longest["tags"]
+
+
+async def test_names_are_checked_as_bookstack_trims_them(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack trims every input string first (Laravel's TrimStrings): Unicode whitespace
+    # and invisible characters such as U+200B, U+FEFF and U+00AD, but not U+001C to U+001F.
+    server = make_server(tools=[create_page])
+    base = {"name": "Runbook", "book_id": 2, "markdown": "# Hi"}
+    for blank in ("\u200b", "\ufeff\u00ad", "\u3000 0 \u2028"):
+        result = await _call(server, {**base, "tags": [{"name": blank, "value": "x"}]})
+        assert result.is_error, repr(blank)
+        assert "blank" in result.content[0].text, repr(blank)
+    result = await _call(server, {**base, "name": "\u200b" + "n" * 192 + " "})
+    assert result.is_error
+    assert "191" in result.content[0].text
+    assert fake_bookstack.requests == []
+
+    fake_bookstack.add("POST", "/api/pages", _page())
+    padded = {
+        "name": " " + "n" * 191 + "\t",
+        "tags": [
+            {"name": "\u3000" + "t" * 191, "value": "v" * 191 + "\u200b"},
+            {"name": "\x1c", "value": "kept"},
+        ],
+    }
+    result = await _call(server, {**base, **padded})
+    assert not result.is_error, result.content
+    assert _posted(fake_bookstack)["tags"] == padded["tags"]

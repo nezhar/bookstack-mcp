@@ -283,3 +283,45 @@ async def test_longest_names_are_kept_whole(
     page = _read(admin_client, created["page_id"])
     assert page["name"] == created["name"] == "n" * NAME_MAX_CHARS
     assert [{"name": t["name"], "value": t["value"]} for t in page["tags"]] == tags
+
+
+async def test_names_count_once_bookstack_trims_them(
+    admin_mcp: Client, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # BookStack trims Unicode whitespace and invisible characters from both ends before it
+    # stores or drops anything, but keeps U+001C to U+001F.
+    longest = {"name": "t" * NAME_MAX_CHARS, "value": "v" * NAME_MAX_CHARS}
+    body = {
+        "book_id": sandbox_book,
+        "name": "\u3000 " + "n" * NAME_MAX_CHARS + "\u200b",
+        "markdown": "x",
+        "tags": [
+            {"name": "\u2003" + longest["name"], "value": longest["value"] + "\ufeff "},
+            {"name": "\u200b", "value": "zero width"},
+            {"name": "\ufeff\u00ad", "value": "invisible"},
+            {"name": "\x1c", "value": "kept"},
+        ],
+    }
+    response = api(admin_client, "POST", "/pages", json=body)
+    assert response.status_code == 200, response.text
+    page = _read(admin_client, response.json()["id"])
+    assert page["name"] == "n" * NAME_MAX_CHARS
+    assert sorted((t["name"], t["value"]) for t in page["tags"]) == sorted(
+        [(longest["name"], longest["value"]), ("\x1c", "kept")]
+    )
+
+    padded = [body["tags"][0], body["tags"][3]]
+    created = await _create(
+        admin_mcp, name=body["name"], book_id=sandbox_book, markdown="x", tags=padded
+    )
+    stored = _read(admin_client, created["page_id"])
+    assert stored["name"] == "n" * NAME_MAX_CHARS
+    assert sorted((t["name"], t["value"]) for t in stored["tags"]) == sorted(
+        [(longest["name"], longest["value"]), ("\x1c", "kept")]
+    )
+    refused = await admin_mcp.call_tool(
+        "create_page",
+        {"name": "Blank tag", "book_id": sandbox_book, "markdown": "x", "tags": [body["tags"][1]]},
+        raise_on_error=False,
+    )
+    assert refused.is_error
