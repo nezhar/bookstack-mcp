@@ -32,11 +32,12 @@ logger = logging.getLogger("bookstack_mcp")
 
 SYSTEM_ATTEMPTS = 3
 SYSTEM_RETRY_DELAY_S = 2.0
-SYSTEM_TIMEOUT_S = 10.0
+SYSTEM_TIMEOUT_S = 4.0
 """Per-attempt timeout at startup, so a hanging BookStack cannot stall the MCP handshake."""
-SYSTEM_DEADLINE_S = 30.0
-"""Wall-clock limit on the whole startup probe: the HTTP timeout only bounds the pause between
-reads, so a response that trickles in could otherwise hold up startup forever."""
+SYSTEM_DEADLINE_S = 5.0
+"""Wall-clock limit on the whole startup probe. The MCP handshake waits for it, and some MCP
+clients give a server only 10 s to answer; the HTTP timeout alone only bounds the pause
+between reads, so a response that trickles in could otherwise hold up startup forever."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)

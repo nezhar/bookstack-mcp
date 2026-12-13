@@ -110,7 +110,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack, or of a directory of CA certificates named by subject hash (as `openssl rehash` names them). When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
 
-Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left.
+Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds for BookStack's version, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway, assumes BookStack 26.05 and hides the tools that need 26.09 until it is restarted.
 
 ### Limiting the server to some shelves and books
 
