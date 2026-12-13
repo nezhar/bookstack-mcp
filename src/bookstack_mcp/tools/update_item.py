@@ -201,6 +201,10 @@ async def _update_shelf(
         # A book joining or leaving a scoped shelf changes the scope: each needs write already.
         joining = [b for b in wanted if b not in current]
         leaving = [b for b in current if b not in wanted]
+        if joining or leaving:
+            # The cached shelf lists can be minutes old. A book taken off a scoped shelf since
+            # must not pass as writable, or putting it on this shelf would bring it back.
+            await deps.scope.refresh()
         for book in joining + leaving:
             await deps.scope.require(book, write=True)
 

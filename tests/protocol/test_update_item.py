@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 import httpx2
+import pytest
 from fastmcp import Client
 
 from bookstack_mcp.tools.update_item import update_item
@@ -365,22 +366,56 @@ async def test_scope_shelf_needs_its_own_write_entry(
     assert fake_bookstack.requests == []
 
 
-async def test_scope_books_joining_or_leaving_a_shelf_need_write(
-    make_server: MakeServer, fake_bookstack: FakeBookStack
-) -> None:
-    ShelfStore(fake_bookstack, [3, 4])
-    fake_bookstack.add("GET", "/api/shelves/6", _shelf([]))
-    server = _server(make_server, scope=SCOPE)
-    for args, message in (
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
         ({"add_books": [9]}, "Book 9 is not in this server's scope"),
         ({"add_books": [1]}, "Book 1 is read-only for this server"),
         ({"remove_books": [4]}, "Book 4 is read-only for this server"),
         ({"books": [3, 1]}, "Book 1 is read-only for this server"),
         ({"books": [3]}, "Book 4 is read-only for this server"),
         ({"books": []}, "Book 4 is read-only for this server"),
-    ):
-        assert (await _error(server, kind="shelf", id=7, **args)).startswith(message)
+    ],
+)
+async def test_scope_books_joining_or_leaving_a_shelf_need_write(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, args: dict[str, Any], message: str
+) -> None:
+    ShelfStore(fake_bookstack, [3, 4])
+    fake_bookstack.add("GET", "/api/shelves/6", _shelf([]))
+    server = _server(make_server, scope=SCOPE)
+    assert (await _error(server, kind="shelf", id=7, **args)).startswith(message)
     assert _paths(fake_bookstack, "PUT") == []
+
+
+async def test_scope_book_taken_off_its_shelf_cannot_come_back(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    store = ShelfStore(fake_bookstack, [3, 5])
+    fake_bookstack.add("PUT", "/api/books/5", _book(id=5, name="x"))
+    server = _server(make_server, scope="shelf:7=write")
+    assert (await _ok(server, kind="book", id=5, name="x"))["verified"] is True
+
+    store.books = [3]  # someone takes book 5 off shelf 7 while the scope's list is cached
+    message = await _error(server, kind="shelf", id=7, add_books=[5])
+    assert message.startswith("Book 5 is not in this server's scope")
+    assert _paths(fake_bookstack, "PUT") == ["/api/books/5"]
+    assert store.books == [3]
+
+
+async def test_scope_book_taken_off_another_shelf_cannot_join(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    store = ShelfStore(fake_bookstack, [3])
+    shelf6 = [5]
+    fake_bookstack.add("GET", "/api/shelves/6", lambda _r: _shelf(shelf6, id=6))
+    fake_bookstack.add("PUT", "/api/books/5", _book(id=5, name="x"))
+    server = _server(make_server, scope="shelf:7=write,shelf:6=write")
+    assert (await _ok(server, kind="book", id=5, name="x"))["verified"] is True
+
+    shelf6.clear()  # someone takes book 5 off shelf 6
+    message = await _error(server, kind="shelf", id=7, add_books=[5])
+    assert message.startswith("Book 5 is not in this server's scope")
+    assert store.books == [3]
 
 
 async def test_scope_shelf_change_refreshes_the_scope(
