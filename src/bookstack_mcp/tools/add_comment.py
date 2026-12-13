@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client import BookStackServerError, BookStackUnavailable
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.anchor import Anchor, AnchorError, anchor_text, find_anchor
 from bookstack_mcp.content.comments import comment_html, comment_tree, walk
@@ -133,7 +134,16 @@ async def add_comment(
         body["content_ref"] = anchor.content_ref
         anchored = anchor.text
 
-    created: Mapping[str, Any] = await deps.client.post_json("/comments", body)
+    try:
+        created: Mapping[str, Any] = await deps.client.post_json("/comments", body)
+    except (BookStackServerError, BookStackUnavailable) as exc:
+        # The request may have reached BookStack before the answer was lost, and a POST is
+        # not repeated: say so, so that a retry does not post the comment twice.
+        exc.hint = (
+            f"The comment may have been stored all the same: call list_comments with "
+            f"page_id={page_id} before trying again, so that it is not added twice. {exc.hint}"
+        )
+        raise
     notes: list[str] = []
     if anchored is not None and created.get("content_ref") != body["content_ref"]:
         notes.append("BookStack did not store the anchor: the comment was added without a quote.")

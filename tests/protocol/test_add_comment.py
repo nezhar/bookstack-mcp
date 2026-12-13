@@ -199,6 +199,37 @@ async def test_permission_errors_are_mapped(
     assert message.startswith("BookStack error (HTTP 403): You do not have permission")
 
 
+def timed_out(request: httpx2.Request) -> Any:
+    raise httpx2.ReadTimeout("no answer", request=request)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "start"),
+    [
+        (502, {"error": {"code": 502, "message": "Bad gateway"}}, "BookStack error (HTTP 502)"),
+        (200, timed_out, "BookStack error: BookStack did not answer POST /api/comments in time"),
+    ],
+)
+async def test_a_comment_that_may_have_been_stored_says_so(
+    make_server: MakeServer, bookstack: FakeBookStack, status: int, body: Any, start: str
+) -> None:
+    bookstack.add("POST", "/api/comments", body, status=status)
+    message = await error(server(make_server), page_id=5, text="x")
+    assert message.startswith(start)
+    assert "The comment may have been stored all the same: call list_comments with " in message
+    assert "page_id=5 before trying again" in message
+    assert len(writes(bookstack)) == 1  # a POST is never repeated
+
+
+async def test_a_refused_comment_does_not_say_it_may_be_stored(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    invalid = {"error": {"code": 422, "message": "The given data was invalid."}}
+    bookstack.add("POST", "/api/comments", invalid, status=422)
+    message = await error(server(make_server), page_id=5, text="x")
+    assert "may have been stored" not in message
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
