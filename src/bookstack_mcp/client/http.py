@@ -305,10 +305,20 @@ class BookStackClient:
             ) as response:
                 status = response.status_code
                 if status >= 300:
-                    body = await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                    try:
+                        body = await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                    except httpx2.DecodingError:  # map the status without BookStack's message
+                        body = b""
                     raise error_for_status(status, response.headers, body)
                 body = await _read_limited(response, max_bytes)
                 return RawResponse(status, response.headers, body)
+        except httpx2.DecodingError as exc:
+            raise BookStackError(
+                f"Could not decode BookStack's response to {method} {api_path} "
+                f"({type(exc).__name__}).",
+                hint="A proxy in front of BookStack may be sending a broken compressed body; "
+                "check its compression settings.",
+            ) from None
         except httpx2.TimeoutException as exc:
             raise BookStackUnavailable(
                 f"BookStack did not answer {method} {api_path} in time ({type(exc).__name__})."

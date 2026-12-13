@@ -3,6 +3,7 @@
 import email.utils
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
@@ -248,3 +249,27 @@ async def test_system_rejects_unexpected_body() -> None:
     async with client_for(httpx2.Response(200, json={"nope": 1})) as client:
         with pytest.raises(BookStackError, match="unexpected body"):
             await client.system()
+
+
+def broken_gzip(status: int) -> httpx2.Response:
+    """A body that claims gzip but is not, as a misconfigured proxy may send. Streamed, so
+    that it is decoded while the client reads it, as from a real connection."""
+
+    async def body() -> AsyncIterator[bytes]:
+        yield b"not gzip"
+
+    return httpx2.Response(status, content=body(), headers={"content-encoding": "gzip"})
+
+
+async def test_undecodable_body_is_a_bookstack_error() -> None:
+    exc = await raised(broken_gzip(200))
+    assert type(exc) is BookStackError
+    assert "decode" in exc.message
+    assert "proxy" in exc.hint
+    assert exc.__cause__ is None
+
+
+async def test_undecodable_error_body_keeps_the_status_mapping() -> None:
+    exc = await raised(broken_gzip(503))
+    assert isinstance(exc, BookStackServerError)
+    assert exc.status == 503
