@@ -191,9 +191,10 @@ _ONCE_IN_TABLE = frozenset({"caption", "thead", "tfoot"})
 # Elements that hold no text but whitespace between their children.
 _NO_TEXT = frozenset(_REQUIRED) | {"colgroup", "table"}
 _BAD_URL = re.compile("javascript:|vbscript:|data:", re.IGNORECASE)
-# Text HTMLPurifier or the browser changes: control characters (a CR becomes a LF), and
-# characters XML does not allow.
-_ODD_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufdd0-\ufdef\ufffe\uffff]")
+# Text HTMLPurifier or the browser changes: control characters (a CR becomes a LF),
+# characters XML does not allow, and byte order marks, which HTMLPurifier drops when the
+# page holds any of the others.
+_ODD_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufdd0-\ufdef\ufeff\ufffe\uffff]")
 _HTML_SPACE = re.compile("[ \t\n\r\x0c]*")
 # Elements whose content parsers read differently (as text, or not at all).
 _RAW_TEXT = frozenset(
@@ -328,6 +329,8 @@ class _Builder(HTMLParser):
                 parent.stage = stage
         if tag in _VOID:
             return True  # without text, so what filters remove of it does not matter
+        if element_id is not None and _ODD_TEXT.search(element_id):
+            return False  # HTMLPurifier strips those characters from the id too
         return element_id not in self._names and not any(
             name == "srcdoc" or (value and _BAD_URL.search(value)) for name, value in attrs
         )

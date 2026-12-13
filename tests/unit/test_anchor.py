@@ -586,6 +586,9 @@ def test_ordinary_content_above_an_include_is_anchored_on_its_stored_source() ->
         "A <font color=red>font</font> tag",
         "Odd\x0ccharacters",
         "Odd&#13;characters",
+        # HTMLPurifier drops byte order marks when the page holds a control character
+        "Odd\ufeffcharacters",
+        "Odd&#xFEFF;characters",
     ],
 )
 def test_content_bookstack_shows_differently_is_not_anchored(part: str) -> None:
@@ -622,6 +625,23 @@ def test_tables_and_lists_bookstack_rearranges_are_not_anchored(table: str) -> N
     page = scoped(table + "<p>{{@90}}</p>")
     with pytest.raises(AnchorError, match="shows differently from its stored source"):
         find_anchor(page, "Cell here.")
+
+
+@pytest.mark.parametrize(
+    "element_id",
+    [
+        "bkmrk-a\x85b",
+        "bkmrk-a\x7fb",
+        "bkmrk-a\x01b",
+        "bkmrk-a\ufffeb",
+    ],
+)
+def test_an_element_whose_id_bookstack_changes_is_not_anchored(element_id: str) -> None:
+    # HTMLPurifier strips these characters from the id: the page view has no such element.
+    # (BookStack's save turns a reference such as &#133; into the character itself.)
+    page = scoped(f'<div><p id="{element_id}">Text here.</p></div><p>{{{{@90}}}}</p>')
+    with pytest.raises(AnchorError, match="shows differently from its stored source"):
+        find_anchor(page, "Text here")
 
 
 def test_an_element_after_a_name_it_shares_is_not_anchored() -> None:
