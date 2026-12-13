@@ -18,7 +18,7 @@ from fastmcp import Client
 
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
-from bookstack_mcp.content.anchor import PageText, find_anchor
+from bookstack_mcp.content.anchor import PageText, find_anchor, hash_text
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 
@@ -353,3 +353,46 @@ async def test_comments_under_a_scope(
     assert outside == outside_list == missing
     assert page_comments(admin_client, read_page)["active"] == []
     assert page_comments(admin_client, outside_page)["active"] == []
+
+
+async def test_template_includes_and_filtered_text_under_a_scope(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    scoped_books: tuple[int, int, int, int],
+) -> None:
+    read_book, write_book, _, outside_page = scoped_books
+    scope = f"book:{read_book}=read,book:{write_book}=write"
+    tag = f"{{{{@{outside_page}}}}}"
+    template_page = create_page(
+        admin_client,
+        write_book,
+        html=f'<p id="bkmrk-own">Our own text.</p><template>{tag}</template>'
+        '<p id="bkmrk-end">The end.</p>',
+    )
+    button_page = create_page(
+        admin_client,
+        write_book,
+        html='<p id="bkmrk-btn">Press <button>OK</button> to go on.</p>'
+        f'<p id="bkmrk-inc">{tag}</p>',
+    )
+    # BookStack keeps the include tag inside the template, and resolves it when rendering.
+    assert tag in _expect(api(admin_client, "GET", f"/pages/{template_page}"), 200)["raw_html"]
+    shown = _expect(api(admin_client, "GET", f"/pages/{button_page}"), 200)
+    assert "OK" not in shown["html"]  # the content filters removed the button
+
+    async with mcp_client(bookstack, scope=scope) as mcp:
+        below = await error(mcp, "add_comment", page_id=template_page, text="x", quote="The end.")
+        own = await call(mcp, "add_comment", page_id=template_page, text="x", quote="own text")
+        filtered = await error(mcp, "add_comment", page_id=button_page, text="x", quote="to go on")
+    async with mcp_client(bookstack) as mcp:
+        unscoped = await call(mcp, "add_comment", page_id=button_page, text="x", quote="to go on")
+
+    assert below.startswith("The quote is not above the page's first page include")
+    assert read_comment(admin_client, own["id"])["content_ref"].startswith("bkmrk-own:")
+    assert "shows differently from its stored source" in filtered
+    # Without a scope the page view's text is anchored to, as the page view hashes it.
+    view = PageText.parse(shown["html"], title=shown["name"])
+    element = view.by_id("bkmrk-btn")
+    assert element is not None
+    ref = read_comment(admin_client, unscoped["id"])["content_ref"]
+    assert ref.startswith(f"bkmrk-btn:{hash_text(view.element_text(element))}:")
