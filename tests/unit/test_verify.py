@@ -280,3 +280,39 @@ def test_full_html_replacement_detects_unchanged_attributes() -> None:
     checks = Checks([], [], must_equal='<p><a href="new">Link</a></p><br/>')
     assert verify('<p id="bkmrk-link"><a href="new">Link</a></p><br>', "html", checks).verified
     assert not verify('<p id="bkmrk-link"><a href="old">Link</a></p><br>', "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("stored", "fragment"),
+    [
+        ("<p>&lt;b&gt;a&lt;/b&gt;</p>", "<b>a</b>"),
+        ("<p>&#60;b&#62;a&#x3C;/b&#x3e;</p>", "<b>a</b>"),
+        ("<p><b>a</b></p>", "&lt;b&gt;a&lt;/b&gt;"),
+        ("<pre>&lt;hr&gt;</pre>", "<pre><hr></pre>"),
+    ],
+)
+def test_escaped_tag_text_and_real_markup_are_kept_apart(stored: str, fragment: str) -> None:
+    assert not contains(stored, fragment, "html")
+
+
+@pytest.mark.parametrize(
+    ("stored", "fragment"),
+    [
+        ('<p id="bkmrk-x">x &gt; 5 &amp; y &lt; 3</p>', "<p>x > 5 & y < 3</p>"),
+        ('<p id="bkmrk-x">x &gt; 5</p>', "<p>x &#62; 5</p>"),
+        ('<p class="a" id="bkmrk-hi">Hi &amp; bye</p>', 'class="a">Hi & bye'),
+        ('<p title="a&gt;b" id="bkmrk-t">t</p>', '<p title="a>b">t'),
+        ('<p id="bkmrk-x">&lt;b&gt;a&lt;/b&gt;</p>', "<p>&lt;b&gt;a&lt;/b&gt;</p>"),
+    ],
+)
+def test_markup_fragments_match_bookstacks_escaping(stored: str, fragment: str) -> None:
+    assert contains(stored, fragment, "html")
+
+
+def test_edit_replacing_escaped_text_with_markup_is_checked_on_the_markup() -> None:
+    before = "<p>&lt;b&gt;a&lt;/b&gt;</p>"
+    edits = [Edit("&lt;b&gt;a&lt;/b&gt;", "<b>a</b>")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert not verify(before, "html", checks).verified
+    assert verify('<p id="bkmrk-a"><b>a</b></p>', "html", checks).verified

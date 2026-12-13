@@ -29,11 +29,11 @@ the markup itself, with BookStack's rewrites undone on both sides.
 """
 
 import dataclasses
-import html
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from bookstack_mcp.editing._markup import markup
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
 from bookstack_mcp.editing.replace import EditLike
@@ -41,11 +41,6 @@ from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
 _TAG = re.compile(r"<[A-Za-z/!][^>]*>")
-# What BookStack changes when it saves HTML: ids on top-level elements, `/>` endings and
-# single-quoted attributes.
-_BOOKSTACK_ID = re.compile(r'\s+id="bkmrk-[^"]*"')
-_SELF_CLOSING = re.compile(r"\s*/>")
-_SINGLE_QUOTED = re.compile(r"=\s*'([^']*)'")
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +112,7 @@ def contains(haystack: str, fragment: str, field: SourceField) -> bool:
     needle = normalise(fragment, field)
     if field != "html":
         return (needle or _collapse(fragment)) in _collapse(haystack)
-    in_markup = _markup(fragment) in _markup(haystack)
+    in_markup = markup(fragment) in markup(haystack)
     if not needle or _TAG.search(fragment):
         return in_markup
     return needle in normalise(haystack, field) or in_markup
@@ -167,7 +162,7 @@ def checks_for_edits(
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
             must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
-    changed = after != before if field == "markdown" else _markup(after) != _markup(before)
+    changed = after != before if field == "markdown" else markup(after) != markup(before)
     return Checks(must_contain, must_not_contain, must_change=before if changed else None)
 
 
@@ -205,14 +200,14 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
     if not needle:  # whitespace only: count it exactly
         return text.count(removed.fragment)
     if field == "html":
-        return _markup(text).count(_markup(removed.fragment))
+        return markup(text).count(markup(removed.fragment))
     return _collapse(text).count(needle)
 
 
 def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
     if field == "html" and (_TAG.search(fragment) or not normalise(fragment, field)):
-        haystack, needle = _markup(text), _markup(fragment)
+        haystack, needle = markup(text), markup(fragment)
     else:
         haystack, needle = normalise(text, field), normalise(fragment, field)
     if not needle:
@@ -231,17 +226,9 @@ def _equal(stored: str, sent: str, field: SourceField) -> bool:
     indentation, blank lines and hard line breaks carry meaning there.
     """
     if field == "html":
-        return _markup(stored) == _markup(sent)
+        return markup(stored) == markup(sent)
     return stored.strip() == sent.strip()
 
 
 def _collapse(text: str) -> str:
     return _SPACE.sub(" ", text).strip()
-
-
-def _markup(text: str) -> str:
-    """HTML with BookStack's save-time rewrites undone, entities decoded, whitespace collapsed."""
-    text = _BOOKSTACK_ID.sub("", text)
-    text = _SELF_CLOSING.sub(">", text)
-    text = _SINGLE_QUOTED.sub(r'="\1"', text)
-    return _collapse(html.unescape(text))
