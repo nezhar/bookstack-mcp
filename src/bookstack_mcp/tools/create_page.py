@@ -49,12 +49,23 @@ def _fits(what: str, text: str) -> str:
     return text
 
 
-def name_limit(what: str) -> AfterValidator:
+def name_limit(what: str, *, refuse_blank: bool = False) -> AfterValidator:
     """The validator for the name of a book, chapter, shelf or page (`what`, as in "book
-    name"): at most `NAME_MAX_CHARS` characters once BookStack trims it. A `None` passes."""
+    name"): at most `NAME_MAX_CHARS` characters once BookStack trims it. A `None` passes.
+
+    `refuse_blank` for updates: BookStack refuses a name that is blank once trimmed when it
+    creates an item, but stores it as an empty name on an update.
+    """
 
     def check(name: str | None) -> str | None:
-        return None if name is None else _fits(what, name)
+        if name is None:
+            return None
+        if refuse_blank and not bookstack_trim(name):
+            raise ValueError(
+                f"{what} must not be blank: BookStack trims whitespace and invisible characters "
+                f"from both ends and would store an empty {what}"
+            )
+        return _fits(what, name)
 
     return AfterValidator(check)
 

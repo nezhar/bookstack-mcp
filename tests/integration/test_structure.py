@@ -240,6 +240,22 @@ def test_bookstack_cuts_long_book_chapter_and_shelf_names(
     assert get(admin_client, f"/books/{sandbox_book}")["name"] == "b" * NAME_MAX_CHARS
 
 
+async def test_blank_names_are_refused_on_update(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    name = get(admin_client, f"/books/{sandbox_book}")["name"]
+    # Why: BookStack trims the name of an update and stores an empty one.
+    _expect(api(admin_client, "PUT", f"/books/{sandbox_book}", json={"name": " \u200b "}), 200)
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == ""
+    _expect(api(admin_client, "PUT", f"/books/{sandbox_book}", json={"name": name}), 200)
+
+    async with _mcp(bookstack) as mcp:
+        message = await error(mcp, "update_item", kind="book", id=sandbox_book, name="\u200b ")
+
+    assert "name must not be blank" in message
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == name
+
+
 async def test_names_are_limited_to_what_bookstack_keeps(
     bookstack: BookStackInstance,
     admin_client: httpx2.Client,

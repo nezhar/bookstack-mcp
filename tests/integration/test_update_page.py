@@ -142,6 +142,22 @@ async def test_rename_is_limited_to_what_bookstack_keeps(
     assert read_page(admin_client, page["id"])["name"] == longest
 
 
+async def test_blank_name_is_refused(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="Body text.")
+    # Why: BookStack trims the name of an update and stores an empty one.
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": " \u200b "}), 200)
+    assert read_page(admin_client, page["id"])["name"] == ""
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": "Named"}), 200)
+
+    result = await update(server, page_id=page["id"], name="\u3000\ufeff")
+
+    assert result.is_error
+    assert "page name must not be blank" in result.content[0].text
+    assert read_page(admin_client, page["id"])["name"] == "Named"
+
+
 async def test_replace_markdown_content(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:

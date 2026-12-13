@@ -538,6 +538,10 @@ async def test_changelog_is_not_sent_before_26_09(
         # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error.
         {"name": "x" * 192},
         {"name": "\u200b" + "x" * 192 + " "},
+        # BookStack trims a name and would store an empty one.
+        {"name": "   "},
+        {"name": "\u200b"},
+        {"name": "\ufeff\u00ad \u3000"},
     ],
 )
 async def test_invalid_input_is_refused_before_any_request(
@@ -546,6 +550,16 @@ async def test_invalid_input_is_refused_before_any_request(
     add_page(fake_bookstack, 7, markdown="text")
     result = await call(make_server(tools=[update_page]), page_id=7, **args)
     assert result.is_error
+    assert fake_bookstack.requests == []
+
+
+async def test_blank_name_is_refused_with_a_reason(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, markdown="text")
+    result = await call(make_server(tools=[update_page]), page_id=7, name="\u200b ")
+    assert result.is_error
+    assert "page name must not be blank" in result.content[0].text
     assert fake_bookstack.requests == []
 
 

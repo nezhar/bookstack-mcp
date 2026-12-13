@@ -141,6 +141,7 @@ async def test_argument_errors(make_server: MakeServer, fake_bookstack: FakeBook
             "Books 2 are in both add_books and remove_books",
         ),
         ({"kind": "book", "id": 2, "name": "   "}, "name must not be blank"),
+        ({"kind": "shelf", "id": 7, "name": "\u200b\ufeff"}, "name must not be blank"),
         # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error.
         ({"kind": "book", "id": 2, "name": "n" * 192}, "191"),
         ({"kind": "chapter", "id": 8, "name": "\u200b" + "n" * 192}, "191"),

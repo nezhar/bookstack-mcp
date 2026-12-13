@@ -65,7 +65,7 @@ async def update_item(
     name: Annotated[
         str | None,
         Field(description=f"New name, {NAME_LIMIT}.", min_length=1),
-        name_limit("name"),
+        name_limit("name", refuse_blank=True),
     ] = None,
     description: Annotated[
         str | None,
@@ -131,8 +131,6 @@ async def update_item(
     both = sorted(set(add_books or ()) & set(remove_books or ()))
     if both:
         raise ToolError(f"Books {_ids(both)} are in both add_books and remove_books; pick one.")
-    if name is not None and not name.strip():
-        raise ToolError("name must not be blank.")
 
     body: dict[str, Any] = {}
     if name is not None:

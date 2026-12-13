@@ -88,7 +88,7 @@ async def update_page(
     name: Annotated[
         str | None,
         Field(description=f"New page name, {NAME_LIMIT}.", min_length=1),
-        name_limit("page name"),
+        name_limit("page name", refuse_blank=True),
     ] = None,
     markdown: Annotated[
         str | None,
