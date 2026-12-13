@@ -511,3 +511,29 @@ async def test_repeated_section_is_never_taken_from_another_place(
     assert "List pages" not in whole["content"]
     assert last["content"] == "### Example\n\npages example"
     assert (last["content_format"], last["notes"]) == ("markdown", [HTML_ANCHOR_NOTE])
+
+
+async def _html_section(
+    make_server: MakeServer, fake: TextFakeBookStack, raw_html: str, export: str, section: str
+) -> dict[str, Any]:
+    """read_page's ``section`` of an HTML page whose markdown view is ``export``."""
+    fake.add("GET", "/api/pages/12", page(12, name="P", editor="wysiwyg", raw_html=raw_html))
+    fake.add_text("GET", "/api/pages/12/export/markdown", "# P\n\n" + export)
+    return await call(make_server(tools=[read_page]), page_id=12, section=section)
+
+
+async def test_heading_matched_only_from_one_end_is_not_paired(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack
+) -> None:
+    # The view's one "Install" can be the first stored one (matched from the start) or the
+    # quoted last one (matched from the end): it is paired with neither.
+    out = await _html_section(
+        make_server,
+        fake_bookstack,
+        "<h1>Linux</h1><p>intro</p><h2>Install</h2><p>linux install</p><h1></h1>"
+        "<blockquote><h2>Install</h2><p>quoted install</p></blockquote>",
+        "# Linux\n\nintro\n\n## Install\n\nlinux install\n\n\n> ## Install\n> \n> quoted install",
+        "> Install",
+    )
+    assert out["content"] == "<h2>Install</h2><p>quoted install</p></blockquote>"
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
