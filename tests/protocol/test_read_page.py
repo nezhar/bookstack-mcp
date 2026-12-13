@@ -406,3 +406,21 @@ async def test_grep_description_says_to_leave_out_the_cut_marks(
     grep_description = listed.input_schema["properties"]["grep"]["description"]
     assert "can be used as old_string" not in grep_description
     assert "between the '…' marks" in grep_description
+
+
+async def test_chunks_say_to_compare_updated_at(
+    make_server: MakeServer, fake_bookstack: Any
+) -> None:
+    # Each chunk, and an HTML page's metadata and markdown view, come from separate requests:
+    # a save in between mixes two versions, which updated_at shows.
+    fake_bookstack.add("GET", "/api/pages/5", page(5, markdown="y" * 3000))
+    server = make_server(tools=[read_page])
+    out = await call(server, page_id=5, max_chars=1000)
+    [note] = out["notes"]
+    assert "offset=1000" in note
+    assert "updated_at" in note
+    async with Client(server) as mcp:
+        [listed] = await mcp.list_tools()
+    description = " ".join((listed.description or "").split())
+    assert "compare updated_at" in description
+    assert "markdown view of an HTML page is read after its metadata" in description

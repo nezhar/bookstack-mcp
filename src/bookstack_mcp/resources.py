@@ -134,7 +134,9 @@ async def page(page_id: str, deps: Deps = CurrentDeps()) -> str:
     if window.truncated:
         footer.append(
             f"The page is cut here, after {window.returned_chars} of {window.total_chars} "
-            f"characters. To read on, call read_page with page_id={page_id_int} and "
+            "characters. A read_page answer with an updated_at other than "
+            f"{raw.get('updated_at')} means the page changed in between: read it again from "
+            f"offset 0. To read on, call read_page with page_id={page_id_int} and "
             f"offset={window.next_offset}."
         )
     content = window.content.rstrip() or "(This page is empty.)"

@@ -193,8 +193,10 @@ async def test_cut_page_names_the_read_page_call_that_reads_on(
 
     assert 900 <= offset <= 1000
     assert footer.endswith(
-        f"The page is cut here, after {offset} of {len(markdown)} characters. To read on, "
-        f"call read_page with page_id=12 and offset={offset}.\n"
+        f"The page is cut here, after {offset} of {len(markdown)} characters. A read_page "
+        f"answer with an updated_at other than {UPDATED} means the page changed in between: "
+        "read it again from offset 0. To read on, call read_page with page_id=12 and "
+        f"offset={offset}.\n"
     )
     assert body == "# Page 12\n\n" + markdown[:offset].rstrip()
     assert rest.content == markdown[offset : offset + rest.returned_chars]
