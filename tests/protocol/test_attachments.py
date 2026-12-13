@@ -444,6 +444,8 @@ async def test_upload_at_the_limit_is_sent(
         ({"link": "ftp://example.com/file"}, "link must be an http or https URL"),
         ({"link": "javascript:alert(1)"}, "link must be an http or https URL"),
         ({"link": "https://"}, "link must be an http or https URL"),
+        ({"link": "ht\ttps://example.com/a"}, "link must be an http or https URL"),
+        ({"link": "https://exa\nmple.com/"}, "link must be an http or https URL"),
         ({"link": "https://example.com", "filename": "a.txt"}, "filename only applies"),
         ({"file_base64": "not base64!"}, "file_base64 is not valid base64"),
         ({"file_base64": "data:text/plain;base64,eA=="}, "file_base64 is not valid base64"),

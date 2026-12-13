@@ -10,10 +10,11 @@ import base64
 import binascii
 import json
 import mimetypes
+import unicodedata
 from collections.abc import Mapping
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import mcp_types
 from fastmcp.exceptions import ToolError
@@ -380,7 +381,7 @@ async def add_attachment(
     if link is not None:
         if filename is not None:
             raise ToolError("filename only applies to file_base64; leave it out for a link.")
-        link = _check_link(link)
+        link = check_link(link)
     else:
         upload = check_upload(
             file_base64 or "", filename or _plain_name(name), deps.settings.max_upload_bytes
@@ -417,20 +418,32 @@ def markdown_link(name: str, url: str) -> str:
     return f"[{name}]({url})"
 
 
-def _check_link(link: str) -> str:
-    """The link, trimmed, when it is an http or https URL with a host; else a `ToolError`."""
+def check_link(link: str) -> str:
+    """The link, trimmed, when it is an http or https URL with a host; else a `ToolError`.
+
+    A link with whitespace or control characters inside is refused, since `urlsplit` drops
+    some of them: what is checked is then exactly what is sent, apart from the scheme.
+    """
     link = link.strip()
-    try:
-        parts = urlsplit(link)
-    except ValueError:
-        parts = None
+    parts = _split_link(link)
     if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
         raise ToolError(
-            "link must be an http or https URL with a host, such as https://example.com/doc."
+            "link must be an http or https URL with a host and without spaces or control "
+            "characters, such as https://example.com/doc."
         )
     # A lower-case scheme, as BookStack links to an attachment only when the link starts
     # with "http" (Attachment::getUrl).
     return parts.scheme + link[len(parts.scheme) :]
+
+
+def _split_link(link: str) -> SplitResult | None:
+    """`urlsplit(link)`, or `None` for a link with whitespace or control characters in it."""
+    if any(char.isspace() or unicodedata.category(char) == "Cc" for char in link):
+        return None
+    try:
+        return urlsplit(link)
+    except ValueError:
+        return None
 
 
 def check_upload(file_base64: str, filename: str, limit: int) -> tuple[str, bytes]:

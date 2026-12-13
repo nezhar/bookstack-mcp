@@ -8,7 +8,7 @@ import tracemalloc
 import pytest
 from fastmcp.exceptions import ToolError
 
-from bookstack_mcp.tools.attachments import check_upload
+from bookstack_mcp.tools.attachments import check_link, check_upload
 
 
 def test_whitespace_does_not_count_towards_the_limit() -> None:
@@ -43,3 +43,32 @@ def test_whitespace_is_dropped_in_one_copy() -> None:
         tracemalloc.stop()
     # The stripped text, its bytes and the decoded file; no piece per line.
     assert peak < 4 * len(payload)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "ht\ttps://example.com/a",
+        "\x01https://example.com/a",
+        "https://exa\nmple.com/",
+        "https://example.com/a b",
+        "https://example.com/a\x7f",
+        "https://example.com/\u00a0a",
+        "https://example.com/\u2028a",
+    ],
+)
+def test_links_with_whitespace_or_control_characters_are_refused(link: str) -> None:
+    with pytest.raises(ToolError, match="link must be an http or https URL"):
+        check_link(link)
+
+
+@pytest.mark.parametrize(
+    ("link", "sent"),
+    [
+        (" HTTPS://Example.com/A?b=1#c ", "https://Example.com/A?b=1#c"),
+        ("http://example.com", "http://example.com"),
+        ("https://example.com/Über", "https://example.com/Über"),
+    ],
+)
+def test_links_are_sent_as_they_were_checked(link: str, sent: str) -> None:
+    assert check_link(link) == sent
