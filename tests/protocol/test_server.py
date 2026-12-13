@@ -513,8 +513,8 @@ async def test_a_version_read_after_the_handshake_that_changes_no_tool_sends_not
 async def test_a_version_read_later_reaches_a_client_without_a_handshake(
     bookstack_client: BookStackClient,
 ) -> None:
-    # A 2026-07-28 client has no handshake and no list_changed notifications; it sees the
-    # tools at its next listing.
+    # A 2026-07-28 client makes no handshake and would get list_changed over
+    # subscriptions/listen, which FastMCP does not serve: it sees the tools at its next listing.
     late = LateVersion()
     server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
     async with asyncio.timeout(5), Client(server) as mcp:

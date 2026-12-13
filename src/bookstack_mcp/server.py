@@ -217,8 +217,9 @@ class ToolListAnnouncer(Middleware):
 
     It holds the clients' connections weakly, so a client that leaves is forgotten.
 
-    A 2026-07-28 client has no handshake and receives no such notification; it sees the
-    change at its next listing.
+    A 2026-07-28 client makes no handshake, and its protocol delivers the notification over
+    `subscriptions/listen`, which FastMCP 4.1.4 does not serve; it sees the change at its next
+    listing.
     """
 
     def __init__(self) -> None:
