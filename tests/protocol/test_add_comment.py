@@ -409,6 +409,61 @@ async def test_quotes_in_text_bookstack_filters_out_are_refused(
     assert writes(bookstack) == []
 
 
+TITLE_ONLY = "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted"
+# libxml2 2.9 (Debian bookworm, Ubuntu 24.04) switches to the charset a <meta> names when
+# BookStack renders a page, while 2.13 ignores it and saves such a page as written. In UTF-7,
+# "+AHsAewBA-90+AH0AfQ-" is "{{@90}}".
+UTF7_INCLUDES = [
+    '<meta charset="utf-7"><p id="bkmrk-inc">+AHsAewBA-90+AH0AfQ-</p>',
+    '<p id="bkmrk-x">x</p><p id="bkmrk-inc"><meta charset="UTF-7">+AHsAewBA-90+AH0AfQ- tail</p>',
+    '<meta http-equiv="Content-Type" content="text/html; charset=utf-7">'
+    '<p id="bkmrk-inc">+AHsAewBA-90+AH0AfQ-</p>',
+]
+
+
+@pytest.mark.parametrize("form", UTF7_INCLUDES)
+async def test_quotes_never_match_includes_in_another_charset(
+    make_server: MakeServer, bookstack: FakeBookStack, form: str
+) -> None:
+    intro = '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+    rendered = f'{intro}<p id="bkmrk-secret">{SECRET}</p>'
+    bookstack.add("GET", "/api/pages/5", page(html=rendered, raw_html=intro + form))
+    srv = server(make_server, scope=SCOPE)
+
+    secret = await error(srv, page_id=5, text="x", quote=SECRET)
+    assert secret == await error(srv, page_id=5, text="x", quote="Not on any page at all")
+    assert (await error(srv, page_id=5, text="x", quote="the intro")).startswith(TITLE_ONLY)
+    assert writes(bookstack) == []
+    titled = await call(srv, page_id=5, text="x", quote="Guide")
+    assert writes(bookstack)[0][2]["content_ref"].startswith("bkmrk-page-title:")
+    assert titled.structured_content["quote"] == "Guide"
+
+    # Without a scope nothing changes: the page view's text is what a quote matches.
+    unscoped = await call(server(make_server), page_id=5, text="x", quote=SECRET)
+    assert writes(bookstack)[1][2]["content_ref"].startswith("bkmrk-secret:")
+    assert unscoped.structured_content["quote"] == SECRET
+
+
+async def test_a_page_showing_double_braces_is_quoted_by_its_title_only_under_a_scope(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    # No include, but BookStack may read one in such a page: under a scope only the title.
+    html = (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+        '<pre id="bkmrk-tpl"><code>Hello {{ name }}!</code></pre>'
+    )
+    bookstack.add("GET", "/api/pages/5", page(html=html, raw_html=html))
+    srv = server(make_server, scope=SCOPE)
+    assert (await error(srv, page_id=5, text="x", quote="the intro")).startswith(TITLE_ONLY)
+    assert writes(bookstack) == []
+    await call(srv, page_id=5, text="x", quote="Guide")
+    assert writes(bookstack)[0][2]["content_ref"].startswith("bkmrk-page-title:")
+
+    unscoped = await call(server(make_server), page_id=5, text="x", quote="the intro")
+    assert writes(bookstack)[1][2]["content_ref"] == INTRO_REF
+    assert unscoped.structured_content["quote"] == "the intro"
+
+
 GUESSES = ["Alice earns 85000", "Alice earns 70000"]  # page 90 (outside the scope) has the first
 
 

@@ -441,6 +441,9 @@ def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() 
         ('<p id="bkmrk-a">Own text</p><!-- {{@90}} -->', None),
         ('<p id="bkmrk-a" title="{{@90}}">Own text</p>', None),
         ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{{@90}}"),
+        # BookStack may read an include in these: in UTF-7, "+AHsAewBA-" is "{{@"
+        ('<meta charset="utf-7"><p id="bkmrk-a">Own text</p><p>+AHsAewBA-90+AH0AfQ-</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>Hello {{ name }}</p>', None),
     ],
 )
 def test_include_tags_are_found_in_the_whole_stored_source(
@@ -452,7 +455,7 @@ def test_include_tags_are_found_in_the_whole_stored_source(
     assert text.limit is not None
     if text.first_include is None:  # not placed: only the title can be quoted
         assert text.limit == text.content_start
-        with pytest.raises(AnchorError, match="first page include"):
+        with pytest.raises(AnchorError, match="only the title of this page can be quoted"):
             find_anchor(text, "Own text")
 
 
@@ -543,6 +546,7 @@ def test_an_include_after_html_that_parsers_read_differently_puts_the_limit_at_t
         "<!-- a note -->",
         "<script>var a = 1;</script>",
         "<textarea>Text</textarea>",
+        '<meta charset="utf-7">',  # libxml2 2.9 reads what follows in that charset
     ],
 )
 def test_irregular_html_above_an_include_puts_the_limit_at_the_start(before: str) -> None:

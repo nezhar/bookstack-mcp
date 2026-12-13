@@ -34,6 +34,8 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal
 
+from bookstack_mcp.content.includes import may_hold_include
+
 __all__ = [
     "JS_WHITESPACE",
     "MAX_REF_LENGTH",
@@ -344,7 +346,8 @@ class _Builder(HTMLParser):
             self._pop_to(frozenset({"p"}), _BUTTON_SCOPE)
         if tag in _HEADINGS and self._stack and self._stack[-1].tag in _HEADINGS:
             self._pop()
-        if len(self._stack) < depth or tag in _RAW_TEXT:
+        # A <meta> may name a charset, which libxml2 2.9 reads the rest of the page in.
+        if len(self._stack) < depth or tag in _RAW_TEXT or tag == "meta":
             self._irregularity()
         element_id = next((value for name, value in attrs if name == "id"), None)
         valid = self._valid(tag, attrs, element_id)
@@ -581,15 +584,15 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
 
     With a scope, the rendered `html` may hold pages outside the scope, which BookStack pulls
     in through page includes (`{{@id}}`) as the API user. A page whose stored source
-    (`raw_html`, and `markdown` for a markdown page) has no include tag anywhere, entities
-    decoded, renders nothing but its own content, so its rendered `html` is used. Otherwise only
-    the stored source is used, which holds include tags as written, never the included content:
-    quotes are found in, and anchors resolved against, the page's own text only, and nothing
-    depends on the rendered `html`. New anchors must end before the first include tag, outside
-    the paragraph holding it, in content BookStack shows as stored (`Element.plain`): content
+    (`raw_html`, and `markdown` for a markdown page) cannot hold an include renders nothing but
+    its own content, so its rendered `html` is used. Otherwise only the stored source is used,
+    which holds include tags as written, never the included content: quotes are found in, and
+    anchors resolved against, the page's own text only, and nothing depends on the rendered
+    `html`. New anchors must end before the first include tag, outside the outermost
+    paragraph holding it, in content BookStack shows as stored (`Element.plain`): content
     there renders unchanged, while anything after it can move or change ids with the included
-    content. A tag the parse does not place (one in a comment or an attribute) puts the limit at
-    the content's start.
+    content. A tag the parse does not place (one in a comment or an attribute), or a page that
+    may hold an include the parse cannot see, puts the limit at the content's start.
     """
     title = str(page.get("name") or "")
     if scoped:
@@ -604,13 +607,19 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
 
 
 def _has_include_tag(raw_html: str, markdown: object) -> bool:
-    """Whether the stored source holds `{{@` anywhere, entities decoded and NULs dropped.
+    """Whether the stored source may hold an include: `{{@` anywhere, entities decoded and NULs
+    dropped, or what `may_hold_include` cannot rule out, such as `{{` or a `<meta>` naming a
+    charset (libxml2 2.9 reads the rest of the page in that charset when BookStack renders it,
+    where `+AHsAewBA-` is `{{@` in UTF-7, while 2.13 saves such a page as written).
 
     Wider than what BookStack resolves (it looks in text nodes only), so it errs towards
     treating a page as one with includes.
     """
     sources = [raw_html, markdown] if isinstance(markdown, str) else [raw_html]
-    return any(INCLUDE_MARK in unescape(source).replace("\0", "") for source in sources)
+    return any(
+        INCLUDE_MARK in unescape(source).replace("\0", "") or may_hold_include(source)
+        for source in sources
+    )
 
 
 # -- anchoring -------------------------------------------------------------------------
@@ -663,12 +672,21 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
                 "another passage, or leave out quote."
             )
         if not all(page.above_limit(e) for e in containing):
+            if page.first_include is None:
+                raise AnchorError(
+                    "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted: "
+                    "its stored source may include another page where this server cannot tell, "
+                    "as it shows {{ (an include tag reads {{@...}}) outside the page's text or "
+                    "in another form, or has a <meta> naming a charset, in which BookStack may "
+                    "read one. Quote the title, or leave out quote."
+                )
             raise AnchorError(
                 "The quote is not above the page's first page include ({{@...}}). With "
                 "BOOKSTACK_MCP_SCOPE set, a comment on a page with includes can only be anchored "
                 "to text above the include, outside the paragraph holding it, and only when the "
-                "HTML up to the include is regular: no comments or scripts, and every element "
-                "closed by its own end tag. Quote a passage from there, or leave out quote."
+                "HTML up to the include is regular: no comments, scripts or <meta> tags, and "
+                "every element closed by its own end tag. Quote a passage from there, or leave "
+                "out quote."
             )
         raise AnchorError(
             "The quote is not inside one paragraph, heading, list item or table cell that a "

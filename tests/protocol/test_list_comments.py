@@ -218,6 +218,36 @@ async def test_quotes_never_come_from_includes_outside_the_scope(
     assert SECRET not in str(scoped.structured_content)
 
 
+# libxml2 2.9 (Debian bookworm, Ubuntu 24.04) switches to the charset a <meta> names when
+# BookStack renders a page, while 2.13 ignores it and saves such a page as written. In UTF-7,
+# "+AHsAewBA-90+AH0AfQ-" is "{{@90}}".
+UTF7_INCLUDES = [
+    '<meta charset="utf-7"><p id="bkmrk-inc">+AHsAewBA-90+AH0AfQ-</p>',
+    '<p id="bkmrk-x">x</p><p id="bkmrk-inc"><meta charset="UTF-7">+AHsAewBA-90+AH0AfQ- tail</p>',
+    '<meta http-equiv="Content-Type" content="text/html; charset=utf-7">'
+    '<p id="bkmrk-inc">+AHsAewBA-90+AH0AfQ-</p>',
+]
+
+
+@pytest.mark.parametrize("form", UTF7_INCLUDES)
+async def test_quotes_never_come_from_includes_in_another_charset(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, form: str
+) -> None:
+    intro = '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+    fake_bookstack.add("GET", "/api/pages/5", {**including_page(), "raw_html": intro + form})
+
+    plain = await call(make_server(tools=[list_comments], toolsets="collab"), page_id=5)
+    scoped = await call(
+        make_server(tools=[list_comments], toolsets="collab", scope="book:1=read"), page_id=5
+    )
+
+    assert [c["quote"] for c in plain.structured_content["comments"]] == ["the intro", SECRET]
+    intro_comment, salary = scoped.structured_content["comments"]
+    assert (intro_comment["quote"], intro_comment["quote_status"]) == ("the intro", "resolved")
+    assert (salary["quote"], salary["quote_status"]) == (None, "missing")
+    assert SECRET not in str(scoped.structured_content)
+
+
 async def test_an_include_inside_a_template_is_not_read(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
