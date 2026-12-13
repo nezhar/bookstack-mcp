@@ -106,6 +106,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends per minute (1 to 10000). Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
+| `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` | `10000000` | Largest file `add_attachment` uploads, in bytes (1 to 1000000000); a larger file is refused before anything is sent. BookStack has its own limit, `FILE_UPLOAD_SIZE_LIMIT` (in MB, default 50). |
 | `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
 | `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack. When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
@@ -124,7 +125,7 @@ Ids are in the BookStack API's answers (`GET /api/shelves`, `GET /api/books`) an
 
 - A shelf entry covers the books on the shelf. The server reads the shelf at startup and again every five minutes, so a book added to the shelf is covered within about five minutes. A shelf the server cannot read covers no books until it can read it, and `bookstack-mcp check` fails.
 - A book entry decides for its book, whatever shelves the book is on. A book on several listed shelves can be written when any of them says `write`.
-- Pages and chapters belong to their book. A shelf itself is only shown when it is listed.
+- Pages and chapters belong to their book, attachments to their page's book. A shelf itself is only shown when it is listed.
 - `BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `read`.
 - An invalid entry stops the server at startup with a message naming the entry's position. So does a set but empty value, such as `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset: unset the variable for no limit. The startup log line shows the entries as ids and modes only.
 

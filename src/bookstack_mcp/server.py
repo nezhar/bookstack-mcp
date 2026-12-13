@@ -128,7 +128,8 @@ def register_tool(mcp: FastMCP[Any], spec: ToolSpec) -> Tool:
     """Add `spec` to `mcp` with its tags and annotations, wrapped by `tool_call`.
 
     The advertised input schema drops `additionalProperties: false`, since `LenientArguments`
-    ignores unknown arguments instead of rejecting them.
+    ignores unknown arguments instead of rejecting them. A tool returning a `ToolResult`
+    advertises the schema of its `output` model.
     """
     tool = Tool.from_function(
         tool_call(spec.name, spec.fn),
@@ -139,7 +140,10 @@ def register_tool(mcp: FastMCP[Any], spec: ToolSpec) -> Tool:
     )
     parameters = dict(tool.parameters)
     parameters.pop("additionalProperties", None)
-    return mcp.add_tool(tool.model_copy(update={"parameters": parameters}))
+    update: dict[str, Any] = {"parameters": parameters}
+    if spec.output is not None:
+        update["output_schema"] = spec.output_schema
+    return mcp.add_tool(tool.model_copy(update=update))
 
 
 class LenientArguments(Middleware):

@@ -44,6 +44,7 @@ def test_defaults() -> None:
     assert settings.requests_per_minute == 150
     assert settings.timeout_seconds == 30
     assert settings.max_read_chars == 20000
+    assert settings.max_upload_bytes == 10_000_000
     assert settings.verify_tls is True
     assert settings.ca_bundle is None
     assert settings.log_level == "INFO"
@@ -183,6 +184,7 @@ def test_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("BOOKSTACK_MCP_REQUESTS_PER_MINUTE", "10000")
     monkeypatch.setenv("BOOKSTACK_MCP_TIMEOUT_SECONDS", "600")
     monkeypatch.setenv("BOOKSTACK_MCP_MAX_READ_CHARS", "1000")
+    monkeypatch.setenv("BOOKSTACK_MCP_MAX_UPLOAD_BYTES", "1")
     monkeypatch.setenv("BOOKSTACK_MCP_VERIFY_TLS", "false")
     monkeypatch.setenv("BOOKSTACK_MCP_CA_BUNDLE", str(bundle))
     monkeypatch.setenv("BOOKSTACK_MCP_LOG_LEVEL", "debug")
@@ -192,6 +194,7 @@ def test_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert settings.requests_per_minute == 10000
     assert settings.timeout_seconds == 600
     assert settings.max_read_chars == 1000
+    assert settings.max_upload_bytes == 1
     assert settings.verify_tls is False
     assert settings.ca_bundle == bundle
     assert settings.log_level == "DEBUG"
@@ -206,6 +209,8 @@ def test_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         ("BOOKSTACK_MCP_TIMEOUT_SECONDS", "601"),
         ("BOOKSTACK_MCP_MAX_READ_CHARS", "999"),
         ("BOOKSTACK_MCP_MAX_READ_CHARS", "200001"),
+        ("BOOKSTACK_MCP_MAX_UPLOAD_BYTES", "0"),
+        ("BOOKSTACK_MCP_MAX_UPLOAD_BYTES", "1000000001"),
         ("BOOKSTACK_MCP_READ_ONLY", "maybe"),
         ("BOOKSTACK_MCP_LOG_LEVEL", "TRACE"),
         ("BOOKSTACK_MCP_CA_BUNDLE", "/nonexistent/ca.pem"),

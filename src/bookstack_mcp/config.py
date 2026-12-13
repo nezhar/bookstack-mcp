@@ -191,6 +191,12 @@ class Settings(BaseSettings):
     max_read_chars: int = Field(
         default=20000, ge=1000, le=200000, validation_alias="BOOKSTACK_MCP_MAX_READ_CHARS"
     )
+    max_upload_bytes: int = Field(
+        default=10_000_000,
+        ge=1,
+        le=1_000_000_000,
+        validation_alias="BOOKSTACK_MCP_MAX_UPLOAD_BYTES",
+    )
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
