@@ -320,8 +320,7 @@ def test_refs_longer_than_bookstack_stores_are_refused() -> None:
 
 def test_limit_refuses_quotes_past_it() -> None:
     html = '<p id="bkmrk-a">Above</p><p id="bkmrk-b">Tag {{@5}} here</p><p id="bkmrk-c">Below</p>'
-    rendered = '<p id="bkmrk-a">Above</p><p id="bkmrk-b">Tag  here</p><p id="bkmrk-c">Below</p>'
-    page = anchor_text({"name": "P", "html": rendered, "raw_html": html}, scoped=True)
+    page = anchor_text({"name": "P", "html": "", "raw_html": html}, scoped=True)
     assert find_anchor(page, "Above").element_id == "bkmrk-a"
     for quote in ("Tag", "{{@5}}", "Below"):
         with pytest.raises(AnchorError, match="first page include"):
@@ -457,50 +456,108 @@ def test_include_tags_are_found_in_the_whole_stored_source(
             find_anchor(text, "Own text")
 
 
-# Pages as BookStack 26.09 stores and renders them with the default APP_CONTENT_FILTERING (jhfa),
-# where page 90 (outside the scope) is '<p id="bkmrk-salary">Alice earns 85000</p>'.
-FILTERED_PAGE = {
-    "name": "Guide",
-    "raw_html": (
-        '<p id="bkmrk-a">Press <button>OK</button> to go on.</p>'
-        '<p id="bkmrk-b">See <a href="javascript:void(0)">the help</a> for more.</p>'
-        '<p id="bkmrk-c">Plain text.</p><p id="bkmrk-inc">{{@90}}</p>'
-    ),
-    "html": (
-        '<p id="bkmrk-a">Press  to go on.</p><p id="bkmrk-b">See  for more.</p>'
-        '<p id="bkmrk-c">Plain text.</p><p id="bkmrk-salary">Alice earns 85000</p>'
-    ),
-}
+# -- under a scope, a page with includes: its stored source only -------------------------
+
+PAD = " pad" * 10
 
 
-def test_text_the_page_view_shows_differently_is_not_anchored() -> None:
-    page = anchor_text(FILTERED_PAGE, scoped=True)
-    for quote in ("to go on", "for more", "OK"):
-        with pytest.raises(AnchorError, match="shows differently from its stored source"):
-            find_anchor(page, quote)
-    anchor = find_anchor(page, "Plain text")
-    assert anchor.content_ref == f"bkmrk-c:{hash_text('Plain text.')}:0-10"
-    # A comment made before on the stored text would show as outdated in the page view.
-    stored_ref = f"bkmrk-a:{hash_text('Press OK to go on.')}:9-17"
-    assert resolve(page, stored_ref).status == "outdated"
-    assert resolve(page, anchor.content_ref).status == "resolved"
+def scoped(raw_html: str, html: str = "") -> PageText:
+    """The text a page with `raw_html` is anchored in under a scope. With includes, `html` (the
+    rendered page, which holds included pages) must not matter."""
+    page = anchor_text({"name": "P", "raw_html": raw_html, "html": html}, scoped=True)
+    other = {"name": "P", "raw_html": raw_html, "html": f"<p>{SECRET}</p>"}
+    assert anchor_text(other, scoped=True) == page
+    return page
 
 
-@pytest.mark.parametrize("guess", ["Alice earns 85000", "Alice earns 70000"])
-def test_comparing_with_the_rendered_page_tells_nothing_about_includes(guess: str) -> None:
-    # The button is removed, and BookStack renames the included paragraph whose id it had.
-    page = {
-        "name": "Guide",
-        "raw_html": (
-            f'<p id="bkmrk-own">Note <button id="bkmrk-salary">{guess}</button> here.</p>'
-            '<p id="bkmrk-inc">{{@90}}</p>'
-        ),
-        "html": (
-            '<p id="bkmrk-own">Note  here.</p><p id="bkmrk-alice-earns-85000">Alice earns 85000</p>'
-        ),
-    }
+# Elements BookStack's content filters (APP_CONTENT_FILTERING) and HTMLPurifier keep as stored.
+ORDINARY = (
+    '<h2 id="bkmrk-h">A <em>heading</em></h2>'
+    '<p id="bkmrk-p">Some <strong>bold</strong>, <code>code</code> and '
+    '<a href="https://example.com/x?a=1&amp;b=2" target="_blank">a link</a>.<br>Next line.</p>'
+    '<ul id="bkmrk-ul">\n<li>One</li>\n<li>Two <a href="/books/x">here</a></li>\n</ul>'
+    '<ol id="bkmrk-ol"><li><p>Step</p><ul><li>Nested</li></ul></li></ol>'
+    '<table id="bkmrk-t">\n<colgroup><col width="50"></colgroup>\n<thead><tr><th>Head</th></tr>'
+    "</thead>\n<tbody>\n<tr>\n<td>Cell <s>old</s></td>\n</tr>\n</tbody>\n</table>"
+    '<blockquote id="bkmrk-q"><p>Quoted</p></blockquote>'
+    '<pre id="bkmrk-pre"><code class="language-py">print(1)\n</code></pre>'
+    '<ul id="bkmrk-tasks"><li><input type="checkbox" checked disabled> Task</li></ul>'
+    '<div id="bkmrk-d"><p>In a div <img src="/img.png" alt="x"></p></div>'
+    # Filters remove these, but they hold no text.
+    '<p id="bkmrk-void">An <img src="data:image/png;base64,AAAA"> image <input type=text></p>'
+)
+
+
+def test_ordinary_content_above_an_include_is_anchored_on_its_stored_source() -> None:
+    page = scoped(ORDINARY + "<p>{{@90}}</p>")
+    for quote, element in (
+        ("A heading", "bkmrk-h"),
+        ("bold, code and a link.Next", "bkmrk-p"),
+        ("Two here", "bkmrk-ul"),
+        ("Nested", "bkmrk-ol"),
+        ("Cell old", "bkmrk-t"),
+        ("Quoted", "bkmrk-q"),
+        ("print(1)", "bkmrk-pre"),
+        ("Task", "bkmrk-tasks"),
+        ("In a div", "bkmrk-d"),
+        ("An  image", "bkmrk-void"),
+    ):
+        assert find_anchor(page, quote).element_id == element
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "Press <button>OK</button> to go on",
+        'See <a href="javascript:void(0)">the help</a>',
+        'See <a href="JavaScript:void(0)">the help</a>',
+        'A <span data-x="vbscript:x">span</span>',
+        "A <select><option>choice</option></select>",
+        "A <template>hidden</template> part",
+        "An <mark-up>unknown</mark-up> tag",
+        "A <section>block</section> in a div",
+        "Nested <a href='/a'>links <a href='/b'>here</a></a>",
+        "A <font color=red>font</font> tag",
+        "Odd\x0ccharacters",
+        "Odd&#13;characters",
+    ],
+)
+def test_content_bookstack_shows_differently_is_not_anchored(part: str) -> None:
+    page = scoped(f'<div id="bkmrk-d">{part} here.</div><p>{{{{@90}}}}</p>')
     with pytest.raises(AnchorError, match="shows differently from its stored source"):
-        find_anchor(anchor_text(page, scoped=True), guess)
+        find_anchor(page, "here.")
+    stored = page.by_id("bkmrk-d")
+    assert stored is not None
+    # A comment made on the stored text would show as outdated in the page view.
+    ref = f"bkmrk-d:{hash_text(page.element_text(stored))}:"
+    assert resolve(page, ref).status == "outdated"
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "<table id='bkmrk-t'><tbody><tr><td>Cell here.</td></tr></tbody><tfoot><tr><td>F</td>"
+        "</tr></tfoot></table>",  # HTMLPurifier moves the footer up
+        "<table id='bkmrk-t'><caption>A</caption><caption>B</caption><tr><td>Cell here.</td>"
+        "</tr></table>",  # ... and drops a second caption
+        "<table id='bkmrk-t'>Text<tr><td>Cell here.</td></tr></table>",
+        "<table id='bkmrk-t'><tr><td>Cell here.</td></tr><tbody>\n</tbody></table>",
+        "<ul id='bkmrk-t'><li>Cell here.</li><ol>\n</ol></ul>",
+        # HTMLPurifier closes the row and table for the <q>: the cell after it moves out
+        "<table><tr><td>A</td><q>B</q><td id='bkmrk-t'>Cell here.</td></tr></table>",
+    ],
+)
+def test_tables_and_lists_bookstack_rearranges_are_not_anchored(table: str) -> None:
+    page = scoped(table + "<p>{{@90}}</p>")
+    with pytest.raises(AnchorError, match="shows differently from its stored source"):
+        find_anchor(page, "Cell here.")
+
+
+def test_an_element_after_a_name_it_shares_is_not_anchored() -> None:
+    # HTMLPurifier counts a link's name as an id and drops a later element's equal id.
+    page = scoped('<p><a name="bkmrk-b">x</a></p><p id="bkmrk-b">Text here.</p><p>{{@90}}</p>')
+    with pytest.raises(AnchorError, match="shows differently from its stored source"):
+        find_anchor(page, "Text here")
 
 
 # -- resolving refs --------------------------------------------------------------------

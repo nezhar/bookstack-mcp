@@ -247,6 +247,47 @@ async def test_an_include_inside_a_template_is_not_read(
     assert SECRET not in str(scoped.structured_content)
 
 
+def shared_id_page(guess: str, holder: str) -> dict[str, Any]:
+    """Page 5 as BookStack 26.09 stores and renders it, with the guess under the id bkmrk-salary
+    that page 90's '<p id="bkmrk-salary">Alice earns 85000</p>' has, in a paragraph holding the
+    include, nested in an inline element or in a <section> (which libxml2 keeps inside the
+    paragraph): page 90 comes first in the rendered html, and the guess's element is renamed."""
+    pad = " pad" * 10
+    if holder == "em":
+        own = f'<p id="bkmrk-own"><span id="bkmrk-salary">{guess}</span><em>{{{{@90}}}}</em>'
+        own += f"{pad}</p>"
+        shown = f'<p id="bkmrk-own"><span id="bkmrk-renamed">{guess}</span>{pad}</p>'
+    else:
+        own = f'<p id="bkmrk-salary">{guess}<section>{{{{@90}}}}</section>{pad}</p>'
+        shown = f'<p id="bkmrk-renamed">{guess}{pad}</p>'
+    return page(
+        raw_html=PAGE_HTML + own,
+        html=PAGE_HTML + '<p id="bkmrk-salary">Alice earns 85000</p>' + shown,
+    )
+
+
+@pytest.mark.parametrize("holder", ["em", "section"])
+async def test_anchors_near_a_moved_include_tell_nothing_about_it(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, holder: str
+) -> None:
+    # Page 5's own text under the id that page 90 (outside the scope) has too, in a paragraph
+    # holding the include: BookStack puts page 90 first, ids and all. Under a scope only page 5's
+    # stored source is read, so the answer is the same whatever page 90 holds.
+    server = make_server(tools=[list_comments], toolsets="collab", scope="book:1=read")
+    answers = []
+    for guess in ("Alice earns 85000", "Alice earns 70000"):
+        ref = f"bkmrk-salary:{hash_text(guess)}:0-17"
+        body = shared_id_page(guess, holder)
+        body["comments"] = {
+            "active": [node(comment(10, 1, None, "<p>?</p>", content_ref=ref))],
+            "archived": [],
+        }
+        fake_bookstack.add("GET", "/api/pages/5", body)
+        [listed] = (await call(server, page_id=5)).structured_content["comments"]
+        answers.append((listed["quote"] == guess, listed["quote_status"]))
+    assert answers[0] == answers[1]
+
+
 async def test_under_a_scope_changed_and_gone_anchors_look_alike(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:

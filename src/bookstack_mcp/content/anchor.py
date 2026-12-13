@@ -146,13 +146,79 @@ _GROUPS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # Their first newline is dropped by the HTML parser.
 _SKIP_FIRST_NEWLINE = frozenset({"pre", "listing", "textarea"})
 
+# What a page's stored source must keep to, under a scope, for the page view to show it as
+# stored. BookStack renders a page by parsing it with libxml2, resolving its includes, running
+# its content filters (APP_CONTENT_FILTERING) and HTMLPurifier, and the browser parses the
+# result again. Content made of the elements below, nested as HTML allows, with no attribute
+# that names a `javascript:`, `vbscript:` or `data:` URL, comes out of all of that unchanged.
+_PHRASING = frozenset(
+    {"a", "abbr", "b", "br", "cite", "code", "del", "dfn", "em", "i", "img", "input", "ins"}
+    | {"kbd", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "u", "var"}
+    | {"wbr"}
+)
+_FLOW = (
+    _PHRASING
+    | _HEADINGS
+    | frozenset({"blockquote", "div", "dl", "hr", "ol", "p", "pre", "table", "ul"})
+)
+_ROWS = frozenset({"tr"})
+_CHILDREN: dict[str, frozenset[str]] = {
+    **dict.fromkeys(_PHRASING | _HEADINGS | {"p", "pre", "dt"}, _PHRASING),
+    **dict.fromkeys(("blockquote", "caption", "dd", "div", "li", "td", "th"), _FLOW),
+    "ul": frozenset({"li"}),
+    "ol": frozenset({"li"}),
+    "dl": frozenset({"dt", "dd"}),
+    "table": frozenset({"caption", "colgroup", "thead", "tfoot", "tbody", "tr"}),
+    "colgroup": frozenset({"col"}),
+    "thead": _ROWS,
+    "tbody": _ROWS,
+    "tfoot": _ROWS,
+    "tr": frozenset({"td", "th"}),
+}
+# HTMLPurifier drops these when they hold none of the listed children, whitespace and all.
+_REQUIRED: dict[str, frozenset[str]] = {
+    "ul": frozenset({"li"}),
+    "ol": frozenset({"li"}),
+    "dl": frozenset({"dt", "dd"}),
+    "thead": _ROWS,
+    "tbody": _ROWS,
+    "tfoot": _ROWS,
+    "tr": frozenset({"td", "th"}),
+}
+# HTMLPurifier puts a table's parts in this order and drops a second caption.
+_TABLE_ORDER = {"caption": 0, "colgroup": 1, "thead": 2, "tfoot": 3, "tbody": 4, "tr": 4}
+_ONCE_IN_TABLE = frozenset({"caption", "thead", "tfoot"})
+# Elements that hold no text but whitespace between their children.
+_NO_TEXT = frozenset(_REQUIRED) | {"colgroup", "table"}
+_BAD_URL = re.compile("javascript:|vbscript:|data:", re.IGNORECASE)
+# Text HTMLPurifier or the browser changes: control characters (a CR becomes a LF), and
+# characters XML does not allow.
+_ODD_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufdd0-\ufdef\ufffe\uffff]")
+_HTML_SPACE = re.compile("[ \t\n\r\x0c]*")
+
+
+class _Open:
+    """An open element while parsing."""
+
+    __slots__ = ("index", "plain", "seen", "stage", "tag", "valid")
+
+    def __init__(self, tag: str, index: int | None, valid: bool) -> None:
+        self.tag = tag
+        self.index = index  # in _Builder.elements, for an element with an id
+        self.valid = valid  # allowed where it is, inside elements that are
+        self.plain = valid  # ...and so far everything inside it is as well
+        self.seen: set[str] = set()  # the tags of its children
+        self.stage = 0  # for a table: the latest of its parts so far
+
 
 @dataclass(frozen=True)
 class Element:
     """An element with an id: its text content is `PageText.text[start:end]`.
 
     `before_include` is false for an element that holds the page's first include tag or comes
-    after it in the document.
+    after it in the document. `plain` is
+    true for an element that BookStack shows as stored (see `_PHRASING`): allowed where it is,
+    holding only such elements, and closed by its own end tag.
     """
 
     id: str
@@ -160,6 +226,7 @@ class Element:
     end: int
     depth: int
     before_include: bool = True
+    plain: bool = True
 
 
 class _Builder(HTMLParser):
@@ -169,30 +236,47 @@ class _Builder(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.length = 0
-        # [id, start, end, depth, before_include]; ends are filled in on close
+        # [id, start, end, depth, before_include, plain]; ends and plain are set on close
         self.elements: list[list[Any]] = []
-        self._stack: list[tuple[str, int | None]] = []  # tag, index in elements
+        self._stack: list[_Open] = []
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
         self.include_at: int | None = None  # text offset of the first include tag
         self._tail = ""  # the text's last characters, for a tag split between data chunks
         self._inert_tail = ""
+        self._links = 0  # open <a> elements
+        # How many open elements, from the outermost, HTMLPurifier may close early.
+        self._closed_early = 0
+        self._names: set[str] = set()  # name attributes, and ids inside templates
 
     def add_text(self, text: str) -> None:
         self.parts.append(text)
         self.length += len(text)
 
-    def _pop(self) -> None:
-        tag, index = self._stack.pop()
-        if tag == "template":
+    def _spoil(self) -> None:
+        """The open element holds something BookStack does not show as stored."""
+        if self._stack:
+            self._stack[-1].plain = False
+
+    def _pop(self, *, by_end_tag: bool = False) -> None:
+        node = self._stack.pop()
+        self._closed_early = min(self._closed_early, len(self._stack))
+        if node.tag == "template":
             self._inert -= 1
-        if index is not None:
-            self.elements[index][2] = self.length
+        elif node.tag == "a":
+            self._links -= 1
+        required = _REQUIRED.get(node.tag)
+        plain = node.plain and by_end_tag and (required is None or bool(required & node.seen))
+        if node.index is not None:
+            self.elements[node.index][2] = self.length
+            self.elements[node.index][5] = plain
+        if not plain:
+            self._spoil()
 
     def _pop_to(self, tags: frozenset[str], stop: frozenset[str]) -> None:
         """Close the innermost open element named in `tags`, unless one in `stop` comes first."""
         for position in range(len(self._stack) - 1, -1, -1):
-            name = self._stack[position][0]
+            name = self._stack[position].tag
             if name in tags:
                 while len(self._stack) > position:
                     self._pop()
@@ -200,27 +284,64 @@ class _Builder(HTMLParser):
             if name in stop:
                 return
 
+    def _valid(self, tag: str, attrs: list[tuple[str, str | None]], element_id: str | None) -> bool:
+        """Whether an element starting here, with these attributes, is shown as stored."""
+        parent = self._stack[-1] if self._stack else None
+        allowed = _FLOW if parent is None else _CHILDREN.get(parent.tag, frozenset())
+        if tag not in allowed and parent is not None:
+            # HTMLPurifier closes the open elements up to one that allows the tag: what
+            # follows in them moves out (MakeWellFormed).
+            self._closed_early = len(self._stack)
+        if self._inert or self._closed_early or (parent is not None and not parent.valid):
+            return False
+        if tag not in allowed or (tag == "a" and self._links):
+            return False
+        if parent is not None:
+            again = tag in parent.seen
+            parent.seen.add(tag)
+            if parent.tag == "table":
+                stage = _TABLE_ORDER[tag]
+                if stage < parent.stage or (again and tag in _ONCE_IN_TABLE):
+                    parent.plain = False
+                    return False
+                parent.stage = stage
+        if tag in _VOID:
+            return True  # without text, so what filters remove of it does not matter
+        return element_id not in self._names and not any(
+            name == "srcdoc" or (value and _BAD_URL.search(value)) for name, value in attrs
+        )
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._skip_newline = False
         if tag in _GROUPS:
             self._pop_to(*_GROUPS[tag])
         if tag in _CLOSES_P:
             self._pop_to(frozenset({"p"}), _BUTTON_SCOPE)
-        if tag in _HEADINGS and self._stack and self._stack[-1][0] in _HEADINGS:
+        if tag in _HEADINGS and self._stack and self._stack[-1].tag in _HEADINGS:
             self._pop()
         element_id = next((value for name, value in attrs if name == "id"), None)
+        valid = self._valid(tag, attrs, element_id)
+        if self._inert and element_id is not None:
+            self._names.add(element_id)
+        self._names.update(value for name, value in attrs if name == "name" and value)
         index = None
         if element_id is not None and not self._inert:
             index = len(self.elements)
             before = self.include_at is None
-            self.elements.append([element_id, self.length, self.length, len(self._stack), before])
+            self.elements.append(
+                [element_id, self.length, self.length, len(self._stack), before, valid]
+            )
         if tag in _VOID:
+            if not valid:
+                self._spoil()
             return
-        self._stack.append((tag, index))
+        self._stack.append(_Open(tag, index, valid))
         if tag == "template":
             if not self._inert:
                 self._inert_tail = ""
             self._inert += 1
+        elif tag == "a":
+            self._links += 1
         self._skip_newline = tag in _SKIP_FIRST_NEWLINE
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -230,7 +351,12 @@ class _Builder(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._skip_newline = False
-        self._pop_to(frozenset({tag}), frozenset())
+        for position in range(len(self._stack) - 1, -1, -1):
+            if self._stack[position].tag == tag:
+                while len(self._stack) > position + 1:
+                    self._pop()
+                self._pop(by_end_tag=True)
+                return
 
     def handle_data(self, data: str) -> None:
         if self._skip_newline and data.startswith("\n"):
@@ -241,21 +367,26 @@ class _Builder(HTMLParser):
             if INCLUDE_MARK in window:
                 self._include_found(self.length)
             self._inert_tail = window[-2:]
-        else:
-            window = self._tail + data
-            if INCLUDE_MARK in window:
-                self._include_found(self.length - len(self._tail) + window.index(INCLUDE_MARK))
-            self._tail = window[-2:]
-            self.add_text(data)
+            return
+        window = self._tail + data
+        if INCLUDE_MARK in window:
+            self._include_found(self.length - len(self._tail) + window.index(INCLUDE_MARK))
+        self._tail = window[-2:]
+        if self._stack and (
+            _ODD_TEXT.search(data)
+            or (self._stack[-1].tag in _NO_TEXT and not _HTML_SPACE.fullmatch(data))
+        ):
+            self._spoil()
+        self.add_text(data)
 
     def _include_found(self, at: int) -> None:
         """The first include tag, at text offset `at` (a template's, for one inside it)."""
         if self.include_at is not None:
             return
         self.include_at = at
-        for _, index in self._stack:  # the elements around it hold it
-            if index is not None:
-                self.elements[index][4] = False
+        for node in self._stack:  # the elements around it hold it
+            if node.index is not None:
+                self.elements[node.index][4] = False
 
     def finish(self) -> None:
         self.close()
@@ -270,16 +401,11 @@ class PageText:
     `text` starts with the page name (the `bkmrk-page-title` heading), then a newline, then the
     content from `content_start` on. `first_include` is where the first page include tag is:
     its offset in `text`, or for a tag inside a `<template>` (whose content is not text, but
-    which BookStack resolves all the same) where the template is. `limit`, when set, is where
-    anchors must end: only elements that end there at the latest and close before the first
-    include tag (`Element.before_include`) can be anchored to.
+    which BookStack resolves all the same) where the template is.
 
-    `rendered`, set for a page read from its stored source, is the page as rendered. An element
-    above `limit` counts only if the rendered element with its id holds the same text:
-    BookStack's content filters remove some elements (buttons, form fields, scripts,
-    `javascript:` links) and repair invalid HTML, which changes the text the page view hashes.
-    That rendered element is always the page's own: content an include adds comes after it, and
-    BookStack renames an included element whose id an earlier element has.
+    `limit` is set for a page read from its stored source. Anchors must then end there at the
+    latest, in elements that close before the first include tag (`Element.before_include`) and
+    that BookStack shows as stored (`Element.plain`).
     """
 
     text: str
@@ -287,12 +413,11 @@ class PageText:
     content_start: int
     limit: int | None = None
     first_include: int | None = None
-    rendered: PageText | None = None
 
     @classmethod
     def parse(cls, html: str, *, title: str = "") -> PageText:
         builder = _Builder()
-        builder.elements.append([TITLE_ID, 0, len(title), 0, True])
+        builder.elements.append([TITLE_ID, 0, len(title), 0, True, True])
         builder.add_text(title + "\n")
         content_start = builder.length
         # The HTML parser reads every CR LF and lone CR as LF before anything else.
@@ -370,32 +495,15 @@ class PageText:
     def above_limit(self, element: Element) -> bool:
         return self.limit is None or (element.end <= self.limit and element.before_include)
 
-    @cached_property
-    def _rendered_as_stored(self) -> dict[Element, bool]:
-        return {}
-
-    def renders_as_stored(self, element: Element) -> bool:
-        """For an element above `limit`: whether the rendered page shows its text unchanged.
-
-        Never compares an element below `limit`, whose id may be on included content.
-        """
-        if self.rendered is None:
-            return True
-        if not self.above_limit(element):
-            return False
-        if element not in self._rendered_as_stored:
-            shown = self.rendered.by_id(element.id)
-            self._rendered_as_stored[element] = shown is not None and self.rendered.element_text(
-                shown
-            ) == self.element_text(element)
-        return self._rendered_as_stored[element]
+    def shown_as_stored(self, element: Element) -> bool:
+        """Whether the page view shows `element`'s text as this page text has it: always for
+        rendered html; for a stored source (`limit` set), when the element is plain."""
+        return self.limit is None or element.plain
 
     def anchorable(self, element: Element) -> bool:
         """Whether a new anchor may lead to `element`."""
         return (
-            self.refers_to(element)
-            and self.above_limit(element)
-            and self.renders_as_stored(element)
+            self.refers_to(element) and self.above_limit(element) and self.shown_as_stored(element)
         )
 
 
@@ -409,10 +517,12 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
     (`raw_html`, and `markdown` for a markdown page) has no include tag anywhere, entities
     decoded, renders nothing but its own content, so its rendered `html` is used. Otherwise only
     the stored source is used, which holds include tags as written, never the included content:
-    quotes are found in, and anchors resolved against, the page's own text only, and new
-    anchors must end before the first include tag. Content up to there renders unchanged, while
-    anything after it can move or change ids with the included content. A tag the parse does
-    not place (one in a comment or an attribute) puts the limit at the content's start.
+    quotes are found in, and anchors resolved against, the page's own text only, and nothing
+    depends on the rendered `html`. New anchors must end before the first include tag, outside
+    the paragraph holding it, in content BookStack shows as stored (`Element.plain`): content
+    there renders unchanged, while anything after it can move or change ids with the included
+    content. A tag the parse does not place (one in a comment or an attribute) puts the limit at
+    the content's start.
     """
     title = str(page.get("name") or "")
     if scoped:
@@ -421,9 +531,7 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
             stored = PageText.parse(raw if isinstance(raw, str) else "", title=title)
             first = stored.first_include
             limit = stored.content_start if first is None else max(first, stored.content_start)
-            rendered = page.get("html") if isinstance(raw, str) else None
-            shown = PageText.parse(rendered, title=title) if isinstance(rendered, str) else None
-            return replace(stored, limit=limit, rendered=shown)
+            return replace(stored, limit=limit)
     rendered = page.get("html")
     return PageText.parse(rendered if isinstance(rendered, str) else "", title=title)
 
@@ -476,15 +584,16 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
     around = [e for e in containing if page.anchorable(e)]
     if not around:
         if any(
-            page.refers_to(e) and page.above_limit(e) and not page.renders_as_stored(e)
+            page.refers_to(e) and page.above_limit(e) and not page.shown_as_stored(e)
             for e in containing
         ):
             raise AnchorError(
                 "The quote is in a part of the page that BookStack shows differently from its "
-                "stored source: it removes buttons, form fields, scripts and javascript: links "
-                "and repairs invalid HTML. With BOOKSTACK_MCP_SCOPE set, a page with includes "
-                "is anchored by its stored source, so an anchor there would show as outdated at "
-                "once; quote another passage, or leave out quote."
+                "stored source, or may: it removes buttons, form fields, scripts and javascript: "
+                "links, and rearranges HTML it does not allow. With BOOKSTACK_MCP_SCOPE set, a "
+                "page with includes is anchored by its stored source, and only in paragraphs, "
+                "headings, lists, tables and the like that BookStack shows as stored; quote "
+                "another passage, or leave out quote."
             )
         if not all(page.above_limit(e) for e in containing):
             raise AnchorError(
@@ -537,7 +646,7 @@ def resolve(page: PageText, content_ref: str) -> Resolved:
 
     - `missing`: no element has the ref's id.
     - `outdated`: the element's text changed since the comment was made (its hash differs), or
-      it is shown differently from its stored source (see `PageText.rendered`).
+      for a stored source, the page view may show it differently (`PageText.shown_as_stored`).
     - `resolved`: the quote is the text in the ref's range, or the whole element's text when the
       ref has no range; whitespace runs become single spaces, and long quotes are cut.
     """
@@ -547,9 +656,7 @@ def resolve(page: PageText, content_ref: str) -> Resolved:
     element = page.by_id(element_id)
     if element is None:
         return Resolved("missing")
-    if page.element_hash(element) != ref_hash or (
-        page.above_limit(element) and not page.renders_as_stored(element)
-    ):
+    if page.element_hash(element) != ref_hash or not page.shown_as_stored(element):
         return Resolved("outdated")
     text = page.element_text(element)
     units = text.encode("utf-16-le")

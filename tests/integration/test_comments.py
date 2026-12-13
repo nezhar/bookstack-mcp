@@ -18,7 +18,7 @@ from fastmcp import Client
 
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
-from bookstack_mcp.content.anchor import PageText, find_anchor, hash_text
+from bookstack_mcp.content.anchor import PageText, find_anchor, hash_text, resolve
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 
@@ -396,3 +396,53 @@ async def test_template_includes_and_filtered_text_under_a_scope(
     assert element is not None
     ref = read_comment(admin_client, unscoped["id"])["content_ref"]
     assert ref.startswith(f"bkmrk-btn:{hash_text(view.element_text(element))}:")
+
+
+# Content BookStack's editors make, which its filters and HTMLPurifier show as stored.
+ORDINARY_HTML = (
+    '<h2 id="bkmrk-h">A <em>heading</em></h2>'
+    '<p id="bkmrk-p">Some <strong>bold</strong>, <code>code</code> and '
+    '<a href="https://example.com/x?a=1&amp;b=2" target="_blank">a link</a>.<br>Next line.</p>'
+    '<ul id="bkmrk-ul">\n<li>One</li>\n<li>Two <a href="/books">here</a></li>\n</ul>'
+    '<ol id="bkmrk-ol"><li><p>Step</p><ul><li>Nested</li></ul></li></ol>'
+    '<table id="bkmrk-t">\n<colgroup><col width="50"></colgroup>\n<thead><tr><th>Head</th></tr>'
+    "</thead>\n<tbody>\n<tr>\n<td>Cell <s>old</s></td>\n</tr>\n</tbody>\n</table>"
+    '<blockquote id="bkmrk-q"><p>Quoted</p></blockquote>'
+    '<pre id="bkmrk-pre"><code class="language-py">print(1)\n</code></pre>'
+    '<ul id="bkmrk-tasks"><li><input type="checkbox" checked disabled> Task</li></ul>'
+)
+ORDINARY_QUOTES = {
+    "A heading": "bkmrk-h",
+    "bold, code and a link.Next": "bkmrk-p",
+    "Two here": "bkmrk-ul",
+    "Nested": "bkmrk-ol",
+    "Cell old": "bkmrk-t",
+    "Quoted": "bkmrk-q",
+    "print(1)": "bkmrk-pre",
+    "Task": "bkmrk-tasks",
+}
+
+
+async def test_under_a_scope_anchors_above_an_include_resolve_in_the_page_view(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    scoped_books: tuple[int, int, int, int],
+) -> None:
+    read_book, write_book, _, outside_page = scoped_books
+    scope = f"book:{read_book}=read,book:{write_book}=write"
+    host = create_page(
+        admin_client, write_book, html=f"{ORDINARY_HTML}<p>{{{{@{outside_page}}}}}</p>"
+    )
+    async with mcp_client(bookstack, scope=scope) as mcp:
+        made = {
+            quote: await call(mcp, "add_comment", page_id=host, text="x", quote=quote)
+            for quote in ORDINARY_QUOTES
+        }
+
+    # Anchored on the stored source, each ref leads to the same text in the page view.
+    shown = _expect(api(admin_client, "GET", f"/pages/{host}"), 200)
+    view = PageText.parse(shown["html"], title=shown["name"])
+    for quote, element_id in ORDINARY_QUOTES.items():
+        ref = read_comment(admin_client, made[quote]["id"])["content_ref"]
+        assert ref.startswith(f"{element_id}:")
+        assert (resolve(view, ref).status, resolve(view, ref).quote) == ("resolved", quote)
