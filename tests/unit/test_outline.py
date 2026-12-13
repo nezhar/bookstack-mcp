@@ -452,6 +452,20 @@ def test_table_before_an_html_block_follows_bookstack() -> None:
     assert build_outline(text, "markdown") == []
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # BookStack's league/commonmark continues a table on any line with a pipe.
+        ("x | y\n--- | ---\na | b\n# B | C\n", []),
+        ("x | y\n--- | ---\na | b\n# B\n", ["B"]),
+    ],
+)
+def test_heading_line_after_a_table_is_a_row_when_it_has_a_pipe(
+    text: str, expected: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
+
+
 def test_fence_inside_a_list_item_ends_with_the_item() -> None:
     text = "- a\n  ```\n  # code\n# After\n"
     assert [h.text for h in build_outline(text, "markdown")] == ["After"]

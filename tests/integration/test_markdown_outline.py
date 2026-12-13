@@ -48,6 +48,9 @@ def rendered_headings(
         "<div>\r\r\n# H",
         # An HTML block starts before a table can: `# Next` stays inside it.
         "<p>Name</p> | Value\n---|---\nx | y\n# Next",
+        # A table takes every following line with a pipe, a heading line included.
+        "x | y\n--- | ---\na | b\n# B | C",
+        "x | y\n--- | ---\na | b\n# B",
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",
