@@ -639,15 +639,30 @@ async def test_image_not_matched_to_a_page_inside_is_refused(
     assert exports(library) == []
 
 
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+@pytest.mark.parametrize(
+    "src",
+    [
+        f"{PHOTO}?v=2",
+        # dompdf reads these under public/, as uploads/images/gallery/2026-12/photo.png.
+        "uploads/./images/gallery/2026-12/photo.png",
+        "uploads//images/gallery/2026-12/photo.png",
+        "/uploads/./images/gallery/2026-12/photo.png",
+        " uploads/./images/gallery/2026-12/photo.png",
+        # Fetched over HTTP when BookStack allows untrusted server fetching.
+        "https://docs.example.com/uploads/%69mages/gallery/2026-12/photo.png",
+    ],
+)
 async def test_unreadable_image_reference_is_refused_without_a_lookup(
-    make_server: MakeServer, library: FileFakeBookStack
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str, src: str
 ) -> None:
-    includer(f'<p><img src="{PHOTO}?v=2"></p>', library)
-    library.add_image(PHOTO, uploaded_to=1)
+    includer(f'<p><img src="{src}"></p>', library)
+    library.add_image(PHOTO, uploaded_to=OUTSIDE)
     server = make_server(tools=[export], scope=SCOPE, **FILES)
-    message = await error(server, kind="page", id=1, format="html")
+    message = await error(server, kind="page", id=1, format=fmt)
     assert message.startswith("Export refused: page 1 shows an image from BookStack's storage")
     assert galleries(library) == []
+    assert exports(library) == []
 
 
 async def test_plain_text_and_markdown_embed_no_images(

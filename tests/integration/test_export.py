@@ -437,6 +437,33 @@ async def test_image_of_a_page_outside_is_refused_in_html_and_pdf(
     assert text["mime_type"] == "text/plain"
 
 
+def pdf_bytes(result: Any) -> bytes:
+    [attachment] = [b for b in result.content if isinstance(b, EmbeddedResource)]
+    assert isinstance(attachment.resource, BlobResourceContents)
+    return base64.b64decode(attachment.resource.blob)
+
+
+async def test_storage_path_the_pdf_engine_resolves_is_refused(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    image = upload(admin_client, books.outside_page)
+    path = str(image["path"]).lstrip("/")
+    hidden = path.replace("uploads/images/", "uploads/./images/", 1)
+    page = create(
+        admin_client, "/pages", book_id=books.inside, name="Hidden picture",
+        html=f'<p><img src="{hidden}"></p>',
+    )  # fmt: skip
+    # containHtml leaves this src alone, but dompdf resolves it to the outside page's image.
+    async with _mcp(bookstack) as plain:
+        pdf = pdf_bytes(await call(plain, kind="page", id=page["id"], format="pdf"))
+    assert b"/Subtype /Image" in pdf
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        for fmt in ("html", "pdf"):
+            message = await error(mcp, kind="page", id=page["id"], format=fmt)
+            assert message.startswith(f"Export refused: page {page['id']} shows an image from ")
+
+
 async def test_image_of_a_page_inside_is_embedded(
     bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
 ) -> None:
