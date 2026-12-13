@@ -4,6 +4,7 @@ The responses are canned through httpx2.MockTransport: these tests check the cli
 never how BookStack answers.
 """
 
+import asyncio
 import io
 import logging
 import random
@@ -39,6 +40,18 @@ class FakeTime:
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+class GatedTime(FakeTime):
+    """A clock whose sleeps block until the test opens the gate, so that waiters overlap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        await self.gate.wait()
 
 
 class Script:
@@ -384,7 +397,7 @@ async def test_bucket_refills_continuously_up_to_burst() -> None:
     assert await bucket.acquire() == pytest.approx(1.0)
 
 
-async def test_bucket_does_not_spin_on_a_clock_that_does_not_move() -> None:
+async def test_bucket_sleeps_once_per_request_on_a_clock_that_does_not_move() -> None:
     sleeps: list[float] = []
 
     async def sleep(seconds: float) -> None:
@@ -393,7 +406,9 @@ async def test_bucket_does_not_spin_on_a_clock_that_does_not_move() -> None:
     bucket = TokenBucket(150, clock=lambda: 0.0, sleep=sleep)
     for _ in range(12):
         await bucket.acquire()
-    assert sleeps == [pytest.approx(0.4), pytest.approx(0.4)]
+    # Each request reserves its slot at once and sleeps once; as the clock stands still, the
+    # twelfth reserves the slot after the eleventh's.
+    assert sleeps == [pytest.approx(0.4), pytest.approx(0.8)]
 
 
 def test_bucket_rejects_bad_rate() -> None:
@@ -443,3 +458,23 @@ async def test_token_wait_within_the_budget_is_taken() -> None:
     assert await bucket.acquire(max_wait=0.5) is None  # needs 1 s
     assert bucket_time.sleeps == []
     assert await bucket.acquire(max_wait=1.0) == pytest.approx(1.0)
+
+
+async def test_a_bounded_token_wait_counts_the_requests_queued_ahead() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    queued = [asyncio.create_task(bucket.acquire()) for _ in range(2)]
+    await asyncio.sleep(0)  # both wait for their tokens now
+    # The next token comes after the two queued requests have theirs, in 3 s: past 1.5 s, so
+    # a retry with 1.5 s of budget left gives up at once instead of queueing behind them.
+    retry = asyncio.create_task(bucket.acquire(max_wait=1.5))
+    await asyncio.sleep(0)
+    assert retry.done()
+    assert retry.result() is None
+    # With more budget it queues, and the wait it reports includes the queue.
+    patient = asyncio.create_task(bucket.acquire(max_wait=5.0))
+    await asyncio.sleep(0)
+    gated.gate.set()
+    assert await asyncio.gather(*queued) == [pytest.approx(1.0), pytest.approx(2.0)]
+    assert await patient == pytest.approx(3.0)

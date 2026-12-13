@@ -19,7 +19,12 @@ Sleep = Callable[[float], Awaitable[None]]
 
 
 class TokenBucket:
-    """Holds up to ``burst`` tokens, refilled continuously at ``requests_per_minute``."""
+    """Holds up to ``burst`` tokens, refilled continuously at ``requests_per_minute``.
+
+    Each request reserves the time its token comes, in arrival order, and then sleeps until
+    then. The reservation is made at once, without a lock, so a request knows its whole wait,
+    including the requests queued ahead of it, before it starts waiting.
+    """
 
     def __init__(
         self,
@@ -37,32 +42,31 @@ class TokenBucket:
         self.burst = burst
         self._clock = clock
         self._sleep = sleep
-        self._tokens = float(burst)
-        self._updated = clock()
-        self._lock = asyncio.Lock()
+        self._interval = 1 / self.rate_per_s
+        # The bucket as a schedule: request n may go once the clock reaches
+        # `_next - (burst - 1) * _interval`, then `_next` moves on by one interval. A full
+        # bucket has `_next` at or before now.
+        self._next = clock()
+        self._last = self._next
+        """When the latest reservation goes; later ones never go before it."""
 
-    def _refill(self, min_elapsed: float = 0.0) -> None:
+    def _reserve(self, max_wait: float | None) -> float | None:
         now = self._clock()
-        # After a sleep, count at least the time slept: a clock with coarse resolution (or a
-        # test clock that does not move) must not make the wait loop spin.
-        elapsed = max(min_elapsed, now - self._updated)
-        self._tokens = min(float(self.burst), self._tokens + elapsed * self.rate_per_s)
-        self._updated = now
+        at = max(now, self._last, self._next - (self.burst - 1) * self._interval)
+        wait = at - now
+        if max_wait is not None and wait > max_wait:
+            return None
+        self._next = max(self._next, at) + self._interval
+        self._last = at
+        return wait
 
     async def acquire(self, max_wait: float | None = None) -> float | None:
         """Take one token, waiting for it if the bucket is empty. Returns the seconds waited.
 
-        With ``max_wait``, returns ``None`` without a token instead of waiting longer than that.
+        With ``max_wait``, returns ``None`` at once, without a token, when the token would come
+        later than that: the wait counts the requests already waiting ahead of this one.
         """
-        waited = 0.0
-        async with self._lock:  # first come, first served
-            self._refill()
-            while self._tokens < 1:
-                wait = (1 - self._tokens) / self.rate_per_s
-                if max_wait is not None and waited + wait > max_wait:
-                    return None
-                await self._sleep(wait)
-                waited += wait
-                self._refill(min_elapsed=wait)
-            self._tokens -= 1
-        return waited
+        wait = self._reserve(max_wait)
+        if wait:
+            await self._sleep(wait)
+        return wait
