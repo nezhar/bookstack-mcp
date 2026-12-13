@@ -41,6 +41,12 @@ from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
 _TAG = re.compile(r"<[A-Za-z/!][^>]*>")
+# Where BookStack starts reading an embedded image out of markdown
+# (PageContent::extractBase64ImagesFromMarkdown); the data URI runs to the next `)`,
+# space, line feed or `"`.
+_MD_EMBEDDED_IMAGE = re.compile(r"!\[.*?]\(.*?(data:image/.{1,6};base64,)")
+_MD_DATA_URI_END = re.compile(r'[) \n"]')
+_MD_URL = re.compile(r'[^\s)"]*')
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +83,8 @@ class Checks:
     identical to it means the write did not land, whatever the fragments say.
 
     ``must_equal`` is for a full replacement: the stored text must be that text, allowing
-    for BookStack's rewrites (trimmed ends, and for HTML ids, in-page links, quoting and
-    character references).
+    for BookStack's rewrites (trimmed ends and uploaded embedded images, and for HTML ids,
+    in-page links, quoting and character references).
     """
 
     must_contain: list[str]
@@ -223,12 +229,39 @@ def _equal(stored: str, sent: str, field: SourceField) -> bool:
     """Whether the stored text is the text sent, allowing for BookStack's save-time changes.
 
     BookStack trims leading and trailing whitespace from every request field (Laravel's
-    TrimStrings) and keeps markdown otherwise as sent, so markdown is compared exactly inside:
-    indentation, blank lines and hard line breaks carry meaning there.
+    TrimStrings) and replaces embedded ``data:image`` URIs with the URL of the uploaded image,
+    or with nothing when it cannot upload it. It keeps markdown otherwise as sent, so markdown
+    is compared exactly inside: indentation, blank lines and hard line breaks carry meaning.
     """
     if field == "html":
         return same_page(stored, sent)
-    return stored.strip() == sent.strip()
+    stored, sent = stored.strip(), sent.strip()
+    pieces = _around_embedded_images(sent)
+    if not stored.startswith(pieces[0]):
+        return False
+    at = len(pieces[0])
+    for piece in pieces[1:]:
+        # The piece after a data URI starts where BookStack stopped reading it, so the URL
+        # it put in its place ends there too.
+        url = _MD_URL.match(stored, at)
+        at = url.end() if url else at
+        if not stored.startswith(piece, at):
+            return False
+        at += len(piece)
+    return at == len(stored)
+
+
+def _around_embedded_images(markdown: str) -> list[str]:
+    """Split ``markdown`` around the data URIs of its embedded images, as BookStack finds them."""
+    uris: set[str] = set()
+    for match in _MD_EMBEDDED_IMAGE.finditer(markdown):
+        end = _MD_DATA_URI_END.search(markdown, match.end(1))
+        uris.add(markdown[match.start(1) : len(markdown) if end is None else end.start()])
+    if not uris:
+        return [markdown]
+    # BookStack replaces every occurrence of each data URI, wherever it is.
+    alternatives = "|".join(re.escape(u) for u in sorted(uris, key=len, reverse=True))
+    return re.split(f"(?:{alternatives})", markdown)
 
 
 def _collapse(text: str) -> str:

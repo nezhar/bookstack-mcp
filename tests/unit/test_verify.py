@@ -370,3 +370,28 @@ def test_full_html_replacement_detects_a_link_to_another_element() -> None:
         '<p id="bkmrk-to-a"><a href="#bkmrk-b">to A</a></p>'
     )
     assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored", "verified"),
+    [
+        (
+            "Logo: ![dot](data:image/png;base64,iVBORw0KGgo=) done",
+            "Logo: ![dot](http://bs.test/uploads/images/gallery/2026-12/embedded-x1.png) done",
+            True,
+        ),
+        ("![dot](data:image/png;base64,iVBORw0KGgo=)", "![dot]()", True),
+        ("![dot](data:image/png;base64,iVBORw0KGgo=) a", "![dot](http://x/y.png) b", False),
+        ("![a](data:image/png;base64,AA==) ![b](x.png)", "![a](u.png) ![b](y.png)", False),
+        ("![a](data:image/png;base64,AA==", "![a](http://x/a.png", True),
+        ("![a](data:image/png;base64,AA==", "![a](http://x/a.png more", False),
+        ("![a](data:image/gif;base64,AA==)", "![b](u.gif)", False),
+        # BookStack replaces every copy of the data URI, also outside the image.
+        ("![a](data:image/png;base64,AA==) data:image/png;base64,AA==", "![a](u.png) u.png", True),
+        ('\n![a](data:image/png;base64,AA== "t")\n', '![a](u.png "t")', True),
+    ],
+)
+def test_full_markdown_replacement_allows_for_extracted_images(
+    sent: str, stored: str, verified: bool
+) -> None:
+    assert verify(stored, "markdown", Checks([], [], must_equal=sent)).verified is verified

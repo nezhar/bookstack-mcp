@@ -183,6 +183,13 @@ async def test_format_change_is_refused_without_the_flag(
     assert "HTML text, longer." in stored["raw_html"]
 
 
+# A 1x1 PNG.
+PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kg"
+    "AAAABJRU5ErkJggg=="
+)
+
+
 async def test_html_replacement_with_its_own_ids_and_links_is_verified(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
@@ -202,3 +209,25 @@ async def test_html_replacement_with_its_own_ids_and_links_is_verified(
     assert 'id="usage"' not in stored
     assert 'href="#bkmrk-usage"' in stored
     assert "run  --fast\n    --quiet" in stored
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+async def test_replacement_with_an_embedded_image_is_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, field: str
+) -> None:
+    page = create_page(admin_client, sandbox_book, **{field: "Old text."})
+    image = f"data:image/png;base64,{PNG}"
+    content = (
+        f"# Logo\n\n![dot]({image})\n\nDone."
+        if field == "markdown"
+        else f'<h1>Logo</h1>\n<p><img src="{image}" alt="dot"></p>\n<p>Done.</p>'
+    )
+
+    result = await update(server, page_id=page["id"], **{field: content})
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    source = stored["markdown"] if field == "markdown" else stored["raw_html"]
+    assert "data:image" not in source
+    assert "/uploads/images/gallery/" in source
