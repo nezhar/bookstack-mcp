@@ -132,7 +132,9 @@ async def read_page(
         Field(
             description=(
                 "Literal text to find in the stored source (within section, if given). "
-                "Returns excerpts instead of content; they can be used as old_string."
+                "Returns excerpts instead of content. An excerpt is cut with '…' at an end "
+                "that is not the start or end of the text: for old_string, copy only the "
+                "text between the '…' marks."
             ),
             min_length=1,
             max_length=GREP_MAX_LENGTH,

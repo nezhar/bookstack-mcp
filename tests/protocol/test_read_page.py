@@ -389,3 +389,20 @@ async def test_read_page_is_read_only_and_visible_in_read_only_mode(
         [listed] = [t for t in await mcp.list_tools() if t.name == "read_page"]
     assert listed.annotations is not None
     assert listed.annotations.read_only_hint is True
+
+
+async def test_grep_description_says_to_leave_out_the_cut_marks(
+    make_server: MakeServer, pages: Any
+) -> None:
+    server = make_server(tools=[read_page])
+    out = await call(server, page_id=1, grep="Linux", context=5)
+    [match] = out["grep"]["matches"]
+    # Cut on both sides: the excerpt as given is not in the source, the text between is.
+    assert match["excerpt"].startswith("…") and match["excerpt"].endswith("…")
+    assert match["excerpt"] not in MARKDOWN
+    assert match["excerpt"][1:-1] in MARKDOWN
+    async with Client(server) as mcp:
+        [listed] = await mcp.list_tools()
+    grep_description = listed.input_schema["properties"]["grep"]["description"]
+    assert "can be used as old_string" not in grep_description
+    assert "between the '…' marks" in grep_description
