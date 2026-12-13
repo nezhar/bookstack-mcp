@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,10 +18,11 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.search import search
 
-from .conftest import BookStackInstance, Credentials, _expect, api
+from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _expect, api
 
 pytestmark = pytest.mark.integration
 
+ADMIN_PASSWORD = "password"  # noqa: S105 - the test instance's default admin password
 MISSING = 999_999_999
 
 
@@ -177,6 +179,58 @@ async def _error(mcp: Client[Any], **args: Any) -> str:
     result = await mcp.call_tool("search", args, raise_on_error=False)
     assert result.is_error, args
     return str(result.content[0].text)  # type: ignore[union-attr]
+
+
+@contextmanager
+def _web_session(bookstack: BookStackInstance) -> Iterator[httpx2.Client]:
+    """BookStack's web UI, logged in as the admin, to open the links the tools return."""
+    with httpx2.Client(base_url=bookstack.base_url, follow_redirects=True, timeout=30.0) as web:
+        form = web.get("/login")
+        token = re.search(r'name="_token"\s+value="([^"]+)"', form.text)
+        assert token is not None, form.text[:500]
+        fields = {"_token": token.group(1), "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        landed = web.post("/login", data=fields)
+        assert landed.status_code == 200, landed.text[:500]
+        assert landed.url.path != "/login", "the admin could not log in"
+        yield web
+
+
+async def test_hit_url_opens_the_page(bookstack: BookStackInstance, corpus: Corpus) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        data = await _search(mcp, query=f"{corpus.word} {{type:page}} [status=draft]")
+    [hit] = data["results"]
+    assert hit["url"].startswith(f"{bookstack.base_url}/")
+    with _web_session(bookstack) as web:
+        page = web.get(hit["url"])
+    assert page.status_code == 200
+    assert str(page.url) == hit["url"]
+    assert f"Draft {corpus.word}" in page.text
+
+
+async def test_chapter_scope(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, corpus: Corpus
+) -> None:
+    chapter = _expect(
+        api(
+            admin_client,
+            "POST",
+            "/chapters",
+            json={"book_id": corpus.book_id, "name": f"Chapter {corpus.word}"},
+        ),
+        200,
+    )
+    page = {"chapter_id": chapter["id"], "name": f"Chaptered {corpus.word}", "markdown": "x"}
+    inside = _expect(api(admin_client, "POST", "/pages", json=page), 200)["id"]
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        if not corpus.scoped_search:
+            message = await _error(mcp, query=corpus.word, chapter_id=chapter["id"])
+            assert "26.09" in message
+            return
+        data = await _search(mcp, query=corpus.word, chapter_id=chapter["id"])
+    # A chapter holds pages only: the book's other pages and the chapter itself stay out.
+    assert [(r["type"], r["id"]) for r in data["results"]] == [("page", inside)]
+    assert (data["total"], data["has_more"]) == (1, False)
+    assert data["results"][0]["chapter"]["id"] == chapter["id"]
 
 
 async def test_missing_or_hidden_book_or_chapter_fails(
