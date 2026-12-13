@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import shutil
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -99,3 +101,72 @@ async def test_stdout_carries_only_json_rpc(bookstack: BookStackInstance) -> Non
     assert any(
         json.loads(line)["msg"] == "starting the MCP server over stdio" for line in log_lines
     )
+
+
+STARTUP_LIMIT_S = 10.0
+"""Some MCP clients give a server 10 s to answer `initialize`."""
+
+
+async def _never_answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    await reader.read()  # until the server under test goes away
+    writer.close()
+
+
+@pytest.mark.parametrize("scope", [None, "shelf:3=read"])
+async def test_a_bookstack_that_never_answers_does_not_hold_up_the_handshake(
+    tmp_path: Path, scope: str | None
+) -> None:
+    # With a shelf in the scope, the server also reads the shelf before it answers; the
+    # version and the shelf share one startup deadline.
+    hanging = await asyncio.start_server(_never_answer, "127.0.0.1", 0)
+    port = hanging.sockets[0].getsockname()[1]
+    env = os.environ | {
+        "BOOKSTACK_URL": f"http://127.0.0.1:{port}",
+        "BOOKSTACK_TOKEN_ID": "id",
+        "BOOKSTACK_TOKEN_SECRET": "secret",
+    }
+    env.pop("BOOKSTACK_MCP_SCOPE", None)
+    if scope is not None:
+        env["BOOKSTACK_MCP_SCOPE"] = scope
+    started = time.monotonic()
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "bookstack_mcp",
+        cwd=tmp_path,
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        await _send(
+            process,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "stdio-test", "version": "0"},
+                },
+            },
+        )
+        initialized = await _read_until(process, 1, [])
+        elapsed = time.monotonic() - started
+    finally:
+        assert process.stdin is not None
+        process.stdin.close()
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), TIMEOUT_S)
+        except TimeoutError:
+            process.kill()
+            _, stderr = await process.communicate()
+        hanging.close()
+        await hanging.wait_closed()
+    assert initialized["result"]["serverInfo"]["name"] == "bookstack-mcp"
+    assert elapsed < STARTUP_LIMIT_S, f"initialize was answered after {elapsed:.1f} s"
+    assert "did not answer /api/system" in stderr.decode()
+    if scope is not None:
+        assert "the shelves in BOOKSTACK_MCP_SCOPE could not be read" in stderr.decode()

@@ -6,6 +6,7 @@ The tools below are test doubles registered through the same `@tool` decorator a
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 import pytest
@@ -19,7 +20,7 @@ from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
 from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME
-from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool
+from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 
 from .conftest import FakeBookStack, MakeServer
 
@@ -352,3 +353,21 @@ async def test_one_log_line_per_call_with_request_id(
     [request] = [r for r in records if r["msg"] == "bookstack request"]
     assert request["path"] == "/api/books/7"
     assert request["request_id"] == calls[0]["request_id"]
+
+
+async def test_a_cancelled_call_is_logged_as_cancelled(json_logs: Any) -> None:
+    started = asyncio.Event()
+
+    async def hangs() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "never"
+
+    call = asyncio.create_task(tool_call("hangs", hangs)())
+    await started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    [line] = [r for r in json_logs() if r["msg"] == "tool call"]
+    assert line["tool"] == "hangs"
+    assert line["outcome"] == "cancelled"

@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from dataclasses import dataclass
 from typing import NoReturn
 
 from bookstack_mcp import __version__
@@ -31,11 +32,13 @@ logger = logging.getLogger("bookstack_mcp")
 
 SYSTEM_ATTEMPTS = 3
 SYSTEM_RETRY_DELAY_S = 2.0
-SYSTEM_TIMEOUT_S = 10.0
+SYSTEM_TIMEOUT_S = 4.0
 """Per-attempt timeout at startup, so a hanging BookStack cannot stall the MCP handshake."""
-SYSTEM_DEADLINE_S = 30.0
-"""Wall-clock limit on the whole startup probe: the HTTP timeout only bounds the pause between
-reads, so a response that trickles in could otherwise hold up startup forever."""
+SYSTEM_DEADLINE_S = 5.0
+"""Wall-clock limit on reading BookStack at startup: the version probe and the scope's shelves
+together. The MCP handshake waits for it, and some MCP clients give a server only 10 s to
+answer; the HTTP timeout alone only bounds the pause between reads, so a response that
+trickles in could otherwise hold up startup forever."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -90,9 +93,23 @@ def make_client(
     )
 
 
-async def read_system(client: BookStackClient, *, attempts: int, delay_s: float) -> SystemInfo:
-    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`."""
+@dataclass
+class _Probe:
+    """Counts the startup probe's attempts, so the warning can say how many were made."""
+
+    attempts: int = 0
+
+
+async def read_system(
+    client: BookStackClient, *, attempts: int, delay_s: float, probe: _Probe | None = None
+) -> SystemInfo:
+    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`.
+
+    `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
+    """
+    probe = probe or _Probe()
     for attempt in range(1, attempts + 1):
+        probe.attempts = attempt
         try:
             return await client.system()
         except _RETRYABLE:
@@ -112,67 +129,97 @@ def fallback_system(settings: Settings) -> SystemInfo:
     )
 
 
-async def startup_system(settings: Settings, client: BookStackClient) -> SystemInfo:
-    """Read `/api/system`, falling back to the oldest supported version with a warning."""
+def startup_deadline() -> float:
+    """The event-loop time by which startup stops waiting for BookStack."""
+    return asyncio.get_running_loop().time() + SYSTEM_DEADLINE_S
+
+
+async def startup_system(
+    settings: Settings, client: BookStackClient, *, deadline: float | None = None
+) -> SystemInfo:
+    """Read `/api/system`, falling back to the oldest supported version with a warning.
+
+    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now.
+    """
+    probe = _Probe()
     try:
-        async with asyncio.timeout(SYSTEM_DEADLINE_S):
+        async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
             system = await read_system(
-                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S
+                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
             )
     except TimeoutError:
         logger.warning(
             f"BookStack did not answer /api/system within {SYSTEM_DEADLINE_S:g} s; starting "
-            f"anyway and assuming the oldest supported BookStack version {OLDEST_SUPPORTED_VERSION}"
+            "anyway and assuming the oldest supported BookStack version "
+            f"{OLDEST_SUPPORTED_VERSION}",
+            extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
     except BookStackError as exc:
         logger.warning(
             "could not read /api/system; starting anyway and assuming the oldest supported "
             f"BookStack version {OLDEST_SUPPORTED_VERSION}. {exc}",
-            extra={"attempts": SYSTEM_ATTEMPTS},
+            extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
+    usable, warning = usable_system(settings, system)
+    if warning is not None:
+        logger.warning(warning, extra={"version": system.version})
+    return usable
+
+
+def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, str | None]:
+    """The system info to run with, and a warning when BookStack's version needs one.
+
+    A version that is not a version number falls back to the oldest supported version, on
+    the base URL BookStack reported.
+    """
     try:
         version = system.version_tuple
     except ValueError:
-        logger.warning(
+        fallback = fallback_system(settings).model_copy(update={"base_url": system.base_url})
+        return fallback, (
             "BookStack reported a version that is not a version number; assuming "
             f"{OLDEST_SUPPORTED_VERSION}"
         )
-        return fallback_system(settings).model_copy(update={"base_url": system.base_url})
     if version < (26, 5, 0):
-        logger.warning(
+        return system, (
             f"BookStack {system.version} is older than the supported versions "
-            f"({SUPPORTED_VERSIONS}); some tools may fail",
-            extra={"version": system.version},
+            f"({SUPPORTED_VERSIONS}); some tools may fail"
         )
-    return system
+    return system, None
 
 
-async def startup_scope(settings: Settings, client: BookStackClient) -> Scope:
+async def startup_scope(
+    settings: Settings, client: BookStackClient, *, deadline: float | None = None
+) -> Scope:
     """The configured scope, with its shelves read once if BookStack answers in time.
 
-    A shelf that is not read here covers no books until a later check reads it.
+    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now; `serve` passes
+    the one the version probe had, so the two together wait at most `SYSTEM_DEADLINE_S`. A
+    shelf that is not read here covers no books until a later check reads it.
     """
     scope = Scope.from_settings(settings, client)
     if scope.shelf_ids:
         try:
-            async with asyncio.timeout(SYSTEM_DEADLINE_S):
+            async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
                 await scope.refresh()
         except TimeoutError:
             logger.warning(
-                f"the shelves in BOOKSTACK_MCP_SCOPE could not be read within "
-                f"{SYSTEM_DEADLINE_S:g} s; they cover no books until a later check reads them"
+                "the shelves in BOOKSTACK_MCP_SCOPE could not be read within the "
+                f"{SYSTEM_DEADLINE_S:g} s startup limit; they cover no books until a later "
+                "check reads them"
             )
     return scope
 
 
 async def serve(settings: Settings) -> None:
+    deadline = startup_deadline()  # one limit for all of startup's reads of BookStack
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
     async with make_client(settings, timeout=timeout, retry=_NO_RETRY) as probe:
-        system = await startup_system(settings, probe)
+        system = await startup_system(settings, probe, deadline=deadline)
     async with make_client(settings) as client:
-        scope = await startup_scope(settings, client)
+        scope = await startup_scope(settings, client, deadline=deadline)
         mcp = build_server(settings, client, system, scope=scope)
         extra: dict[str, object] = {
             "version": system.version,
@@ -194,18 +241,19 @@ async def check(settings: Settings) -> int:
 
     async with make_client(settings) as client:
         try:
-            system = await client.system()
+            reported = await client.system()
             await client.list_page("/books", count=1)
         except BookStackError as exc:
             out(f"BookStack URL: {settings.url}")
             out(f"Check failed: {exc.message}")
             out(f"Hint: {exc.hint}")
             return 1
+        system, warning = usable_system(settings, reported)
         scope = Scope.from_settings(settings, client)
         shelves = {status.shelf_id: status for status in await scope.refresh()}
         mcp = build_server(settings, client, system, scope=scope)
         tools = sorted(t.name for t in await mcp.list_tools())
-    out(f"BookStack version: {system.version}")
+    out(f"BookStack version: {reported.version}")
     out(f"BookStack URL: {settings.url}")
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
@@ -215,8 +263,8 @@ async def check(settings: Settings) -> int:
         books = "could not be read" if status.books is None else f"{status.books} book(s)"
         out(f"Scope shelf {shelf_id}: {books}")
     out(f"Tools ({len(tools)}): {', '.join(tools) or 'none'}")
-    if system.version_tuple < (26, 5, 0):
-        out(f"Warning: supported BookStack versions are {SUPPORTED_VERSIONS}")
+    if warning is not None:
+        out(f"Warning: {warning}")
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
         out(f"Check failed: shelf {status.shelf_id} in BOOKSTACK_MCP_SCOPE: {status.error}")

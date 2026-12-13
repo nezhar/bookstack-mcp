@@ -46,10 +46,14 @@ class BookStackError(Exception):
 
 
 class BookStackAuthError(BookStackError):
-    """401: the API token is wrong, expired or missing."""
+    """401: the API token is wrong or missing; or the 403 BookStack sends for an expired token."""
 
     default_hint = (
         "Check BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET; the token may be wrong or expired."
+    )
+    expired_hint = (
+        "Renew the API token: give it a later expiry date in BookStack, or create a new token "
+        "and set BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET to it."
     )
 
 
@@ -226,6 +230,8 @@ def parse_retry_after(headers: Mapping[str, str], *, now: float | None = None) -
 
 
 API_ACCESS_MESSAGE = "does not have permission to make API calls"
+EXPIRED_MESSAGE = "The authorization token used has expired"
+"""BookStack's ``ApiTokenGuard`` sends this with a 403 (not a 401) for an expired token."""
 
 
 def error_for_status(status: int, headers: Mapping[str, str], content: bytes) -> BookStackError:
@@ -234,6 +240,10 @@ def error_for_status(status: int, headers: Mapping[str, str], content: bytes) ->
     if status == 401:
         return BookStackAuthError(
             message or "BookStack rejected the API token.", status=status, code=code
+        )
+    if status == 403 and message is not None and EXPIRED_MESSAGE in message:
+        return BookStackAuthError(
+            message, status=status, code=code, hint=BookStackAuthError.expired_hint
         )
     if status == 403:
         hint = None

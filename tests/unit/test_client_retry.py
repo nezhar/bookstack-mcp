@@ -4,6 +4,7 @@ The responses are canned through httpx2.MockTransport: these tests check the cli
 never how BookStack answers.
 """
 
+import asyncio
 import io
 import logging
 import random
@@ -39,6 +40,31 @@ class FakeTime:
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+class GatedTime(FakeTime):
+    """A clock whose sleeps block until the test opens the gate, so that waiters overlap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        await self.gate.wait()
+
+
+class JumpyTime(FakeTime):
+    """Sleeps may overrun, as when the machine is suspended: each sleep moves the clock on by
+    the next of `overruns` on top of what was asked."""
+
+    def __init__(self, *overruns: float) -> None:
+        super().__init__()
+        self.overruns = list(overruns)
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds + (self.overruns.pop(0) if self.overruns else 0.0)
 
 
 class Script:
@@ -171,7 +197,7 @@ async def test_get_connection_errors_and_timeouts_retried(exc: Exception) -> Non
     fake = FakeTime()
     script = Script(exc, OK)
     async with make_client(script, fake) as client:
-        assert await client.get_text("/pages/1/export/markdown") == '{"ok":true}'
+        assert await client.get_text("/pages/1/export/markdown", max_bytes=100) == '{"ok":true}'
     assert len(script.requests) == 2
 
 
@@ -232,10 +258,10 @@ async def test_budget_stops_early_when_backoff_would_pass_it() -> None:
 
     policy = RetryPolicy(random=lambda: 0.0)
     error = BookStackServerError("x", status=503)
-    assert policy.delay("GET", error, attempt=1, waited_s=29.0) == 0.5
+    assert policy.delay("GET", error, attempt=1, spent_s=29.0) == 0.5
     # A backoff wait that would pass the budget is not taken.
-    assert policy.delay("GET", error, attempt=2, waited_s=29.5) is None
-    assert policy.delay("GET", error, attempt=1, waited_s=30.0) is None
+    assert policy.delay("GET", error, attempt=2, spent_s=29.5) is None
+    assert policy.delay("GET", error, attempt=1, spent_s=30.0) is None
 
 
 async def test_budget_surfaces_error_at_once() -> None:
@@ -247,6 +273,75 @@ async def test_budget_surfaces_error_at_once() -> None:
     # 29.75 s waited; a 1 s backoff would pass 30 s, so the 503 surfaces without a third try.
     assert fake.sleeps == [pytest.approx(29.75)]
     assert len(script.requests) == 2
+
+
+class SlowServer:
+    """Never answers: each attempt runs out its read timeout on the fake clock."""
+
+    def __init__(self, fake: FakeTime) -> None:
+        self.fake = fake
+        self.timeouts: list[float] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        timeout = request.extensions["timeout"]["read"]
+        self.timeouts.append(timeout)
+        self.fake.now += timeout
+        raise httpx2.ReadTimeout("slow")
+
+
+async def test_a_timed_out_read_is_not_retried_past_the_budget() -> None:
+    fake = FakeTime()
+    server = SlowServer(fake)
+    async with make_client(server, fake) as client:
+        with pytest.raises(BookStackUnavailable):
+            await client.get_json("/pages/1")
+    # The first attempt used up the 30 s budget, so the call ends with it.
+    assert server.timeouts == [30.0]
+    assert fake.now - 1000.0 == pytest.approx(30.0)
+
+
+async def test_retries_of_timed_out_reads_fit_the_budget() -> None:
+    fake = FakeTime()
+    server = SlowServer(fake)
+    async with make_client(server, fake, timeout=10.0) as client:
+        with pytest.raises(BookStackUnavailable):
+            await client.get_json("/pages/1")
+    # 10 s, 0.5 s backoff, 10 s, 1 s backoff, then only 8.5 s are left of the budget.
+    assert server.timeouts == [10.0, 10.0, pytest.approx(8.5)]
+    assert fake.now - 1000.0 == pytest.approx(30.0)
+
+
+class Timeouts(Script):
+    """A script that also records each attempt's read timeout."""
+
+    def __init__(self, *responses: httpx2.Response | Exception) -> None:
+        super().__init__(*responses)
+        self.timeouts: list[float] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.timeouts.append(request.extensions["timeout"]["read"])
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_a_retried_write_keeps_the_full_timeout(method: str) -> None:
+    # A 429 is refused before BookStack runs the route, so the write is sent again. The retry
+    # may store the page; cutting its timeout to what is left of the budget would report a
+    # stored write as failed, and the model might write it again.
+    fake = FakeTime()
+    script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
+    async with make_client(script, fake) as client:
+        send = client.post_json if method == "POST" else client.put_json
+        assert await send("/pages", {"name": "x"}) == {"ok": True}
+    assert script.timeouts == [30.0, 30.0]
+
+
+async def test_a_retried_read_gets_what_is_left_of_the_budget() -> None:
+    fake = FakeTime()
+    script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
+    async with make_client(script, fake) as client:
+        assert await client.get_json("/pages/1") == {"ok": True}
+    assert script.timeouts == [30.0, pytest.approx(1.75)]
 
 
 def test_backoff_steps_and_cap() -> None:
@@ -334,6 +429,27 @@ async def test_upload_with_unseekable_stream_is_not_retried() -> None:
     assert len(script.requests) == 1
 
 
+class ReadOnlyStream:
+    """A file object with only read(): no seekable(), tell() or seek()."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._data.read(size)
+
+
+async def test_upload_from_a_read_only_object_is_sent_once() -> None:
+    fake = FakeTime()
+    script = Script(status(429, **{"Retry-After": "1"}), OK)
+    stream: Any = ReadOnlyStream(b"data")
+    async with make_client(script, fake) as client:
+        with pytest.raises(BookStackRateLimited):
+            await client.post_multipart("/attachments", {"name": "a"}, {"file": ("a.bin", stream)})
+    assert len(script.requests) == 1
+    assert b"data" in script.requests[0].content
+
+
 async def test_upload_from_bytes_is_retried_on_429() -> None:
     fake = FakeTime()
     script = Script(status(429), OK)
@@ -355,18 +471,31 @@ async def test_upload_503_is_not_retried() -> None:
 # Rate limiter.
 
 
-async def test_bucket_allows_burst_of_10_then_150_per_minute() -> None:
+async def test_bucket_allows_burst_of_10_then_one_every_0_4_s() -> None:
     fake = FakeTime()
     bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
-    start = fake.now
     for _ in range(10):
         assert await bucket.acquire() == 0
     assert fake.sleeps == []
-    for _ in range(150):
+    for _ in range(140):
         await bucket.acquire()
-    # 150 more after the burst take one minute: one token every 0.4 s.
-    assert fake.now - start == pytest.approx(60.0)
     assert all(s == pytest.approx(0.4) for s in fake.sleeps)
+
+
+async def test_bucket_never_sends_more_than_the_rate_in_any_minute() -> None:
+    # After an idle spell the burst of 10 goes at once; the bucket alone would then let 150
+    # more through within the same minute (160 in all, past BookStack's limit when the
+    # setting matches it). The rate is a hard cap: at most 150 in any 60 s.
+    fake = FakeTime()
+    bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
+    sent: list[float] = []
+    for _ in range(400):
+        await bucket.acquire()
+        sent.append(fake.now)
+    assert sent[:10] == [sent[0]] * 10
+    assert all(later - earlier >= 60.0 for earlier, later in zip(sent, sent[150:], strict=False))
+    # The cap costs no throughput: 400 requests take as long as 400 at 150 per minute.
+    assert sent[-1] - sent[0] < 160.0
 
 
 async def test_bucket_refills_continuously_up_to_burst() -> None:
@@ -384,7 +513,7 @@ async def test_bucket_refills_continuously_up_to_burst() -> None:
     assert await bucket.acquire() == pytest.approx(1.0)
 
 
-async def test_bucket_does_not_spin_on_a_clock_that_does_not_move() -> None:
+async def test_bucket_sleeps_once_per_request_on_a_clock_that_does_not_move() -> None:
     sleeps: list[float] = []
 
     async def sleep(seconds: float) -> None:
@@ -393,7 +522,9 @@ async def test_bucket_does_not_spin_on_a_clock_that_does_not_move() -> None:
     bucket = TokenBucket(150, clock=lambda: 0.0, sleep=sleep)
     for _ in range(12):
         await bucket.acquire()
-    assert sleeps == [pytest.approx(0.4), pytest.approx(0.4)]
+    # Each request reserves its slot at once and sleeps once; as the clock stands still, the
+    # twelfth reserves the slot after the eleventh's.
+    assert sleeps == [pytest.approx(0.4), pytest.approx(0.8)]
 
 
 def test_bucket_rejects_bad_rate() -> None:
@@ -425,13 +556,13 @@ async def test_retries_take_tokens_too() -> None:
 async def test_waiting_for_a_retry_token_counts_against_the_budget() -> None:
     fake = FakeTime()
     script = Script(*[OK] * 9, status(503))
-    async with make_client(script, fake, requests_per_minute=1) as client:
+    async with make_client(script, fake, requests_per_minute=10) as client:
         for _ in range(9):
-            await client.get_json("/pages/1")  # 9 of the 10 burst tokens
+            await client.get_json("/pages/1")  # 9 of the minute's 10 requests
         with pytest.raises(BookStackServerError):
-            await client.get_json("/pages/2")  # 503 with the last token
-    # The retry's token would take about a minute, past the 30 s budget: the 503 surfaces
-    # after the 0.5 s backoff instead of attempts a minute apart.
+            await client.get_json("/pages/2")  # 503 with the 10th
+    # The retry's token would come a minute after the first request, past the 30 s budget:
+    # the 503 surfaces after the 0.5 s backoff instead of attempts a minute apart.
     assert fake.sleeps == [0.5]
     assert len(script.requests) == 10
 
@@ -443,3 +574,128 @@ async def test_token_wait_within_the_budget_is_taken() -> None:
     assert await bucket.acquire(max_wait=0.5) is None  # needs 1 s
     assert bucket_time.sleeps == []
     assert await bucket.acquire(max_wait=1.0) == pytest.approx(1.0)
+
+
+async def test_a_bounded_token_wait_counts_the_requests_queued_ahead() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    queued = [asyncio.create_task(bucket.acquire()) for _ in range(2)]
+    await asyncio.sleep(0)  # both wait for their tokens now
+    # The next token comes after the two queued requests have theirs, in 3 s: past 1.5 s, so
+    # a retry with 1.5 s of budget left gives up at once instead of queueing behind them.
+    retry = asyncio.create_task(bucket.acquire(max_wait=1.5))
+    await asyncio.sleep(0)
+    assert retry.done()
+    assert retry.result() is None
+    # With more budget it queues, and the wait it reports includes the queue.
+    patient = asyncio.create_task(bucket.acquire(max_wait=5.0))
+    await asyncio.sleep(0)
+    gated.gate.set()
+    assert await asyncio.gather(*queued) == [pytest.approx(1.0), pytest.approx(2.0)]
+    assert await patient == pytest.approx(3.0)
+
+
+async def test_cancelled_waiters_give_their_slots_back() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(150, clock=gated.clock, sleep=gated.sleep)
+    for _ in range(10):
+        assert await bucket.acquire() == 0
+    waiters = [asyncio.create_task(bucket.acquire()) for _ in range(25)]
+    await asyncio.sleep(0)  # all 25 wait for their slots
+    for waiter in waiters:
+        waiter.cancel()
+    await asyncio.gather(*waiters, return_exceptions=True)
+    gated.gate.set()
+    # As if they had never queued: the next request waits one interval, not 26.
+    assert await bucket.acquire() == pytest.approx(0.4)
+
+
+async def test_a_slot_freed_inside_the_queue_goes_to_the_next_request() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
+    await asyncio.sleep(0)  # slots in 1, 2 and 3 s
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+    late = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)
+    gated.gate.set()
+    # The late request takes the cancelled slot in 2 s instead of a new one in 4 s.
+    assert await asyncio.gather(first, third, late) == [
+        pytest.approx(1.0),
+        pytest.approx(3.0),
+        pytest.approx(2.0),
+    ]
+
+
+async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
+    gated = GatedTime()
+    script = Script(OK)
+    async with make_client(script, gated) as client:
+        for _ in range(10):
+            await client.get_json("/books")  # the burst
+        call = asyncio.gather(*(client.get_json("/books") for _ in range(30)))
+        await asyncio.sleep(0)  # all 30 wait for their slots
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        gated.gate.set()
+        gated.sleeps.clear()
+        await client.get_json("/books/1")
+    assert gated.sleeps == [pytest.approx(0.4)]
+    assert len(script.requests) == 11
+
+
+async def test_a_retry_slot_dropped_past_the_budget_is_given_back() -> None:
+    # The retry's token wait overruns by 30 s, past the budget, so the retry is not sent;
+    # its slot must not count against the minute.
+    fake = JumpyTime(0.0, 30.0)  # the backoff, then the retry's token wait
+    script = Script(*[OK] * 9, status(503), OK)
+    async with make_client(script, fake, requests_per_minute=11) as client:
+        for _ in range(9):
+            await client.get_json("/pages/1")
+        with pytest.raises(BookStackServerError):
+            await client.get_json("/pages/2")
+        assert len(fake.sleeps) == 2
+        # 10 of the minute's 11 requests went out, so the next one goes at once.
+        await client.get_json("/pages/3")
+    assert len(fake.sleeps) == 2
+    assert len(script.requests) == 11
+
+
+@pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
+async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> None:
+    # Requests arrive faster than the rate; a third of the waiting ones are cancelled at
+    # random. Whatever is given back and taken again, the requests that go out stay within
+    # the burst, the rate and the cap on any 60 s.
+    rng = random.Random(rpm * 100 + burst)  # noqa: S311 - test data, not crypto
+    now = [0.0]
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    bucket = TokenBucket(rpm, burst=burst, clock=lambda: now[0], sleep=no_sleep)
+    waiting: list[Any] = []
+    sent: list[float] = []
+    for _ in range(3000):
+        now[0] += rng.expovariate(rpm / 60 * 2)
+        for slot in sorted((s for s in waiting if s.at <= now[0]), key=lambda s: s.at):
+            waiting.remove(slot)
+            bucket.use(slot)
+            sent.append(slot.at)
+        waiting.append(await bucket.reserve())
+        if rng.random() < 0.3:
+            cancelled = rng.choice(waiting)
+            waiting.remove(cancelled)
+            bucket.release(cancelled)
+    sent.sort()
+    assert len(sent) > 1000
+    assert all(b - a >= 60.0 - 1e-6 for a, b in zip(sent, sent[rpm:], strict=False))
+    tokens, last = float(burst), 0.0
+    for at in sent:
+        tokens = min(float(burst), tokens + (at - last) * rpm / 60)
+        tokens -= 1
+        assert tokens >= -1e-6
+        last = at

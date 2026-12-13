@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from bookstack_mcp.client.errors import BookStackForbidden
+from bookstack_mcp.client.errors import BookStackForbidden, BookStackResponseTooLarge
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.content.markdown_view import strip_export_title
@@ -19,6 +19,8 @@ from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 MAX_CHARS_LIMIT = 100_000
+MAX_EXPORT_BYTES = 16 * 1024 * 1024
+"""Largest markdown view downloaded for an HTML page."""
 GREP_MAX_LENGTH = 1000
 
 ReadFormat = Literal["markdown", "outline", "source"]
@@ -31,6 +33,10 @@ EXPORT_DENIED_NOTE = (
     'This page is stored as HTML, and its markdown view needs the "Export content" role '
     "permission, which the API token's role lacks: this is the stored HTML source instead. "
     "Give the role that permission to get the markdown view."
+)
+EXPORT_TOO_LARGE_NOTE = (
+    "This page is stored as HTML, and its markdown view is larger than "
+    f"{MAX_EXPORT_BYTES // (1024 * 1024)} MiB: this is the stored HTML source instead."
 )
 
 
@@ -167,10 +173,15 @@ async def read_page(
         text, field = source.text, source.field
     else:
         try:
-            export = await deps.client.get_text(f"/pages/{page_id}/export/markdown")
+            export = await deps.client.get_text(
+                f"/pages/{page_id}/export/markdown", max_bytes=MAX_EXPORT_BYTES
+            )
         except BookStackForbidden:  # the role can view the page but not export it
             text, field = source.text, source.field
             notes.append(EXPORT_DENIED_NOTE)
+        except BookStackResponseTooLarge:  # the source is in hand already
+            text, field = source.text, source.field
+            notes.append(EXPORT_TOO_LARGE_NOTE)
         else:
             text, field = strip_export_title(export, name), "markdown"
             notes.append(HTML_ANCHOR_NOTE)

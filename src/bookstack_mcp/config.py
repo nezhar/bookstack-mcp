@@ -325,8 +325,10 @@ class Settings(BaseSettings):
     @field_validator("ca_bundle")
     @classmethod
     def _check_ca_bundle(cls, value: Path | None) -> Path | None:
-        if value is not None and not value.is_file():
-            raise ValueError("must be the path of an existing PEM file")
+        if value is not None and not (value.is_file() or value.is_dir()):
+            raise ValueError(
+                "must be the path of an existing PEM file, or of a directory of certificates"
+            )
         return value
 
     @model_validator(mode="after")

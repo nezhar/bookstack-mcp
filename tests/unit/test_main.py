@@ -113,6 +113,38 @@ def test_check_reports_to_stderr(
     assert seen == ["/api/system?", "/api/books?count=1"]
 
 
+def test_check_falls_back_on_a_version_that_is_not_a_number(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/system":
+            return httpx2.Response(200, json=SYSTEM | {"version": "dev-main"})
+        return httpx2.Response(200, json={"data": [], "total": 0})
+
+    use_handler(monkeypatch, handler)
+    assert run_main(["check"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BookStack version: dev-main" in captured.err
+    assert "Warning: BookStack reported a version that is not a version number" in captured.err
+    assert "assuming v26.05.0" in captured.err
+    assert "Tools (" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_check_warns_about_old_versions(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/system":
+            return httpx2.Response(200, json=SYSTEM | {"version": "v25.12.1"})
+        return httpx2.Response(200, json={"data": [], "total": 0})
+
+    use_handler(monkeypatch, handler)
+    assert run_main(["check"]) == 0
+    assert "26.05 and 26.09" in capsys.readouterr().err
+
+
 def test_check_fails_with_the_hint(
     env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -160,6 +192,35 @@ async def test_startup_does_not_retry_auth_errors(monkeypatch: pytest.MonkeyPatc
         system = await cli.startup_system(settings(), client)
     assert calls == ["/api/system"]
     assert system.version == "v26.05.0"
+
+
+@pytest.mark.parametrize(
+    ("answers", "attempts"),
+    [
+        ([httpx2.Response(401, json={"error": {"message": "No token"}})], 1),
+        ([httpx2.Response(503), httpx2.Response(403)], 2),
+        ([httpx2.ConnectError("refused")] * 3, 3),
+    ],
+    ids=["not retried", "retried once", "all attempts"],
+)
+async def test_startup_warning_counts_the_attempts_made(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answers: list[Any],
+    attempts: int,
+) -> None:
+    monkeypatch.setattr(cli, "SYSTEM_RETRY_DELAY_S", 0)
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async with client_for(handler) as client:
+        await cli.startup_system(settings(), client)
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.__dict__["attempts"] == attempts
 
 
 async def test_startup_retry_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,3 +356,43 @@ async def test_serve_logs_no_scope_when_unset(
 
     [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
     assert not hasattr(start, "scope")
+
+
+async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A silent BookStack holds up the handshake once, not once for the version and once more
+    # for the scope's shelves.
+    monkeypatch.setattr(cli, "SYSTEM_DEADLINE_S", 0.5)
+    ready: list[float] = []
+    build_server = cli.build_server
+
+    def timed_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        ready.append(asyncio.get_running_loop().time())  # startup is done reading BookStack
+        return build_server(*args, **kwargs)
+
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def silent(_request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(30)
+        raise AssertionError("not reached")
+
+    def silent_client(_settings: Settings, **_kwargs: Any) -> BookStackClient:
+        transport = httpx2.MockTransport(silent)
+        return BookStackClient(
+            BASE_URL, "id", "secret", transport=transport, retry=RetryPolicy(max_attempts=1)
+        )
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    monkeypatch.setattr(cli, "make_client", silent_client)
+    monkeypatch.setattr(cli, "build_server", timed_build_server)
+    scoped = settings().model_copy(update={"scope": parse_scope("shelf:3=read")})
+
+    begun = asyncio.get_running_loop().time()
+    await cli.serve(scoped)
+
+    assert ready[0] - begun < 0.8  # 0.5 s in all; a limit for each would take 1 s
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("did not answer /api/system" in message for message in warnings)
+    assert any("BOOKSTACK_MCP_SCOPE could not be read" in message for message in warnings)

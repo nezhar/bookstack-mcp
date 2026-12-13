@@ -8,6 +8,7 @@ limiting belong there and nowhere else.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import ssl
@@ -15,6 +16,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from os import PathLike
+from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Protocol, Self
 
@@ -36,7 +38,7 @@ from bookstack_mcp.client.ratelimit import (
     Sleep,
     TokenBucket,
 )
-from bookstack_mcp.client.retry import RetryPolicy
+from bookstack_mcp.client.retry import IDEMPOTENT_METHODS, RetryPolicy
 from bookstack_mcp.client.version import Features, Version, parse_version
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,10 @@ MAX_ERROR_BODY_BYTES = 64 * 1024
 """How much of an error response is read to find BookStack's message."""
 
 DEFAULT_TIMEOUT = 30.0
+
+NOT_CHARSETS = frozenset({"idna", "punycode", "unicode-escape", "raw-unicode-escape"})
+"""Python codecs for domain names and string literals, which are not character sets for
+text: decoding a page with them gives mojibake, or no text at all."""
 
 ParamValue = str | int | float | bool | None
 FileContent = bytes | IO[bytes]
@@ -148,8 +154,12 @@ def list_params(
 
 
 def _ssl_verify(verify: bool | str | PathLike[str] | ssl.SSLContext) -> bool | ssl.SSLContext:
+    """A path is a PEM file of CA certificates, or a directory of them named by subject hash
+    (as ``openssl rehash`` names them), which OpenSSL reads as ``capath``."""
     if isinstance(verify, bool | ssl.SSLContext):
         return verify
+    if Path(verify).is_dir():
+        return ssl.create_default_context(capath=str(verify))
     return ssl.create_default_context(cafile=str(verify))
 
 
@@ -164,8 +174,9 @@ class BookStackClient:
     ``/api`` (``"/pages/12"``). Use as ``async with BookStackClient(...) as client`` or call
     ``aclose()``.
 
-    ``requests_per_minute`` sets the client-side rate limit (burst 10); ``retry`` the retry
-    policy. ``clock`` and ``sleep`` drive both and exist so tests need not wait for real.
+    ``requests_per_minute`` caps the requests in any 60 s (up to 10 may go at once);
+    ``retry`` sets the retry policy. ``clock`` and ``sleep`` drive both and exist so tests
+    need not wait for real.
     """
 
     def __init__(
@@ -197,7 +208,9 @@ class BookStackClient:
             follow_redirects=False,
             transport=transport,
         )
+        self._timeout = timeout
         self._retry = retry or RetryPolicy()
+        self._clock = clock
         self._sleep = sleep
         self._limiter = TokenBucket(
             requests_per_minute, burst=DEFAULT_BURST, clock=clock, sleep=sleep
@@ -238,23 +251,25 @@ class BookStackClient:
         Each attempt first takes a token from the rate limiter. A failed attempt is retried as
         ``RetryPolicy`` allows: 429 for any method, 5xx, connection errors and timeouts only for
         GET, HEAD and OPTIONS. An upload is retried only if every file stream can be rewound.
-        Waiting for a retry's token counts against the retry budget like the retry waits do.
-        Logs one line per attempt and one per retry. With ``max_bytes`` the body is streamed and
-        the read stops with ``BookStackResponseTooLarge`` past the limit.
+        The retry budget bounds the whole call from its first attempt: the attempts, the waits
+        between them and the waits for a retry's token all count, no retry starts once it is
+        spent, and a retried read's timeout is cut to what is left of it (a retried write
+        keeps the full timeout, since it may be stored). Logs one line per attempt
+        and one per retry. With ``max_bytes`` the body is streamed and the read stops with
+        ``BookStackResponseTooLarge`` past the limit.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
-        waited_s = 0.0
+        await self._limiter.acquire()
+        started = self._clock()
+        waited_s = 0.0  # also counted on its own, in case the clock is coarse
+
+        def spent_s() -> float:
+            return max(waited_s, self._clock() - started)
+
         attempt = 1
-        last_error: BookStackError | None = None
+        timeout = self._timeout
         while True:
-            if last_error is None:
-                await self._limiter.acquire()
-            else:
-                took = await self._limiter.acquire(max_wait=self._retry.budget_s - waited_s)
-                if took is None:  # the token would come after the budget is spent
-                    raise last_error
-                waited_s += took
             try:
                 return await self._send(
                     method,
@@ -265,9 +280,10 @@ class BookStackClient:
                     data=data,
                     files=files,
                     max_bytes=max_bytes,
+                    timeout=timeout,
                 )
             except BookStackError as error:
-                delay = self._retry.delay(method, error, attempt, waited_s)
+                delay = self._retry.delay(method, error, attempt, spent_s())
                 if delay is None or not _rewind_files(files, file_positions):
                     raise
                 extra: dict[str, Any] = {
@@ -281,8 +297,20 @@ class BookStackClient:
                 logger.info("bookstack retry", extra=extra)
                 await self._sleep(delay)
                 waited_s += delay
+                slot = await self._limiter.reserve(max_wait=self._retry.budget_s - spent_s())
+                if slot is None:  # the token would come after the budget is spent
+                    raise
+                waited_s += slot.wait
+                left = self._retry.budget_s - spent_s()
+                if left <= 0:  # the wait overran the budget: the retry is not sent
+                    self._limiter.release(slot)
+                    raise
+                self._limiter.use(slot)
+                if method.upper() in IDEMPOTENT_METHODS:
+                    # A retried write (after a 429) may be stored; cutting its timeout could
+                    # report a stored write as failed, so it keeps the full timeout.
+                    timeout = min(self._timeout, left)
                 attempt += 1
-                last_error = error
 
     async def _send(
         self,
@@ -295,20 +323,37 @@ class BookStackClient:
         data: Mapping[str, str] | None,
         files: Mapping[str, FileSpec] | None,
         max_bytes: int | None,
+        timeout: float,
     ) -> RawResponse:
         """One attempt: send, read, map errors, and log one line."""
         started = time.monotonic()
         status: int | None = None
         try:
             async with self._http.stream(
-                method, api_path, params=params, json=json, data=data, files=files
+                method,
+                api_path,
+                params=params,
+                json=json,
+                data=data,
+                files=files,
+                timeout=timeout,
             ) as response:
                 status = response.status_code
                 if status >= 300:
-                    body = await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                    try:
+                        body = await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                    except httpx2.DecodingError:  # map the status without BookStack's message
+                        body = b""
                     raise error_for_status(status, response.headers, body)
                 body = await _read_limited(response, max_bytes)
                 return RawResponse(status, response.headers, body)
+        except httpx2.DecodingError as exc:
+            raise BookStackError(
+                f"Could not decode BookStack's response to {method} {api_path} "
+                f"({type(exc).__name__}).",
+                hint="A proxy in front of BookStack may be sending a broken compressed body; "
+                "check its compression settings.",
+            ) from None
         except httpx2.TimeoutException as exc:
             raise BookStackUnavailable(
                 f"BookStack did not answer {method} {api_path} in time ({type(exc).__name__})."
@@ -359,10 +404,20 @@ class BookStackClient:
 
     # Exports and binary data.
 
-    async def get_text(self, path: str) -> str:
-        """A text response, such as a markdown, plain-text or HTML export."""
-        raw = await self._request("GET", path)
-        return raw.content.decode(raw.charset, errors="replace")
+    async def get_text(self, path: str, max_bytes: int) -> str:
+        """A text response, such as a markdown, plain-text or HTML export, read up to
+        ``max_bytes``. Decoded with the response's charset, or as UTF-8 when Python has no
+        character set of that name or cannot decode the text with it."""
+        if max_bytes < 0:
+            raise ValueError("max_bytes must not be negative")
+        raw = await self._request("GET", path, max_bytes=max_bytes)
+        try:
+            codec = codecs.lookup(raw.charset).name
+            if codec not in NOT_CHARSETS:
+                return raw.content.decode(codec, errors="replace")
+        except (LookupError, UnicodeError):  # no such codec, or none for text (base64)
+            pass
+        return raw.content.decode("utf-8", errors="replace")
 
     async def get_bytes(self, path: str, max_bytes: int) -> bytes:
         """A binary response, such as a PDF export, read up to ``max_bytes``."""
@@ -413,7 +468,8 @@ def _file_stream(spec: FileSpec) -> IO[bytes] | None:
 
 
 def _file_positions(files: Mapping[str, FileSpec] | None) -> dict[str, int | None]:
-    """Where each file stream starts, so a retry can rewind it; ``None`` if it cannot seek."""
+    """Where each file stream starts, so a retry can rewind it; ``None`` if it cannot seek,
+    including a file-like object with only ``read()``."""
     positions: dict[str, int | None] = {}
     for name, spec in (files or {}).items():
         stream = _file_stream(spec)
@@ -421,7 +477,7 @@ def _file_positions(files: Mapping[str, FileSpec] | None) -> dict[str, int | Non
             continue
         try:
             positions[name] = stream.tell() if stream.seekable() else None
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             positions[name] = None
     return positions
 
@@ -439,7 +495,7 @@ def _rewind_files(
             continue
         try:
             stream.seek(position)
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             return False
     return True
 

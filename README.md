@@ -103,15 +103,15 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | `true` shows destructive (delete) tools; they stay hidden otherwise, and always in read-only mode. |
 | `BOOKSTACK_MCP_SCOPE` | unset | Limits the server to some shelves and books, each read-only or writable: comma-separated `shelf:<id>=read` or `=write` and `book:<id>=read` or `=write` entries, such as `shelf:3=read,book:12=write`. Unset: everything the API user may reach; set but empty stops the server at startup. See [Limiting the server to some shelves and books](#limiting-the-server-to-some-shelves-and-books). |
-| `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends per minute (1 to 10000). Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
-| `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). |
+| `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends in any 60 seconds (1 to 10000); up to 10 of them may go at once. Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
+| `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). Retries of a failed request stop 30 seconds after it was first sent, so with the default a request that timed out is not sent again. |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
 | `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` | `10000000` | Largest file `add_attachment` uploads, in bytes (1 to 1000000000); a larger file is refused before anything is sent. BookStack has its own limit, `FILE_UPLOAD_SIZE_LIMIT` (in MB, default 50). |
 | `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
-| `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack. When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
+| `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack, or of a directory of CA certificates named by subject hash (as `openssl rehash` names them). When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
 
-Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left.
+Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds in all for BookStack's version and the shelves in `BOOKSTACK_MCP_SCOPE`, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway, assumes BookStack 26.05 and hides the tools that need 26.09 until it is restarted. A shelf not read by then covers no books until a later check reads it.
 
 ### Limiting the server to some shelves and books
 
@@ -146,7 +146,8 @@ Run `bookstack-mcp check` first: it shows BookStack's answer and a hint. Tool er
 
 | Status | Meaning | Fix |
 | --- | --- | --- |
-| 401 | The token is wrong or expired. | Check `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`, or create a new token on the user. |
+| 401 | The token is wrong. | Check `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`, or create a new token on the user. |
+| 403 "The authorization token used has expired" | The token is past its expiry date. | Give the token a later expiry date, or create a new token and update `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET`. |
 | 403 "does not have permission to make API calls" | The user's role lacks "Access system API". | Add "Access system API" to the assistant's role. |
 | 403 on a write | The role may not create or update there. | Grant create or update permission on that book, chapter or page, or on the role. |
 | 404 | The item does not exist, or the assistant's user may not see it. | Check the id, and the view permissions of the assistant's role on that item. |

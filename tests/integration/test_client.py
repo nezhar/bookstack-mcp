@@ -1,14 +1,18 @@
 """BookStackClient against a real BookStack."""
 
 import asyncio
+import logging
 import struct
+import time
 import uuid
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
+import httpx2
 import pytest
 
 from bookstack_mcp.client import (
+    BookStackAuthError,
     BookStackClient,
     BookStackForbidden,
     BookStackNotFound,
@@ -17,9 +21,12 @@ from bookstack_mcp.client import (
     parse_version,
 )
 
-from .conftest import BookStackInstance, Credentials
+from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _provision_token
 
 pytestmark = pytest.mark.integration
+
+# A test-only token for the admin user, provisioned already expired.
+EXPIRED = Credentials("bsmcp-it-expired-00000000000000", "bsmcp-it-expired-secret-0000000")
 
 
 def _client(bookstack: BookStackInstance, credentials: Credentials) -> BookStackClient:
@@ -79,6 +86,25 @@ async def test_viewer_cannot_create(viewer: BookStackClient) -> None:
     assert info.value.message
 
 
+async def test_expired_token_is_an_auth_error_with_a_renew_hint(
+    bookstack: BookStackInstance, tinker: Callable[[str], str]
+) -> None:
+    _provision_token(ADMIN_EMAIL, EXPIRED, expires="subDay()")
+    try:
+        async with _client(bookstack, EXPIRED) as client:
+            with pytest.raises(BookStackAuthError) as info:
+                await client.system()
+    finally:
+        tinker(
+            "\\BookStack\\Api\\ApiToken::query()"
+            f'->where("token_id", "=", "{EXPIRED.token_id}")->delete();'
+        )
+    # BookStack answers an expired token with a 403, not a 401.
+    assert info.value.status == 403
+    assert info.value.message == "The authorization token used has expired"
+    assert "renew" in info.value.hint.lower()
+
+
 async def test_system_returns_a_version(admin: BookStackClient, viewer: BookStackClient) -> None:
     info = await admin.system()
     assert parse_version(info.version) >= (26, 5, 0)
@@ -120,10 +146,12 @@ async def test_text_and_binary_exports(admin: BookStackClient, sandbox_book: int
     page = await admin.post_json(
         "/pages", {"book_id": sandbox_book, "name": "Export me", "markdown": "Café body"}
     )
-    markdown = await admin.get_text(f"/pages/{page['id']}/export/markdown")
+    markdown = await admin.get_text(f"/pages/{page['id']}/export/markdown", max_bytes=100_000)
     assert "Café body" in markdown
-    plain = await admin.get_text(f"/pages/{page['id']}/export/plaintext")
+    plain = await admin.get_text(f"/pages/{page['id']}/export/plaintext", max_bytes=100_000)
     assert "Café body" in plain
+    with pytest.raises(BookStackResponseTooLarge):
+        await admin.get_text(f"/pages/{page['id']}/export/plaintext", max_bytes=5)
     pdf = await admin.get_bytes(f"/pages/{page['id']}/export/pdf", max_bytes=10_000_000)
     assert pdf.startswith(b"%PDF")
     with pytest.raises(BookStackResponseTooLarge):
@@ -152,15 +180,42 @@ async def test_multipart_upload_and_put_override(admin: BookStackClient, sandbox
     assert book["cover"] is not None
 
 
-async def test_twenty_quick_reads_all_succeed(bookstack: BookStackInstance) -> None:
-    # Past the burst of 10, the limiter paces the rest instead of letting BookStack throttle.
+class SendTimes(httpx2.AsyncBaseTransport):
+    """Sends requests on as usual and records when each one went out."""
+
+    def __init__(self) -> None:
+        self._inner = httpx2.AsyncHTTPTransport()
+        self.sent: list[float] = []
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sent.append(time.monotonic())
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+async def test_twenty_quick_reads_are_paced_and_all_succeed(
+    bookstack: BookStackInstance, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The test instance allows 5000 requests per minute, so BookStack never throttles here;
+    # what can fail is the client's pacing: 10 at once, then one every 0.4 s at 150 a minute.
+    caplog.set_level(logging.INFO, logger="bookstack_mcp.client.http")
+    transport = SendTimes()
     async with BookStackClient(
         bookstack.base_url,
         bookstack.admin.token_id,
         bookstack.admin.token_secret,
         requests_per_minute=150,
+        transport=transport,
     ) as client:
         results = await asyncio.gather(
             *(client.get_json("/books", {"count": 1}) for _ in range(20))
         )
     assert all("data" in r for r in results)
+    assert len(transport.sent) == 20
+    assert not [r for r in caplog.records if r.getMessage() == "bookstack retry"]
+    offsets = sorted(t - transport.sent[0] for t in transport.sent)
+    assert offsets[9] < 0.4  # the burst
+    for n, offset in enumerate(offsets[10:], start=1):
+        assert offset >= n * 0.4 - 0.05, f"request {10 + n} went {offset:.2f} s after the first"

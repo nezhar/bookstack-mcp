@@ -164,7 +164,47 @@ async def test_get_text_decodes_charset() -> None:
         httpx2.Response(200, content=body, headers={"content-type": "text/plain; charset=latin-1"})
     )
     async with make_client(rec) as client:
-        assert await client.get_text("/pages/1/export/plaintext") == "Grüße"
+        assert await client.get_text("/pages/1/export/plaintext", max_bytes=100) == "Grüße"
+
+
+@pytest.mark.parametrize(
+    "charset",
+    [
+        "x-unknown",
+        "base64",
+        "undefined",
+        "idna",
+        "punycode",
+        "unicode_escape",
+        "raw_unicode_escape",
+    ],
+)
+async def test_get_text_falls_back_to_utf8_for_an_unusable_charset(charset: str) -> None:
+    # Codecs Python knows that are not character sets: "base64" is not a text encoding;
+    # "undefined" always fails; "idna" fails on these bytes, and "punycode" fails or (on
+    # Python 3.14) returns ""; the escape codecs, made for string literals, return mojibake.
+    body = "Grüße".encode()
+    rec = Recorder(
+        httpx2.Response(
+            200, content=body, headers={"content-type": f"text/plain; charset={charset}"}
+        )
+    )
+    async with make_client(rec) as client:
+        assert await client.get_text("/pages/1/export/plaintext", max_bytes=100) == "Grüße"
+
+
+async def test_get_text_within_limit() -> None:
+    rec = Recorder(httpx2.Response(200, text="# Title"))
+    async with make_client(rec) as client:
+        assert await client.get_text("/pages/1/export/markdown", max_bytes=7) == "# Title"
+
+
+async def test_get_text_stops_past_limit() -> None:
+    rec = Recorder(httpx2.Response(200, text="x" * 50))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackResponseTooLarge) as info:
+            await client.get_text("/pages/1/export/markdown", max_bytes=10)
+    assert info.value.max_bytes == 10
 
 
 async def test_get_bytes_within_limit() -> None:

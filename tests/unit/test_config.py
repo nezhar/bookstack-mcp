@@ -201,6 +201,13 @@ def test_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("base_env")
+def test_ca_bundle_may_be_a_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A directory of hashed certificates, as `openssl rehash` makes and OpenSSL's capath reads.
+    monkeypatch.setenv("BOOKSTACK_MCP_CA_BUNDLE", str(tmp_path))
+    assert Settings.load().ca_bundle == tmp_path
+
+
+@pytest.mark.usefixtures("base_env")
 @pytest.mark.parametrize(
     ("name", "raw"),
     [
