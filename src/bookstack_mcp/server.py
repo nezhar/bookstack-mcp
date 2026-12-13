@@ -266,8 +266,12 @@ class ToolListAnnouncer(Middleware):
             logger.debug("could not note the client for the tool list notice", exc_info=True)
 
     async def announce(self) -> None:
+        """Tell each client; one that cannot be told does not keep it from the others."""
         for connection in list(self._connections):
-            await connection.send_tool_list_changed()  # dropped if the client has gone
+            try:
+                await connection.send_tool_list_changed()  # dropped if the client has gone
+            except Exception:
+                logger.debug("could not send the tool list notice to a client", exc_info=True)
 
     def stop(self) -> None:
         """Nothing more to announce: forget the clients and record no more."""

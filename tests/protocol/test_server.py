@@ -16,6 +16,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
+from mcp.server.connection import Connection
 from mcp_types import EmbeddedResource, TextResourceContents, ToolListChangedNotification
 from pydantic import BaseModel, Field
 
@@ -665,6 +666,39 @@ async def test_a_session_without_its_connection_still_completes_the_handshake(
         late.answer.set()
         await until_version(mcp, "v26.09.2")
         assert "search_in_book" in await tool_names(mcp)  # at its next listing
+
+
+async def test_a_client_that_cannot_be_told_does_not_keep_the_others_from_it(
+    bookstack_client: BookStackClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    send = Connection.send_tool_list_changed
+    sends = 0
+
+    async def first_fails(connection: Connection) -> None:
+        nonlocal sends
+        sends += 1
+        if sends == 1:
+            raise RuntimeError("the transport broke")
+        await send(connection)
+
+    monkeypatch.setattr(Connection, "send_tool_list_changed", first_fails)
+    late = LateVersion()
+    one, other = ToolListChanges(), ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=one),
+        Client(server, mode="legacy", message_handler=other),
+    ):
+        late.answer.set()
+        await until(lambda: not announcer.listening)
+        assert sends == 2
+        await until(lambda: one.count + other.count == 1)
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 async def test_the_version_probe_stops_with_the_server(bookstack_client: BookStackClient) -> None:
