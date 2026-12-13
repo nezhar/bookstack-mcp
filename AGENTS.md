@@ -17,7 +17,7 @@ All code lives under `src/bookstack_mcp/`:
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
-- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`).
+- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), tells whether stored page content may hold a page include (`includes.py`), and finds the stored images HTML refers to (`images.py`).
 - `fetch/` is the SSRF-guarded URL fetcher.
 - `resources.py` holds the MCP resources (`bookstack://page/{page_id}`, `bookstack://book/{book_id}`, `bookstack://instance`), `prompts.py` the MCP prompts; `build_server` registers both.
 
@@ -139,8 +139,11 @@ async def rename_page(
   - Never return rendered content while a scope is set: the page's `html` field and the
     HTML, PDF and plain-text exports have page includes (`{{@id}}`, `{{@id#section}}`)
     resolved by BookStack as the API user, pages outside the scope included (up to three
-    levels deep). The stored source (`markdown`, `raw_html`) and the markdown export keep
-    include tags as written. A tool that must render checks every included page first.
+    levels deep). So does a book's markdown export for the HTML pages at the book's top
+    level. The stored source (`markdown`, `raw_html`) and the markdown export of a page or
+    chapter keep include tags as written. A tool that must render refuses pages that may hold an
+    include at all, as `export` does with `content/includes.py`: reading tags the way BookStack
+    does (PHP `intval` ids, libxml2's parse, `<meta charset>`) is too easy to get wrong.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns
@@ -203,7 +206,9 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 - Shelves live at `/api/shelves`, never `/api/bookshelves`.
 - File uploads that update something go as multipart `POST` with the field `_method=PUT`, because PHP ignores form bodies on PUT.
 - Page content: if `markdown` is non-empty the page is stored as markdown, so patch and write `markdown`. Otherwise patch `raw_html` and write `html`. Never write back the rendered `html`, which has page includes expanded.
-- Page includes are resolved, as the API user, in the page's `html` field and in the HTML, PDF and plain-text exports. The markdown export does not resolve them: it returns the stored markdown, or BookStack's conversion of the stored HTML. Search previews come from the page's plain text, which leaves includes out.
+- Page includes are resolved, as the API user, in the page's `html` field and in the HTML, PDF and plain-text exports. The markdown export of a page or chapter does not resolve them: it returns the stored markdown, or BookStack's conversion of the stored HTML. A book's markdown export does, for pages without markdown at the book's top level. Search previews come from the page's plain text, which leaves includes out.
+- Every export needs the role permission "Export content" (`content-export`); without it the export endpoints answer 403. Exports are labelled `application/octet-stream` whatever their format.
+- HTML and PDF exports embed every `<img>` whose URL maps into `uploads/images` as a data URL, whichever page the image belongs to (`ExportFormatter::containHtml`). The PDF engine (dompdf) then embeds any other image or CSS `url()` file under `public/`, resolving `.`, `..` and `//` itself, so `uploads/./images/...` reaches the same file; in a `content: url()` it decodes CSS escapes, twice over (`\\6f` becomes `o`), and drops one for a surrogate or past U+10FFFF. `GET /api/image-gallery?filter[path]=/uploads/images/...` gives an image's page (`uploaded_to`); the filter ignores letter case.
 - An item that is missing or not visible gives a 404 whose message is `Page not found.` or `Shelf not found.` for pages and shelves, and `The requested resource could not be found.` for books and chapters (Eloquent's `ModelNotFoundException`). A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead. A search inside a book (26.09+) returns only that book's pages and chapters, one inside a chapter only its pages (`SearchRunner::searchBook`, `searchChapter`).
 - A page's `editor` field only changes when the API user's role has the `editor-change` permission.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.

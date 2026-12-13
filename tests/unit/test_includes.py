@@ -1,0 +1,113 @@
+"""may_hold_include: a page that BookStack could resolve an include in is never passed.
+
+Each case marked "BookStack resolves" was rendered with BookStack's own include parser
+(PageIncludeParser at v26.05.5 and v26.09.2 on libxml2), and an include was resolved.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from bookstack_mcp.content.includes import may_hold_include
+
+# BookStack resolves an include in each of these.
+RESOLVED = [
+    "<p>{{@5}}</p>",
+    "<p>{{@5#bkmrk-a}}</p>",
+    "<p>{{@ 5}}</p>",
+    # The page id is PHP's intval of the tag's text.
+    "<p>{{@1e3}}</p>",
+    "<p>{{@2e3}}</p>",
+    "<p>{{@1.5e3}}</p>",
+    "<p>{{@1e3#s}}</p>",
+    # Markup libxml2 leaves out of the text it splits.
+    "<p>{{@</span>5}}</p>",
+    "<p>{{@</b >5}}</p>",
+    "<p>{{@</3>5}}</p>",
+    "<p>{{@<!doctype html>5}}</p>",
+    "<p>{</span>{@5}}</p>",
+    "<p>{<!doctype html>{@5}}</p>",
+    "<p>{<html>{@5}}</p>",
+    '<p>{</b x=">{@5}}</p>',
+    '<p>&#123;</b x="&#123;">&#123;@5}}</p>',
+    # References and characters libxml2 drops.
+    "<p>{{@&#xD800;5}}</p>",
+    "<p>{&#xD800;{@5}}</p>",
+    "<p>{&#1;{@5}}</p>",
+    "<p>{&#0;{@5}}</p>",
+    "<p>{&#xFFFE;{@5}}</p>",
+    "<p>{&#x110000;{@5}}</p>",
+    "<p>{&#4294967419;{@5}}</p>",
+    "<p>{\x01{@5}}</p>",
+    # Malformed references libxml2 drops.
+    "<p>{&#;{@9001}}</p>",
+    "<p>{&#x;{@9001}}</p>",
+    "<p>{&#X;{@5}}</p>",
+    "<p>{&#{@5}}</p>",
+    "<p>{&#x{@5}}</p>",
+    "<p>{&#99999999;{@5}}</p>",
+    "<p>{&#;</span>{@5}}</p>",
+    "<p>&#123;&#;&#123;@5}}</p>",
+    # References that decode to a brace.
+    "<p>&#123;&#123;@5}}</p>",
+    "<p>{&#123@5}}</p>",
+    "<p>{&#x0007B;@5}}</p>",
+    "<p>{&#00000000000123;@5}}</p>",
+    # A <meta> that switches the encoding: "+AHsAew-" is "{{" in UTF-7.
+    '<meta charset="utf-7"><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="content-type" content="text/html; ch&#97;rset=utf-7"><p>+AHsAew-@5}}</p>',
+    "<META CHARSET=utf-7><p>+AHsAew-@5}}</p>",
+    '<meta charset="&#117;tf-7"><p>+AHsAew-@5}}</p>',
+    '<p>x</p><svg><meta charset="utf-7"/></svg><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="Content-Type" content="charset=utf-7"><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="content-type" content="text/html; chars\x01et=utf-7"><p>+AHsAew-@5}}</p>',
+]
+
+
+@pytest.mark.parametrize("content", RESOLVED)
+def test_content_bookstack_resolves_an_include_in_is_flagged(content: str) -> None:
+    assert may_hold_include(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<p>{{ variable }} in a template</p>",
+        "<pre><code>{{</code></pre>",
+        "&lbrace;&lbrace;",
+        "<p>{<b>x</b>{</p>",
+        "<p>{<!-- note -->{</p>",
+        "<p>{&amp;{@5}}</p>",
+        "<p>{&foo;{@5}}</p>",
+        "<p>{&#xZZ;{@5}}</p>",
+        "<p>{&ampx{@5}}</p>",
+        '<meta name="x"><p>Charset: UTF-8</p>',
+        "<me\x00ta><p>charset</p>",
+    ],
+)
+def test_braces_that_could_meet_and_charsets_are_flagged(content: str) -> None:
+    """Flagged though BookStack might not resolve anything: the rule errs on the safe side."""
+    assert may_hold_include(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "<p>Plain text.</p>",
+        "<p>{ {@5}}</p>",
+        "<p>{\ufffd{@5}}</p>",
+        "<p>{ x }</p><p>{ y }</p>",
+        '<pre><code>{"a": {"b": 1}}</code></pre>',
+        "<p>@5}} and {@5}}</p>",
+        "<p>{</p><p>x</p>",
+        "<p>a</p>>{ b",
+        "<p>&#x7b; and &#x7b;</p>",
+        # "charset" without a <meta> tag cannot change the encoding.
+        "<p>Charset: UTF-8</p>",
+        "<p>Content-Type: text/html; charset=utf-8</p><p>DEFAULT CHARSET=utf8mb4</p>",
+        '<pre><code>&lt;meta charset="utf-8"&gt;</code></pre>',
+    ],
+)
+def test_content_without_an_include_passes(content: str) -> None:
+    assert not may_hold_include(content)

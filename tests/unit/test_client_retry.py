@@ -336,6 +336,20 @@ async def test_a_retried_write_keeps_the_full_timeout(method: str) -> None:
     assert script.timeouts == [30.0, 30.0]
 
 
+@pytest.mark.parametrize("answer", [status(503), status(502), httpx2.ConnectError("refused")])
+async def test_a_retried_read_with_its_own_timeout_keeps_it(
+    answer: httpx2.Response | Exception,
+) -> None:
+    # An export gets 120 s: BookStack renders a PDF before it answers. A retry after a quick
+    # failure needs as long, not what is left of the 30 s budget.
+    fake = FakeTime()
+    script = Timeouts(answer, httpx2.Response(200, content=b"%PDF"))
+    async with make_client(script, fake) as client:
+        pdf = await client.get_bytes("/pages/1/export/pdf", 100, timeout=120, resend_slow=False)
+    assert pdf == b"%PDF"
+    assert script.timeouts == [120.0, 120.0]
+
+
 async def test_a_retried_read_gets_what_is_left_of_the_budget() -> None:
     fake = FakeTime()
     script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
@@ -699,3 +713,49 @@ async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> 
         tokens -= 1
         assert tokens >= -1e-6
         last = at
+
+
+# -- requests BookStack may still be working on ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx2.ReadTimeout("slow"), httpx2.WriteTimeout("slow"), status(504)],
+    ids=["read-timeout", "write-timeout", "504"],
+)
+async def test_slow_export_is_sent_once(answer: httpx2.Response | Exception) -> None:
+    # A PDF that takes longer than the timeout to render, or a proxy that gives up first.
+    fake = FakeTime()
+    script = Script(answer)
+    async with make_client(script, fake) as client:
+        with pytest.raises((BookStackUnavailable, BookStackServerError)) as raised:
+            await client.get_bytes("/pages/1/export/pdf", 1000, timeout=120, resend_slow=False)
+        with pytest.raises((BookStackUnavailable, BookStackServerError)):
+            await client.get_text("/pages/1/export/html", 1000, timeout=120, resend_slow=False)
+    assert len(script.requests) == 2
+    assert fake.sleeps == []
+    if isinstance(raised.value, BookStackUnavailable):
+        assert raised.value.timed_out
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx2.ConnectError("refused"), httpx2.ConnectTimeout("slow"), status(503), status(502)],
+    ids=["connect-error", "connect-timeout", "503", "502"],
+)
+async def test_export_not_yet_started_is_still_retried(answer: httpx2.Response | Exception) -> None:
+    fake = FakeTime()
+    script = Script(answer, httpx2.Response(200, content=b"%PDF"))
+    async with make_client(script, fake) as client:
+        pdf = await client.get_bytes("/pages/1/export/pdf", 1000, timeout=120, resend_slow=False)
+    assert pdf == b"%PDF"
+    assert len(script.requests) == 2
+
+
+async def test_connect_timeout_is_not_marked_as_timed_out() -> None:
+    fake = FakeTime()
+    script = Script(httpx2.ConnectTimeout("slow"))
+    async with make_client(script, fake) as client:
+        with pytest.raises(BookStackUnavailable) as raised:
+            await client.get_json("/pages/1")
+    assert raised.value.timed_out is False

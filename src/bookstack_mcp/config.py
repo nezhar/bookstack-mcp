@@ -197,6 +197,13 @@ class Settings(BaseSettings):
         le=1_000_000_000,
         validation_alias="BOOKSTACK_MCP_MAX_UPLOAD_BYTES",
     )
+    max_binary_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1,
+        le=100 * 1024 * 1024,
+        validation_alias="BOOKSTACK_MCP_MAX_BINARY_BYTES",
+    )
+    """The largest PDF `export` returns, in bytes."""
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")

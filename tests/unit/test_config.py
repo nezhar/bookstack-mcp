@@ -262,3 +262,13 @@ def load_error_without_dotenv() -> str:
     with pytest.raises(ConfigError) as info:
         Settings.load(env_file=None)
     return str(info.value)
+
+
+@pytest.mark.usefixtures("base_env")
+def test_max_binary_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings.load().max_binary_bytes == 10 * 1024 * 1024
+    monkeypatch.setenv("BOOKSTACK_MCP_MAX_BINARY_BYTES", "1000")
+    assert Settings.load().max_binary_bytes == 1000
+    for raw in ("0", str(100 * 1024 * 1024 + 1), "ten"):
+        monkeypatch.setenv("BOOKSTACK_MCP_MAX_BINARY_BYTES", raw)
+        assert "BOOKSTACK_MCP_MAX_BINARY_BYTES" in load_error()
