@@ -41,12 +41,13 @@ from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
 _TAG = re.compile(r"<[A-Za-z/!][^>]*>")
-# Where BookStack starts reading an embedded image out of markdown
-# (PageContent::extractBase64ImagesFromMarkdown); the data URI runs to the next `)`,
-# space, line feed or `"`.
-_MD_EMBEDDED_IMAGE = re.compile(r"!\[.*?]\(.*?(data:image/.{1,6};base64,)")
+# BookStack finds embedded images in markdown with `!\[.*?]\(.*?(data:image\/.{1,6};base64,)`
+# (PageContent::extractBase64ImagesFromMarkdown); the data URI runs on to the next `)`,
+# space, line feed or `"`. That pattern backtracks heavily, so it is followed step by step.
+_MD_DATA_URI = re.compile(r"data:image/.{1,6};base64,")
 _MD_DATA_URI_END = re.compile(r'[) \n"]')
 _MD_URL = re.compile(r'[^\s)"]*')
+_MARKER = "\x00"
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,15 +286,43 @@ def _equal(stored: str, sent: str, field: SourceField) -> tuple[bool, int]:
 
 def _around_embedded_images(markdown: str) -> list[str]:
     """Split ``markdown`` around the data URIs of its embedded images, as BookStack finds them."""
-    uris: set[str] = set()
-    for match in _MD_EMBEDDED_IMAGE.finditer(markdown):
-        end = _MD_DATA_URI_END.search(markdown, match.end(1))
-        uris.add(markdown[match.start(1) : len(markdown) if end is None else end.start()])
-    if not uris:
+    uris = _embedded_image_uris(markdown)
+    if not uris or _MARKER in markdown:
         return [markdown]
-    # BookStack replaces every occurrence of each data URI, wherever it is.
-    alternatives = "|".join(re.escape(u) for u in sorted(uris, key=len, reverse=True))
-    return re.split(f"(?:{alternatives})", markdown)
+    # BookStack replaces every occurrence of each data URI, wherever it is, one after another.
+    for uri in uris:
+        markdown = markdown.replace(uri, _MARKER)
+    return markdown.split(_MARKER)
+
+
+def _embedded_image_uris(markdown: str) -> list[str]:
+    """The data URIs BookStack's pattern finds, in order, in linear time.
+
+    A match starts at a ``![``, takes the first ``](`` after it on the same line, then the
+    first data URI start after that on the line. When a ``![`` has none, no later one on its
+    line has either, so the search goes on at the next line.
+    """
+    uris: list[str] = []
+    if "data:image/" not in markdown:
+        return uris
+    at = 0
+    while (start := markdown.find("![", at)) != -1:
+        line_end = markdown.find("\n", start)
+        line_end = len(markdown) if line_end == -1 else line_end
+        close = markdown.find("](", start + 2, line_end)
+        found = None
+        if close != -1:
+            candidate = markdown.find("data:image/", close + 2, line_end)
+            while candidate != -1 and found is None:
+                found = _MD_DATA_URI.match(markdown, candidate)
+                candidate = markdown.find("data:image/", candidate + 1, line_end)
+        if found is None:
+            at = line_end + 1
+            continue
+        end = _MD_DATA_URI_END.search(markdown, found.end())
+        uris.append(markdown[found.start() : len(markdown) if end is None else end.start()])
+        at = found.end()
+    return uris
 
 
 def _collapse(text: str) -> str:

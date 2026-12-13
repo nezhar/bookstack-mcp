@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from bookstack_mcp.editing.append import insert
@@ -499,3 +501,22 @@ def test_link_edit_that_changes_only_escaping_must_be_stored(old: str, new: str)
     checks = checks_for_edits(before, after, edits, "html")
     assert not verify(before, "html", checks).verified
     assert verify(after, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "![a](u) " * 1000,  # images without data, many per line
+        "![a](" + "](" * 1000,  # one image start, many closers
+        "![a](" + "data:image/" * 1000,  # many data URI starts that never complete
+    ],
+)
+def test_markdown_replacement_is_checked_in_linear_time(line: str) -> None:
+    sent = f"{line}\n![b](data:image/png;base64,AA==)"
+    stored = f"{line}\n![b]({UPLOAD})"
+    started = time.perf_counter()
+    result = verify(stored, "markdown", Checks([], [], must_equal=sent))
+    elapsed = time.perf_counter() - started
+    assert result.verified
+    # The pattern BookStack uses, run as a regular expression, took about 13 s here.
+    assert elapsed < 1
