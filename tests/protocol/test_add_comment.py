@@ -409,6 +409,41 @@ async def test_quotes_in_text_bookstack_filters_out_are_refused(
     assert writes(bookstack) == []
 
 
+GUESSES = ["Alice earns 85000", "Alice earns 70000"]  # page 90 (outside the scope) has the first
+
+
+def shared_id_page(guess: str, holder: str) -> dict[str, Any]:
+    """Page 5 as BookStack 26.09 stores and renders it, with the guess under the id bkmrk-salary
+    that page 90's '<p id="bkmrk-salary">Alice earns 85000</p>' has, in a paragraph holding the
+    include in `holder`: nested in an inline element, or in a <section>, which libxml2 keeps
+    inside the paragraph. Either way page 90 comes first in the rendered html, and the guess's
+    element is renamed."""
+    pad = " pad" * 10
+    if holder == "em":
+        own = f'<p id="bkmrk-own"><span id="bkmrk-salary">{guess}</span><em>{{{{@90}}}}</em>'
+        own += f"{pad}</p>"
+        shown = f'<p id="bkmrk-own"><span id="bkmrk-renamed">{guess}</span>{pad}</p>'
+    else:
+        own = f'<p id="bkmrk-salary">{guess}<section>{{{{@90}}}}</section>{pad}</p>'
+        shown = f'<p id="bkmrk-renamed">{guess}{pad}</p>'
+    intro = '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+    return page(
+        raw_html=intro + own, html=intro + '<p id="bkmrk-salary">Alice earns 85000</p>' + shown
+    )
+
+
+@pytest.mark.parametrize("holder", ["em", "section"])
+async def test_quotes_near_a_moved_include_tell_nothing_about_it(
+    make_server: MakeServer, bookstack: FakeBookStack, holder: str
+) -> None:
+    srv = server(make_server, scope=SCOPE)
+    for guess in GUESSES:
+        bookstack.add("GET", "/api/pages/5", shared_id_page(guess, holder))
+        message = await error(srv, page_id=5, text="x", quote=guess)
+        assert message.startswith("The quote is not above the page's first page include")
+    assert writes(bookstack) == []
+
+
 async def test_quotes_are_anchored_off_the_event_loop(
     make_server: MakeServer, bookstack: FakeBookStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:

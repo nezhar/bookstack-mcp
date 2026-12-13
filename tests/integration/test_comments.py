@@ -446,3 +446,34 @@ async def test_under_a_scope_anchors_above_an_include_resolve_in_the_page_view(
         ref = read_comment(admin_client, made[quote]["id"])["content_ref"]
         assert ref.startswith(f"{element_id}:")
         assert (resolve(view, ref).status, resolve(view, ref).quote) == ("resolved", quote)
+
+
+@pytest.mark.parametrize("holder", ["em", "section"])
+async def test_under_a_scope_a_paragraph_holding_an_include_tells_nothing_about_it(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    scoped_books: tuple[int, int, int, int],
+    holder: str,
+) -> None:
+    # The page's own text under the id the outside page's paragraph has, in a paragraph holding
+    # the include: BookStack shows the outside paragraph first, under that id.
+    read_book, write_book, _, outside_page = scoped_books
+    scope = f"book:{read_book}=read,book:{write_book}=write"
+    tag, pad = f"{{{{@{outside_page}}}}}", " pad" * 10
+    answers = []
+    for guess in (f"{SECRET} 4711", f"{SECRET} 4712"):
+        own = (
+            f'<p id="bkmrk-mv"><span id="bkmrk-salary">{guess}</span><em>{tag}</em>{pad}</p>'
+            if holder == "em"
+            else f'<p id="bkmrk-salary">{guess}<section>{tag}</section>{pad}</p>'
+        )
+        page_id = create_page(admin_client, write_book, html=f'<p id="bkmrk-a">Above it.</p>{own}')
+        shown = _expect(api(admin_client, "GET", f"/pages/{page_id}"), 200)
+        view = PageText.parse(shown["html"])
+        element = view.by_id("bkmrk-salary")
+        assert element is not None
+        assert view.element_text(element) == f"{SECRET} 4711"
+        async with mcp_client(bookstack, scope=scope) as mcp:
+            answers.append(await error(mcp, "add_comment", page_id=page_id, text="x", quote=guess))
+    assert answers[0] == answers[1]
+    assert answers[0].startswith("The quote is not above the page's first page include")

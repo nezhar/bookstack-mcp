@@ -470,6 +470,72 @@ def scoped(raw_html: str, html: str = "") -> PageText:
     return page
 
 
+# PageIncludeParser moves an include tag that sits deeper inside a <p> than as its child to
+# before or after the <p> (moveTagNodeToBesideParent): page 90 can come first, with its ids.
+@pytest.mark.parametrize(
+    "holder",
+    [
+        "<em>{{@90}}</em>",
+        "<b><i>{{@90#bkmrk-tbl}}</i></b>",
+        "<template>{{@90}}</template>",
+        "{{@ 90}}",
+        "{{@90}}",
+    ],
+)
+def test_nothing_in_the_paragraph_holding_an_include_is_above_it(holder: str) -> None:
+    raw = (
+        '<p id="bkmrk-a">Above it.</p>'
+        f'<p id="bkmrk-p"><span id="bkmrk-salary">Alice earns 70000</span>{holder}{PAD}</p>'
+    )
+    page = scoped(raw)
+    assert page.limit == page.text.index("Alice")
+    assert find_anchor(page, "Above it").element_id == "bkmrk-a"
+    with pytest.raises(AnchorError, match="first page include"):
+        find_anchor(page, "Alice earns 70000")
+
+
+# libxml2, which BookStack parses pages with, keeps these inside an open <p>, where the HTML
+# parsing rules close the <p> first: where the include lands cannot be told from the source.
+@pytest.mark.parametrize(
+    "block",
+    [
+        "article", "aside", "details", "dialog", "figcaption", "figure", "footer", "header",
+        "hgroup", "main", "nav", "search", "section", "summary",
+    ],
+)  # fmt: skip
+def test_an_include_after_html_that_parsers_read_differently_puts_the_limit_at_the_start(
+    block: str,
+) -> None:
+    raw = (
+        '<p id="bkmrk-a">Above it.</p>'
+        f'<p id="bkmrk-salary">Alice earns 70000<{block}>{{{{@90}}}}</{block}>{PAD}</p>'
+    )
+    page = scoped(raw)
+    assert page.limit == page.content_start
+    for quote in ("Above it", "Alice earns 70000"):
+        with pytest.raises(AnchorError, match="first page include"):
+            find_anchor(page, quote)
+    assert find_anchor(page, "P").element_id == TITLE_ID
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "<ul><li>One<li>Two</li></ul>",  # an element closed by another's start tag
+        "<p><b>Bold</p>",  # ... or by an end tag of an element around it
+        "<p>Stray</p></div>",
+        "<!-- a note -->",
+        "<script>var a = 1;</script>",
+        "<textarea>Text</textarea>",
+    ],
+)
+def test_irregular_html_above_an_include_puts_the_limit_at_the_start(before: str) -> None:
+    page = scoped(f'<p id="bkmrk-a">Above it.</p>{before}<p>{{{{@90}}}}</p>')
+    assert page.limit == page.content_start
+    with pytest.raises(AnchorError, match="first page include"):
+        find_anchor(page, "Above it")
+
+
 # Elements BookStack's content filters (APP_CONTENT_FILTERING) and HTMLPurifier keep as stored.
 ORDINARY = (
     '<h2 id="bkmrk-h">A <em>heading</em></h2>'

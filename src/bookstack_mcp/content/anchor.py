@@ -195,16 +195,23 @@ _BAD_URL = re.compile("javascript:|vbscript:|data:", re.IGNORECASE)
 # characters XML does not allow.
 _ODD_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufdd0-\ufdef\ufffe\uffff]")
 _HTML_SPACE = re.compile("[ \t\n\r\x0c]*")
+# Elements whose content parsers read differently (as text, or not at all).
+_RAW_TEXT = frozenset(
+    {"iframe", "noembed", "noframes", "noscript", "plaintext", "script", "style", "textarea"}
+    | {"title", "xmp"}
+)
 
 
 class _Open:
     """An open element while parsing."""
 
-    __slots__ = ("index", "plain", "seen", "stage", "tag", "valid")
+    __slots__ = ("first", "index", "plain", "seen", "stage", "start", "tag", "valid")
 
-    def __init__(self, tag: str, index: int | None, valid: bool) -> None:
+    def __init__(self, tag: str, index: int | None, start: int, first: int, valid: bool) -> None:
         self.tag = tag
         self.index = index  # in _Builder.elements, for an element with an id
+        self.start = start  # text offset
+        self.first = first  # the number of elements recorded before it
         self.valid = valid  # allowed where it is, inside elements that are
         self.plain = valid  # ...and so far everything inside it is as well
         self.seen: set[str] = set()  # the tags of its children
@@ -216,7 +223,7 @@ class Element:
     """An element with an id: its text content is `PageText.text[start:end]`.
 
     `before_include` is false for an element that holds the page's first include tag or comes
-    after it in the document. `plain` is
+    after it in the document, and for every element in a paragraph that holds it. `plain` is
     true for an element that BookStack shows as stored (see `_PHRASING`): allowed where it is,
     holding only such elements, and closed by its own end tag.
     """
@@ -242,6 +249,9 @@ class _Builder(HTMLParser):
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
         self.include_at: int | None = None  # text offset of the first include tag
+        # Whether, before the first include tag, the parse had to repair the HTML or met
+        # something parsers read differently, so that libxml2 may place the tag elsewhere.
+        self.irregular = False
         self._tail = ""  # the text's last characters, for a tag split between data chunks
         self._inert_tail = ""
         self._links = 0  # open <a> elements
@@ -252,6 +262,10 @@ class _Builder(HTMLParser):
     def add_text(self, text: str) -> None:
         self.parts.append(text)
         self.length += len(text)
+
+    def _irregularity(self) -> None:
+        if self.include_at is None:
+            self.irregular = True
 
     def _spoil(self) -> None:
         """The open element holds something BookStack does not show as stored."""
@@ -313,12 +327,15 @@ class _Builder(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._skip_newline = False
+        depth = len(self._stack)
         if tag in _GROUPS:
             self._pop_to(*_GROUPS[tag])
         if tag in _CLOSES_P:
             self._pop_to(frozenset({"p"}), _BUTTON_SCOPE)
         if tag in _HEADINGS and self._stack and self._stack[-1].tag in _HEADINGS:
             self._pop()
+        if len(self._stack) < depth or tag in _RAW_TEXT:
+            self._irregularity()
         element_id = next((value for name, value in attrs if name == "id"), None)
         valid = self._valid(tag, attrs, element_id)
         if self._inert and element_id is not None:
@@ -335,7 +352,8 @@ class _Builder(HTMLParser):
             if not valid:
                 self._spoil()
             return
-        self._stack.append(_Open(tag, index, valid))
+        first = len(self.elements) if index is None else index
+        self._stack.append(_Open(tag, index, self.length, first, valid))
         if tag == "template":
             if not self._inert:
                 self._inert_tail = ""
@@ -353,10 +371,30 @@ class _Builder(HTMLParser):
         self._skip_newline = False
         for position in range(len(self._stack) - 1, -1, -1):
             if self._stack[position].tag == tag:
+                if position < len(self._stack) - 1:
+                    self._irregularity()  # it closes elements inside it too
                 while len(self._stack) > position + 1:
                     self._pop()
                 self._pop(by_end_tag=True)
                 return
+        self._irregularity()  # an end tag without its element
+
+    def _not_text(self) -> None:
+        """A comment, declaration or processing instruction: parsers differ on odd ones."""
+        self._irregularity()
+        self._spoil()
+
+    def handle_comment(self, data: str) -> None:
+        self._not_text()
+
+    def handle_decl(self, decl: str) -> None:
+        self._not_text()
+
+    def handle_pi(self, data: str) -> None:
+        self._not_text()
+
+    def unknown_decl(self, data: str) -> None:
+        self._not_text()
 
     def handle_data(self, data: str) -> None:
         if self._skip_newline and data.startswith("\n"):
@@ -387,6 +425,14 @@ class _Builder(HTMLParser):
         for node in self._stack:  # the elements around it hold it
             if node.index is not None:
                 self.elements[node.index][4] = False
+        # PageIncludeParser moves a tag nested deeper inside a <p> to before or after it
+        # (moveTagNodeToBesideParent): nothing in the <p> is above the include.
+        for node in reversed(self._stack):
+            if node.tag == "p":
+                self.include_at = min(at, node.start)
+                for element in self.elements[node.first :]:
+                    element[4] = False
+                break
 
     def finish(self) -> None:
         self.close()
@@ -401,7 +447,9 @@ class PageText:
     `text` starts with the page name (the `bkmrk-page-title` heading), then a newline, then the
     content from `content_start` on. `first_include` is where the first page include tag is:
     its offset in `text`, or for a tag inside a `<template>` (whose content is not text, but
-    which BookStack resolves all the same) where the template is.
+    which BookStack resolves all the same) where the template is, or for a tag inside a `<p>`
+    where the `<p>` starts. It is `content_start` when the HTML before the tag is irregular
+    (see `_Builder.irregular`), as libxml2 may then put the tag elsewhere.
 
     `limit` is set for a page read from its stored source. Anchors must then end there at the
     latest, in elements that close before the first include tag (`Element.before_include`) and
@@ -423,9 +471,14 @@ class PageText:
         # The HTML parser reads every CR LF and lone CR as LF before anything else.
         builder.feed(html.replace("\r\n", "\n").replace("\r", "\n"))
         builder.finish()
+        first_include = builder.include_at
+        if builder.irregular and first_include is not None:
+            first_include = content_start
+            for element in builder.elements[1:]:
+                element[4] = False
         elements = tuple(Element(*e) for e in builder.elements)
         text = "".join(builder.parts)
-        return cls(text, elements, content_start, first_include=builder.include_at)
+        return cls(text, elements, content_start, first_include=first_include)
 
     def element_text(self, element: Element) -> str:
         return self.text[element.start : element.end]
@@ -599,8 +652,9 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
             raise AnchorError(
                 "The quote is not above the page's first page include ({{@...}}). With "
                 "BOOKSTACK_MCP_SCOPE set, a comment on a page with includes can only be anchored "
-                "to text above the include, outside the paragraph holding it; quote a passage "
-                "from there, or leave out quote."
+                "to text above the include, outside the paragraph holding it, and only when the "
+                "HTML up to the include is regular: no comments or scripts, and every element "
+                "closed by its own end tag. Quote a passage from there, or leave out quote."
             )
         raise AnchorError(
             "The quote is not inside one paragraph, heading, list item or table cell that a "
