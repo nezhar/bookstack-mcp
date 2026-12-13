@@ -49,8 +49,6 @@ _PREFIX = re.compile(
 )
 # Characters that end a URL in markup or CSS, looking back from `uploads`.
 _URL_DELIMITERS = frozenset("\"'()<>=,;`")
-_MARKUP = re.compile(r"<!--.*?-->|<[^>]*>", re.DOTALL)
-_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 # URL parsers (WHATWG, as in WebKit) drop tabs and line breaks anywhere in a URL.
 _URL_WHITESPACE = re.compile(r"[\t\n\r]")
 # A CSS escape: one to six hex digits and one optional whitespace character (dompdf takes any
@@ -97,10 +95,51 @@ def _texts(content: str) -> set[str]:
     comments."""
     texts: set[str] = set()
     for reading in readings(content):
-        for text in (reading, _MARKUP.sub("", reading)):
+        for text in (reading, _without_markup(reading)):
             texts.add(text)
-            texts.add(_CSS_COMMENT.sub("", text))
+            texts.add(_without_css_comments(text))
     return texts
+
+
+def _without_markup(text: str) -> str:
+    """`text` without comments (`<!--` to `-->`) and tags (`<` to `>`).
+
+    A loop over `str.find` rather than a regular expression, which would scan to the end of
+    the text again for every `<` that has no `>` after it. Once a `<` has no `>` after it, no
+    later one has either, so the loop stops there.
+    """
+    kept: list[str] = []
+    start = 0
+    comments_end = True  # whether a `-->` may still come
+    while (opening := text.find("<", start)) >= 0:
+        end = -1
+        if comments_end and text.startswith("<!--", opening):
+            end = text.find("-->", opening + 4)
+            comments_end = end >= 0
+            end = end + 3 if comments_end else -1
+        if end < 0:
+            end = text.find(">", opening + 1)
+            if end < 0:
+                break
+            end += 1
+        kept.append(text[start:opening])
+        start = end
+    kept.append(text[start:])
+    return "".join(kept)
+
+
+def _without_css_comments(text: str) -> str:
+    """`text` without CSS comments (`/*` to `*/`), in one pass like `_without_markup`."""
+    kept: list[str] = []
+    start = 0
+    while (opening := text.find("/*", start)) >= 0:
+        end = text.find("*/", opening + 2)
+        if end < 0:
+            break
+        kept.append(text[start:opening])
+        start = end + 2
+    kept.append(text[start:])
+    return "".join(kept)
 
 
 def _views(texts: set[str]) -> set[str]:

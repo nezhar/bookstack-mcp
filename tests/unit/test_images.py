@@ -109,6 +109,8 @@ def test_paths_the_pdf_engine_resolves_into_storage_are_unreadable(src: str) -> 
         f"<div style=\"background:url('upl/**/oads/./images/{HIDDEN}')\"></div>",
         f"<style>p {{ background: url('up/* x */loads//images/{HIDDEN}') }}</style>",
         f"<p>upl<b></b>oads/./images/{HIDDEN}</p>",
+        f"<p>upl<!-- x -->oads/./images/{HIDDEN}</p>",
+        f"<p>upl<!-- x >oads/./images/{HIDDEN}</p>",
         "<p>Upload them to uploads/ first.</p>",
     ],
 )
