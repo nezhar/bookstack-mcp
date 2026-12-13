@@ -64,6 +64,11 @@ class UpdatedPage(BaseModel):
     )
     updated_at: str | None = Field(description="Pass as expected_updated_at to later edits.")
     revision_count: int | None
+    editor: str | None = Field(
+        default=None,
+        description="The editor BookStack opens the page in, as read back after the update; "
+        "null on a dry run or when the page could not be read back.",
+    )
     content: PageWriteResult | None = Field(
         description="The content replacement: source field, sizes and diff; null when no "
         "content was sent."
@@ -199,6 +204,7 @@ async def update_page(
                 converted.append(source.field)
             return PageChange(content_text, Checks([], [], must_equal=content_text), field=field)
 
+        reread: list[Mapping[str, Any]] = []
         content = await write_page(
             deps,
             page_id,
@@ -208,35 +214,23 @@ async def update_page(
             expected_updated_at=expected_updated_at,
             allow_shrink=allow_shrink,
             extra_body=meta,
+            on_reread=reread.append,
         )
         notes += content.notes
         content = content.model_copy(update={"notes": []})
         if content.written and content.verified is None and name is not None:
             # Not read back: the name sent is the best guess, not the one read before.
             content = content.model_copy(update={"name": name})
+        stored = reread[0] if reread else None  # None on a dry run or a failed re-read
         if converted:
-            notes.append(
-                f"The page {'would be' if dry_run else 'was'} converted from {converted[0]} "
-                f"to {field}. Its editor only "
-                "changes when the API user's role has the editor-change permission."
-            )
+            notes.append(_conversion_note(converted[0], field, dry_run, stored))
         if dry_run:
             return _result(page_id, deps, changed, content, None, None, notes, content=content)
-        stored: Mapping[str, Any] | None = None
         verified = content.verified  # None when the write's re-read failed
-        if verified is not None and set(meta) - {"name"}:
-            try:
-                stored = await deps.client.get_json(f"/pages/{page_id}")
-            except BookStackError as exc:
-                notes.append(reread_failed_note(exc))
-                verified = None
-            else:
-                mismatches = _check_metadata(stored, meta)
-                notes += mismatches
-                verified = verified and not mismatches
-        elif verified is not None and name is not None and content.name.strip() != name.strip():
-            notes.append(f"name: sent {name!r}, but the page is named {content.name!r}.")
-            verified = False
+        if stored is not None:
+            mismatches = _check_metadata(stored, meta)
+            notes += mismatches
+            verified = verified and not mismatches
         return _result(
             page_id,
             deps,
@@ -291,6 +285,28 @@ async def update_page(
     return _result(page_id, deps, changed, stored, stored, not mismatches, notes, meta=meta)
 
 
+def _conversion_note(
+    old: SourceField, new: SourceField, dry_run: bool, stored: Mapping[str, Any] | None
+) -> str:
+    """The note on a format change: which editor BookStack opens the page in now.
+
+    BookStack only changes a page's editor when the API user's role has editor-change.
+    """
+    converted = f"The page {'would be' if dry_run else 'was'} converted from {old} to {new}."
+    editor = str(stored.get("editor") or "") if stored is not None else ""
+    if not editor:
+        return (
+            f"{converted} Its editor only changes when the API user's role has the "
+            "editor-change permission."
+        )
+    if (editor == "markdown") == (new == "markdown"):
+        return f"{converted} BookStack opens it in the {editor} editor now."
+    return (
+        f"{converted} Its editor is still {editor}: the API user's role lacks the "
+        f"editor-change permission, so people will open the page in the {editor} editor."
+    )
+
+
 def _result(
     page_id: int,
     deps: Deps,
@@ -341,6 +357,7 @@ def _result(
         verified=verified,
         updated_at=None if updated_at is None else str(updated_at),
         revision_count=revisions,
+        editor=None if stored is None or stored.get("editor") is None else str(stored["editor"]),
         content=content,
         notes=notes,
     )

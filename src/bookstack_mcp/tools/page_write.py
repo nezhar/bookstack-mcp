@@ -116,6 +116,7 @@ async def write_page(
     allow_shrink: bool = False,
     extra_body: Mapping[str, Any] | None = None,
     rebuild: str = "change",
+    on_reread: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
@@ -136,7 +137,9 @@ async def write_page(
     conditional update); when the revision count shows one, the result says so.
 
     `rebuild` names what the caller must redo after a stale refusal ("anchors" for
-    edit_page). Errors from `compute` and the guards propagate for `tool_call` to map.
+    edit_page). `on_reread` is called with the page as read back after the write, for
+    callers that check more of it (`update_page`: metadata and editor). Errors from
+    `compute` and the guards propagate for `tool_call` to map.
     """
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(f"/pages/{page_id}")
@@ -201,6 +204,8 @@ async def write_page(
             return result.model_copy(
                 update={"written": True, "updated_at": None, "revision_count": None, "notes": notes}
             )
+        if on_reread is not None:
+            on_reread(stored_page)
         stored = select_source(stored_page)
         checks = change.checks
         if stored.field != write_field:

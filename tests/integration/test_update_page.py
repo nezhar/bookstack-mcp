@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -15,14 +16,25 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import BookStackInstance, _expect, api
+from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
 
 pytestmark = pytest.mark.integration
 
+# A role that may update pages but not change the page editor ("editor-change").
+UPDATER = Credentials("bsmcp-it-updater-00000000000000", "bsmcp-it-updater-secret-0000000")
+UPDATER_EMAIL = "updater@example.test"
+UPDATER_ROLE = "MCP Updater without editor-change"
+UPDATER_PERMISSIONS = [
+    "access-api",
+    "bookshelf-view-all",
+    "book-view-all",
+    "chapter-view-all",
+    "page-view-all",
+    "page-update-all",
+]
 
-@pytest.fixture
-async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
-    creds = bookstack.admin
+
+async def _server(bookstack: BookStackInstance, creds: Credentials) -> AsyncIterator[FastMCP[Any]]:
     settings = Settings(
         url=bookstack.base_url,
         token_id=creds.token_id,
@@ -32,6 +44,43 @@ async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
     async with BookStackClient(bookstack.base_url, creds.token_id, creds.token_secret) as client:
         system = await client.system()
         yield build_server(settings, client, system, tools=[update_page])
+
+
+@pytest.fixture
+async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
+    async for built in _server(bookstack, bookstack.admin):
+        yield built
+
+
+@pytest.fixture(scope="module")
+def updater(admin_client: httpx2.Client) -> Credentials:
+    """A user whose role may update pages but lacks "editor-change", with an API token."""
+    roles = api(admin_client, "GET", "/roles", params={"filter[display_name]": UPDATER_ROLE})
+    found = _expect(roles, 200)["data"]
+    if found:
+        role_id = found[0]["id"]
+    else:
+        body = {"display_name": UPDATER_ROLE, "permissions": UPDATER_PERMISSIONS}
+        role_id = _expect(api(admin_client, "POST", "/roles", json=body), 200)["id"]
+    users = api(admin_client, "GET", "/users", params={"filter[email]": UPDATER_EMAIL})
+    if not _expect(users, 200)["data"]:
+        body = {
+            "name": "MCP Updater",
+            "email": UPDATER_EMAIL,
+            "password": secrets.token_urlsafe(18),
+            "roles": [role_id],
+        }
+        _expect(api(admin_client, "POST", "/users", json=body), 200)
+    _provision_token(UPDATER_EMAIL, UPDATER)
+    return UPDATER
+
+
+@pytest.fixture
+async def updater_server(
+    bookstack: BookStackInstance, updater: Credentials
+) -> AsyncIterator[FastMCP[Any]]:
+    async for built in _server(bookstack, updater):
+        yield built
 
 
 @pytest.fixture
@@ -181,6 +230,56 @@ async def test_format_change_is_refused_without_the_flag(
     stored = read_page(admin_client, page["id"])
     assert stored["markdown"] == ""
     assert "HTML text, longer." in stored["raw_html"]
+
+
+HTML_PAGE = "<h2>Install</h2>\n<p>Run the <strong>installer</strong> as administrator.</p>"
+AS_MARKDOWN = "## Install\n\nRun the **installer** as administrator."
+
+
+async def test_html_page_converted_to_markdown_opens_in_the_markdown_editor(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html=HTML_PAGE)
+    assert read_page(admin_client, page["id"])["editor"] != "markdown"
+
+    result = await update(
+        server, page_id=page["id"], markdown=AS_MARKDOWN, allow_format_change=True
+    )
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is True
+    assert data["content"]["source_field"] == "markdown"
+    stored = read_page(admin_client, page["id"])
+    assert stored["markdown"] == AS_MARKDOWN
+    assert "<strong>installer</strong>" in stored["html"]
+    assert stored["editor"] == data["editor"] == "markdown"
+    assert [n for n in data["notes"] if "converted" in n] == [
+        "The page was converted from html to markdown. BookStack opens it in the markdown "
+        "editor now."
+    ]
+
+
+async def test_conversion_without_editor_change_keeps_the_editor_and_says_so(
+    updater_server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html=HTML_PAGE)
+    editor = read_page(admin_client, page["id"])["editor"]
+
+    result = await update(
+        updater_server, page_id=page["id"], markdown=AS_MARKDOWN, allow_format_change=True
+    )
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    # BookStack stores the markdown but leaves the editor for a role without editor-change.
+    assert stored["markdown"] == AS_MARKDOWN
+    assert stored["editor"] == data["editor"] == editor != "markdown"
+    [note] = [n for n in data["notes"] if "converted" in n]
+    assert f"Its editor is still {editor}" in note
+    assert "editor-change" in note
 
 
 async def test_links_to_headings_whose_ids_bookstack_escapes_are_verified(

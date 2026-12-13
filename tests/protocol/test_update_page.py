@@ -30,6 +30,7 @@ class MetaPageStore(PageStore):
     def __init__(self) -> None:
         super().__init__()
         self.ignore_meta = False
+        self.editor_after_put: str | None = None
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         match = re.fullmatch(r"/api/pages/(\d+)", request.url.path)
@@ -48,6 +49,8 @@ class MetaPageStore(PageStore):
                 page["book_id"], page["chapter_id"] = body["book_id"], 0
             if "chapter_id" in body:
                 page["chapter_id"] = body["chapter_id"]
+            if self.editor_after_put is not None:
+                page["editor"] = self.editor_after_put
         return super().handler(request)
 
 
@@ -158,6 +161,85 @@ async def test_format_change_needs_the_flag(
     assert data["content"]["source_field"] == sent
     assert data["verified"] is True
     assert any("converted" in n for n in data["notes"])
+
+
+@pytest.mark.parametrize(
+    ("stored", "args", "editor_after", "note"),
+    [
+        (
+            {"raw_html": "<p>Some text</p>", "editor": "wysiwyg"},
+            {"markdown": "Some text"},
+            "markdown",
+            "The page was converted from html to markdown. BookStack opens it in the markdown "
+            "editor now.",
+        ),
+        (
+            {"raw_html": "<p>Some text</p>", "editor": "wysiwyg"},
+            {"markdown": "Some text"},
+            None,
+            "The page was converted from html to markdown. Its editor is still wysiwyg: the API "
+            "user's role lacks the editor-change permission, so people will open the page in "
+            "the wysiwyg editor.",
+        ),
+        (
+            {"markdown": "Some text", "editor": "markdown"},
+            {"html": "<p>Some text</p>"},
+            "wysiwyg2024",
+            "The page was converted from markdown to html. BookStack opens it in the "
+            "wysiwyg2024 editor now.",
+        ),
+        (
+            {"markdown": "Some text", "editor": "markdown"},
+            {"html": "<p>Some text</p>"},
+            None,
+            "The page was converted from markdown to html. Its editor is still markdown: the "
+            "API user's role lacks the editor-change permission, so people will open the page "
+            "in the markdown editor.",
+        ),
+    ],
+)
+async def test_format_change_reports_the_stored_editor(
+    make_server: MakeServer,
+    fake_bookstack: MetaPageStore,
+    stored: dict[str, str],
+    args: dict[str, str],
+    editor_after: str | None,
+    note: str,
+) -> None:
+    add_page(fake_bookstack, 7, **stored)
+    fake_bookstack.editor_after_put = editor_after
+    result = await call(
+        make_server(tools=[update_page]), page_id=7, allow_format_change=True, **args
+    )
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["notes"] == [note]
+    assert data["editor"] == (editor_after or stored["editor"])
+
+
+async def test_format_change_without_a_re_read_says_when_the_editor_changes(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, raw_html="<p>Some text</p>", editor="wysiwyg")
+    server = make_server(tools=[update_page])
+    result = await call(
+        server, page_id=7, markdown="Some text", allow_format_change=True, dry_run=True
+    )
+    data = result.structured_content
+    assert data["editor"] is None
+    assert data["notes"] == [
+        "Dry run: nothing was written.",
+        "The page would be converted from html to markdown. Its editor only changes when the "
+        "API user's role has the editor-change permission.",
+    ]
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(server, page_id=7, markdown="Some text", allow_format_change=True)
+    data = result.structured_content
+    assert data["editor"] is None
+    assert data["notes"][-1] == (
+        "The page was converted from html to markdown. Its editor only changes when the API "
+        "user's role has the editor-change permission."
+    )
 
 
 async def test_shrink_is_refused_without_allow_shrink(
