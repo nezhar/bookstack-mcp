@@ -496,19 +496,33 @@ SCOPE = "book:1=read,book:2=write"
 
 @pytest.fixture
 def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
-    """Pages 10, 20 and 90 in books 1 (read), 2 (write) and 9 (outside); attachments 1x on
-    page 10, 2x on page 20 and 9x on page 90."""
+    """Pages 10, 20 and 90 in books 1 (read), 2 (write) and 9 (outside); attachment 11 on
+    page 10, 91 on page 90 and 98 on the missing page 99. The list answers `filter[id]` and
+    `filter[uploaded_to]`."""
     for page_id, book_id in ((10, 1), (20, 2), (90, 9)):
         fake_bookstack.add("GET", f"/api/pages/{page_id}", page(page_id, book_id))
     fake_bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
-    fake_bookstack.add("GET", "/api/attachments/11", file_attachment(11, 10, b"in", "txt"))
-    fake_bookstack.add(
-        "GET", "/api/attachments/91", file_attachment(91, 90, SECRET.encode(), "txt")
-    )
+    rows = {
+        11: file_attachment(11, 10, b"in", "txt"),
+        91: file_attachment(91, 90, SECRET.encode(), "txt", name=SECRET),
+        98: file_attachment(98, 99, b"x", "txt"),
+    }
+    for attachment_id, body in rows.items():
+        fake_bookstack.add("GET", f"/api/attachments/{attachment_id}", body)
     fake_bookstack.add("GET", "/api/attachments/99", MISSING, status=404)
-    fake_bookstack.add(
-        "GET", "/api/attachments", {"data": [attachment(91, 90, name=SECRET)], "total": 1}
-    )
+
+    def listing(request: httpx2.Request) -> dict[str, Any]:
+        params = request.url.params
+        found = [
+            {k: v for k, v in row.items() if k not in ("content", "links")}
+            for row in rows.values()
+            if params.get("filter[id]", str(row["id"])) == str(row["id"])
+            and params.get("filter[uploaded_to]", str(row["uploaded_to"]))
+            == str(row["uploaded_to"])
+        ]
+        return {"data": found, "total": len(found)}
+
+    fake_bookstack.add("GET", "/api/attachments", listing)
     return fake_bookstack
 
 
@@ -541,11 +555,40 @@ async def test_read_attachment_too_large_outside_fails_like_a_missing_one(
 async def test_read_attachment_on_an_unreadable_page_fails_like_a_missing_one(
     make_server: MakeServer, library: FakeBookStack
 ) -> None:
-    library.add("GET", "/api/attachments/98", file_attachment(98, 99, b"x", "txt"))
     srv = server(make_server, scope=SCOPE)
     assert await error(srv, "read_attachment", attachment_id=98) == await error(
         srv, "read_attachment", attachment_id=99
     )
+
+
+async def test_read_attachment_checks_the_scope_before_reading_the_content(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    # BookStack fails reading the outside file (its stored file is gone, say): the answer
+    # must still be the one for a missing attachment, so the content is never requested.
+    library.add("GET", "/api/attachments/91", {"error": "An error occurred"}, status=500)
+    srv = server(make_server, scope=SCOPE)
+    outside = await error(srv, "read_attachment", attachment_id=91)
+    assert outside == await error(srv, "read_attachment", attachment_id=99)
+    assert "/api/attachments/91" not in sent(library, "GET")
+    assert "/api/attachments/99" not in sent(library, "GET")
+
+    library.requests.clear()
+    inside = await call(srv, "read_attachment", attachment_id=11)
+    assert inside.structured_content["text"] == "in"
+    assert sent(library, "GET") == ["/api/attachments", "/api/pages/10", "/api/attachments/11"]
+    assert dict(library.requests[0].url.params) == {"count": "1", "filter[id]": "11"}
+
+
+async def test_read_attachment_moved_outside_meanwhile_fails_like_a_missing_one(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    # Listed on page 10 (in the scope), but on page 90 by the time its content is read.
+    library.add("GET", "/api/attachments/11", file_attachment(11, 90, SECRET.encode(), "txt"))
+    srv = server(make_server, scope=SCOPE)
+    moved = await error(srv, "read_attachment", attachment_id=11)
+    assert moved == await error(srv, "read_attachment", attachment_id=99)
+    assert SECRET not in moved
 
 
 async def test_list_attachments_outside_is_empty(
