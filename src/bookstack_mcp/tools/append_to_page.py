@@ -65,7 +65,9 @@ async def append_to_page(
         Field(
             description=(
                 "Text between the existing content and the new content. Default: a blank "
-                "line for markdown, a newline for HTML."
+                'line for markdown, a newline for HTML. With "after_heading" on a markdown '
+                "page it must hold a line break, and a blank line always separates the "
+                "content from text right below the heading."
             )
         ),
     ] = None,

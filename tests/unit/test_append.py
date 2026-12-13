@@ -336,3 +336,45 @@ def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str, 
     text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
     out = insert(text, "New.\n```\n<b>\n```", "markdown", position="section_end", section="Install")
     assert out == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "section", "separator", "expected"),
+    [
+        # Text right below the heading: a blank line keeps it apart from the content.
+        ("# H\nPara\n", "H", "\n", "# H\nNew text\n\nPara\n"),
+        ("# H\r\nPara\r\n", "H", "\n", "# H\nNew text\n\nPara\r\n"),
+        ("# H\nPara\n", "H", "\n---\n", "# H\n---\nNew text\n\nPara\n"),
+        ("Intro\n===\nPara\n", "Intro", "\n", "Intro\n===\nNew text\n\nPara\n"),
+        # A blank line below the heading already does.
+        ("# H\n\nPara\n", "H", "\n", "# H\nNew text\n\nPara\n"),
+        ("# H", "H", "\n", "# H\nNew text"),
+    ],
+)
+def test_after_heading_markdown_keeps_a_blank_line_after_the_content(
+    text: str, section: str, separator: str, expected: str
+) -> None:
+    out = insert(
+        text, "New text", "markdown", position="after_heading", section=section, separator=separator
+    )
+    assert out == expected
+    assert [h.text for h in build_outline(out, "markdown")] == [section]
+
+
+@pytest.mark.parametrize("separator", ["", " ", "\t", " -- "])
+def test_after_heading_markdown_refuses_a_separator_without_a_line_break(separator: str) -> None:
+    with pytest.raises(InvalidArgument, match="line break"):
+        insert(
+            "# H\nPara\n",
+            "x",
+            "markdown",
+            position="after_heading",
+            section="H",
+            separator=separator,
+        )
+
+
+def test_after_heading_html_takes_any_separator() -> None:
+    html = "<h2>H</h2>\n<p>P</p>"
+    out = insert(html, "<p>N</p>", "html", position="after_heading", section="H", separator="")
+    assert out == "<h2>H</h2><p>N</p><p>P</p>"

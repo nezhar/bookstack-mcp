@@ -115,6 +115,59 @@ async def test_after_heading_lands_right_below_the_heading(
     assert "## Setup\n\nRead this first.\n\nInstall." in stored
 
 
+def paragraphs_and_headings(html: str) -> list[str]:
+    """The text of each heading and paragraph in rendered HTML, in order."""
+    blocks = re.findall(r"<(h[1-6]|p)\b[^>]*>(.*?)</\1>", html, re.DOTALL)
+    return [" ".join(re.sub(r"<[^>]*>", " ", body).split()) for _, body in blocks]
+
+
+@pytest.mark.parametrize("separator", [None, "\n"])
+async def test_after_heading_keeps_text_right_below_the_heading_apart(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, separator: str | None
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="## Setup\nInstall it.\n\n## Usage\n")
+    args = {} if separator is None else {"separator": separator}
+
+    result = await append(
+        server,
+        page_id=page["id"],
+        content="Read this first.",
+        position="after_heading",
+        section="Setup",
+        **args,
+    )
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    assert paragraphs_and_headings(stored["html"]) == [
+        "Setup",
+        "Read this first.",
+        "Install it.",
+        "Usage",
+    ]
+
+
+async def test_after_heading_refuses_a_separator_that_would_join_the_heading(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="## Setup\nInstall it.\n")
+    before = read_page(admin_client, page["id"])
+
+    result = await append(
+        server,
+        page_id=page["id"],
+        content="Read this first.",
+        position="after_heading",
+        section="Setup",
+        separator=" ",
+    )
+
+    assert result.is_error
+    assert "line break" in result.content[0].text
+    assert read_page(admin_client, page["id"])["updated_at"] == before["updated_at"]
+
+
 async def test_content_for_a_heading_in_a_list_item_stays_in_the_item(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:

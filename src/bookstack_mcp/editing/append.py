@@ -79,9 +79,12 @@ def insert(
     steps back over trailing whitespace so the content stays inside the section.
 
     ``separator`` goes between the existing text and the content; it defaults to
-    ``"\\n\\n"`` for markdown and ``"\\n"`` for HTML. On an HTML page, content with
-    no HTML tag is treated as plain text and wrapped in escaped ``<p>`` paragraphs.
-    Raises ``InvalidArgument``, ``SectionNotFound`` or ``SectionAmbiguous``.
+    ``"\\n\\n"`` for markdown and ``"\\n"`` for HTML. Below a markdown heading it must
+    hold a line break, or the content would join the heading line, and text right below
+    the heading is kept a blank line away from the content, whatever the separator. On an
+    HTML page, content with no HTML tag is treated as plain text and wrapped in escaped
+    ``<p>`` paragraphs. Raises ``InvalidArgument``, ``SectionNotFound`` or
+    ``SectionAmbiguous``.
     """
     if not content.strip():
         raise InvalidArgument("content must not be empty.")
@@ -99,6 +102,11 @@ def insert(
         )
     if separator is None:
         separator = "\n\n" if field == "markdown" else "\n"
+    elif field == "markdown" and position == "after_heading" and not _NEWLINE.search(separator):
+        raise InvalidArgument(
+            'With position "after_heading" on a markdown page, separator must hold a line '
+            "break: without one, the content would join the heading line."
+        )
     content = prepare_content(content, field)
 
     tail = ""
@@ -129,10 +137,10 @@ def insert(
         )
     before, after = text[:at], text[at:]
     if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
-        # Keep the content its own block: without a blank line after it, markdown
-        # would merge it into the paragraph below. The separator replaces the
-        # heading's own line break.
-        tail = separator
+        # Keep the content its own block: without a blank line after it, markdown would
+        # merge it into the paragraph below, whatever the separator. The separator
+        # replaces the heading's own line break.
+        tail = "\n\n" if field == "markdown" else separator
         after = _LINE_BREAK.sub("", after, count=1)
     inserted = (separator if before else "") + content
     if indent:
