@@ -97,8 +97,9 @@ async def rename_page(
     tools reaching beyond BookStack).
   - `needs` lists `Features` field names (`client/version.py`); on an instance without them
     the tool is hidden and listed in one startup log line.
-  - `instance_wide=True` for a tool returning data about the whole instance that the scope
-    cannot narrow to its books (such as `list_tags`); it is hidden while a scope is set.
+  - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
+    narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
+    outside the scope); it is hidden while a scope is set.
   - The function name is the tool name (override with `name=`); a docstring is required.
 - Visibility, applied by `build_server` in this order: only the configured toolsets
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`
@@ -115,7 +116,8 @@ async def rename_page(
     via="page")`, with `write=True` before a write. With only an id, `await
     deps.scope.page(page_id, write=...)` or `deps.scope.chapter(...)` reads the item, checks
     it and returns it. For a book id the caller gave, `await deps.scope.require(book_id,
-    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id)`.
+    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id, write=...)`. After changing a
+    shelf, pass its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`.
   - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
     BookStack gives for a missing item of that kind, so the caller learns nothing about it.
     A write to a `read` book, or to a book id the caller named outside the scope, raises
