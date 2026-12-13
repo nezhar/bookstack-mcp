@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
+import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.browse import browse, escape_like
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer
+from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
 
 
 async def _call(make_server: MakeServer, args: dict[str, Any]) -> Any:
@@ -206,3 +210,36 @@ async def test_missing_book_is_not_found(make_server: MakeServer) -> None:
     result = await _call(make_server, {"book_id": 99})
     assert result.is_error
     assert "HTTP 404" in result.content[0].text
+
+
+@pytest.mark.parametrize("scope", [None, "book:7=read,shelf:1=read"])
+@pytest.mark.parametrize("failing", ["/api/shelves", "/api/books"])
+async def test_library_stops_the_other_list_when_one_fails(failing: str, scope: str | None) -> None:
+    other = "/api/books" if failing == "/api/shelves" else "/api/shelves"
+    other_started = asyncio.Event()
+    other_cancelled = asyncio.Event()
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path == "/api/shelves/1":
+            return httpx2.Response(200, json={"id": 1, "books": []})
+        if path == other:
+            other_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                other_cancelled.set()
+                raise
+            return httpx2.Response(200, json={"data": [], "total": 0})
+        await other_started.wait()
+        return httpx2.Response(403, json={"error": {"code": 403, "message": "No list for you"}})
+
+    transport = httpx2.MockTransport(handler)
+    async with BookStackClient(BASE_URL, "id", "secret", transport=transport) as client:
+        server = build_server(make_settings(scope=scope), client, system_info(), tools=[browse])
+        async with Client(server) as mcp:
+            result = await mcp.call_tool("browse", {}, raise_on_error=False)
+            # Checked before anything else runs: the other request is gone with the call.
+            assert other_cancelled.is_set()
+    assert result.is_error
+    assert result.content[0].text.startswith("BookStack error (HTTP 403): No list for you")
