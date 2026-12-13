@@ -6,6 +6,8 @@ BookStack is faked here; what BookStack returns is proven in tests/integration/t
 from __future__ import annotations
 
 import base64
+import logging
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -780,6 +782,39 @@ async def test_css_escapes_in_an_image_path_are_read(
     assert message.startswith("Export refused: page 1 shows an image from BookStack's storage")
     assert [r.url.params["filter[path]"] for r in galleries(library)] == [PHOTO] * looked_up
     assert exports(library) == []
+
+
+async def test_page_checks_run_off_the_event_loop_with_the_request_id(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    json_logs: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A large page takes a while to check; the server keeps serving other calls meanwhile.
+    includer(SHOWS_PHOTO, library)
+    library.add_image(PHOTO, uploaded_to=1)
+    threads: list[int] = []
+
+    def spy(check: Callable[[str], Any]) -> Callable[[str], Any]:
+        def checked(content: str) -> Any:
+            threads.append(threading.get_ident())
+            logging.getLogger("bookstack_mcp.tests").info("page check")
+            return check(content)
+
+        return checked
+
+    monkeypatch.setattr(export_module, "may_hold_include", spy(export_module.may_hold_include))
+    monkeypatch.setattr(export_module, "find_images", spy(export_module.find_images))
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    await call(server, kind="page", id=1, format="html")
+
+    assert threads and threading.get_ident() not in threads
+    records = json_logs()
+    [tool_call] = [r for r in records if r["msg"] == "tool call"]
+    checks = [r for r in records if r["msg"] == "page check"]
+    assert len(checks) == len(threads)
+    assert {r.get("request_id") for r in checks} == {tool_call["request_id"]}
 
 
 async def test_plain_text_and_markdown_embed_no_images(

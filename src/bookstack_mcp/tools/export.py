@@ -15,6 +15,7 @@ and the export is thrown away when anything changed in between.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -320,8 +321,9 @@ async def _check_scope(
     # see count too: BookStack shows them at the book's top level. Drafts the API user owns
     # count as well.
     pages, listing = await _read_listed(deps, "/pages", filters, _too_many(advice))
-    for page in pages:
-        _check_page(page, advice)
+    # Reading a large page takes a while; in a worker thread it does not hold up other calls.
+    # The thread gets a copy of the context, and with it the request id of the log lines.
+    await asyncio.to_thread(_check_pages, pages, advice)
     checked = [listing]
     if format in ("html", "pdf"):
         checked += await _check_images(deps, kind, item_id, pages)
@@ -419,6 +421,11 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
             )
 
 
+def _check_pages(pages: list[Mapping[str, Any]], advice: str) -> None:
+    for page in pages:
+        _check_page(page, advice)
+
+
 def _check_page(page: Mapping[str, Any], advice: str) -> None:
     """Refuse when the page's stored content is missing or may hold a page include."""
     page_id = page.get("id")
@@ -461,18 +468,7 @@ async def _check_images(
         sources += [(f"{name} {item.get('id')}", item.get("description_html")) for item in items]
         checked.append(listing)
 
-    paths: dict[str, str] = {}
-    for where, content in sources:
-        if not isinstance(content, str):
-            raise ToolError(
-                f"Export refused: BookStack did not return the stored content of {where}, so "
-                f"this server cannot check the images it shows. {IMAGE_ADVICE}"
-            )
-        found = find_images(content)
-        if found.unreadable:
-            raise _image_refused(where)
-        for path in sorted(found.paths):
-            paths.setdefault(path, where)
+    paths = await asyncio.to_thread(_images_shown, sources)  # in a thread, as `_check_pages`
     if len(paths) > SCOPE_CHECK_MAX_IMAGES:
         raise ToolError(
             "Export refused: while BOOKSTACK_MCP_SCOPE is set, this server looks up every image "
@@ -485,6 +481,24 @@ async def _check_images(
         if not await _image_in_scope(deps, path, covered):
             raise _image_refused(where)
     return checked
+
+
+def _images_shown(sources: list[tuple[str, object]]) -> dict[str, str]:
+    """Each image from BookStack's storage that the stored content of `sources` shows, and
+    where it is shown first. Refuses content missing or unreadable."""
+    paths: dict[str, str] = {}
+    for where, content in sources:
+        if not isinstance(content, str):
+            raise ToolError(
+                f"Export refused: BookStack did not return the stored content of {where}, so "
+                f"this server cannot check the images it shows. {IMAGE_ADVICE}"
+            )
+        found = find_images(content)
+        if found.unreadable:
+            raise _image_refused(where)
+        for path in sorted(found.paths):
+            paths.setdefault(path, where)
+    return paths
 
 
 async def _image_in_scope(deps: Deps, path: str, covered: set[object]) -> bool:
