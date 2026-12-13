@@ -87,7 +87,7 @@ async def test_html_page_markdown_view(
 
     out = await read(mcp, page_id=page["id"])
 
-    assert out["source_field"] == "html"
+    assert (out["source_field"], out["content_format"]) == ("html", "markdown")
     assert not out["content"].startswith("# HTML page")
     assert "## Setup" in out["content"]
     assert "**the tool**" in out["content"]
@@ -104,7 +104,7 @@ async def test_html_page_without_export_permission_reads_the_source(
     async with _mcp(bookstack, bookstack.viewer) as viewer:
         out = await read(viewer, page_id=page["id"])
 
-    assert out["source_field"] == "html"
+    assert (out["source_field"], out["content_format"]) == ("html", "html")
     assert out["content"] == stored["raw_html"]
     assert out["notes"] == [EXPORT_DENIED_NOTE]
 

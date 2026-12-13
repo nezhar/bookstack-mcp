@@ -151,7 +151,7 @@ async def test_markdown_view_too_large_gets_the_source(
     monkeypatch.setattr(read_page_module, "MAX_EXPORT_BYTES", len(EXPORT.encode()) - 1)
     out = await call(make_server(tools=[read_page]), page_id=2)
     assert out["content"] == RAW_HTML
-    assert out["source_field"] == "html"
+    assert (out["source_field"], out["content_format"]) == ("html", "html")
     assert out["notes"] == [EXPORT_TOO_LARGE_NOTE]
     section = await call(make_server(tools=[read_page]), page_id=2, section="Setup")
     assert section["content"].startswith('<h2 id="bkmrk-setup">Setup</h2>')
@@ -424,3 +424,29 @@ async def test_chunks_say_to_compare_updated_at(
     description = " ".join((listed.description or "").split())
     assert "compare updated_at" in description
     assert "markdown view of an HTML page is read after its metadata" in description
+
+
+async def test_result_says_which_format_the_content_is_in(
+    make_server: MakeServer, pages: TextFakeBookStack, quoted: TextFakeBookStack
+) -> None:
+    server = make_server(tools=[read_page])
+    cases = [
+        ({"page_id": 1}, "markdown"),
+        ({"page_id": 2}, "markdown"),
+        ({"page_id": 2, "format": "source"}, "html"),
+        ({"page_id": 2, "grep": "Install"}, "html"),
+        ({"page_id": 6, "section": "Note"}, "html"),
+    ]
+    for args, expected in cases:
+        assert (await call(server, **args))["content_format"] == expected, args
+
+    # Without the "Export content" permission, an HTML page's markdown view is its HTML.
+    del pages.texts[("GET", "/api/pages/2/export/markdown")]
+    pages.add(
+        "GET",
+        "/api/pages/2/export/markdown",
+        {"error": {"code": 403, "message": "You do not have permission to access this page."}},
+        status=403,
+    )
+    out = await call(server, page_id=2)
+    assert (out["format"], out["content_format"]) == ("markdown", "html")

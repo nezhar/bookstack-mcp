@@ -91,6 +91,12 @@ class ReadPageResult(BaseModel):
     updated_at: str = Field(description="Pass as expected_updated_at when editing.")
     revision_count: int
     format: ReadFormat
+    content_format: SourceField = Field(
+        description=(
+            "What content, grep excerpts and outline offsets are in: 'markdown', or 'html' "
+            "(the stored HTML, also for an HTML page read as markdown when that is not possible)."
+        )
+    )
     section: str | None = Field(description="The heading of the section read, if any.")
     content: str = Field(description="This chunk of text; empty for outline and grep.")
     outline: list[OutlineHeading] | None = None
@@ -258,6 +264,7 @@ async def read_page(
         updated_at=str(page.get("updated_at") or ""),
         revision_count=int(page.get("revision_count") or 0),
         format=format,
+        content_format=field,
         section=section_name,
         content=content,
         outline=outline_out,
