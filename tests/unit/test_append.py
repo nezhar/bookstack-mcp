@@ -378,3 +378,72 @@ def test_after_heading_html_takes_any_separator() -> None:
     html = "<h2>H</h2>\n<p>P</p>"
     out = insert(html, "<p>N</p>", "html", position="after_heading", section="H", separator="")
     assert out == "<h2>H</h2><p>N</p><p>P</p>"
+
+
+TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "expected"),
+    [
+        # An item of the list the page ends with: one line break keeps the list tight.
+        ("- a\n- b", "- c", "- a\n- b\n- c"),
+        ("1. a\n2. b\n", "3. c", "1. a\n2. b\n3. c\n"),
+        ("1) a", "2) b", "1) a\n2) b"),
+        ("- [ ] a", "- [ ] b", "- [ ] a\n- [ ] b"),
+        ("Text\n- a", "- b", "Text\n- a\n- b"),
+        ("- a\n  - b", "- c", "- a\n  - b\n- c"),  # back to the outer list
+        ("- a", "  - b", "- a\n  - b"),  # a list nested in the last item
+        ("1. a", "   - b", "1. a\n   - b"),
+        ("- a\n  | x | y |\n  |---|---|", "- b", "- a\n  | x | y |\n  |---|---|\n- b"),
+        # Rows of the table the page ends with.
+        (TABLE, "| 3 | 4 |", TABLE + "\n| 3 | 4 |"),
+        (TABLE + "\n", "| 3 | 4 |\n| 5 | 6 |", TABLE + "\n| 3 | 4 |\n| 5 | 6 |\n"),
+        # A blank line otherwise: another kind of list, a table of its own, other text.
+        ("- a\n- b", "* c", "- a\n- b\n\n* c"),
+        ("1. a", "1) b", "1. a\n\n1) b"),
+        ("- a", "2. b", "- a\n\n2. b"),
+        (TABLE, "| x | y |\n|---|---|\n| 1 | 2 |", TABLE + "\n\n| x | y |\n|---|---|\n| 1 | 2 |"),
+        (TABLE, "More text.", TABLE + "\n\nMore text."),
+        ("Para", "- c", "Para\n\n- c"),
+        ("Para | with a pipe", "| 3 |", "Para | with a pipe\n\n| 3 |"),
+        ("- a", "Text", "- a\n\nText"),
+        ("```\n- a", "- b", "```\n- a\n\n- b"),  # inside an open fence
+        ("- a\n<!-- x", "- b", "- a\n<!-- x\n\n- b"),  # inside an open comment
+    ],
+)
+def test_default_separator_joins_the_list_or_table_the_page_ends_with(
+    text: str, content: str, expected: str
+) -> None:
+    assert insert(text, content, "markdown") == expected
+
+
+def test_default_separator_joins_the_list_of_a_section_in_a_list_item() -> None:
+    text = "- ## Install\n  - step\n- ## Usage\n"
+    out = insert(text, "- new step", "markdown", position="section_end", section="Install")
+    assert out == "- ## Install\n  - step\n  - new step\n- ## Usage\n"
+
+
+def test_given_separator_is_kept_for_a_list_item() -> None:
+    assert insert("- a\n- b", "- c", "markdown", separator="\n\n") == "- a\n- b\n\n- c"
+    assert insert("<ul><li>a</li></ul>", "<li>b</li>", "html") == (
+        "<ul><li>a</li></ul>\n<li>b</li>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "expected"),
+    [
+        # The content's last item goes on in the list right below the heading.
+        ("## H\n- old", "- new", "## H\n\n- new\n- old"),
+        ("## H\n1. old", "1. new", "## H\n\n1. new\n1. old"),
+        # A blank line otherwise.
+        ("## H\n- old", "* new", "## H\n\n* new\n\n- old"),
+        ("## H\n- old", "Para", "## H\n\nPara\n\n- old"),
+        ("## H\n| a | b |\n|---|---|", "| c | d |", "## H\n\n| c | d |\n\n| a | b |\n|---|---|"),
+    ],
+)
+def test_after_heading_joins_the_list_below_the_heading(
+    text: str, content: str, expected: str
+) -> None:
+    assert insert(text, content, "markdown", position="after_heading", section="H") == expected

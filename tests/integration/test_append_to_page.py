@@ -168,6 +168,40 @@ async def test_after_heading_refuses_a_separator_that_would_join_the_heading(
     assert read_page(admin_client, page["id"])["updated_at"] == before["updated_at"]
 
 
+@pytest.mark.parametrize(
+    ("markdown", "content", "html"),
+    [
+        ("Steps:\n\n- one\n- two\n", "- three", "<ul><li>one</li><li>two</li><li>three</li></ul>"),
+        ("1. one\n2. two\n", "3. three", "<ol><li>one</li><li>two</li><li>three</li></ol>"),
+        (
+            "| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "| 3 | 4 |",
+            "<table><thead><tr><th>a</th><th>b</th></tr></thead>"
+            "<tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody></table>",
+        ),
+    ],
+)
+async def test_an_item_or_row_goes_on_with_the_list_or_table_it_follows(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    markdown: str,
+    content: str,
+    html: str,
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown=markdown)
+
+    result = await append(server, page_id=page["id"], content=content)
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    assert stored["markdown"] == markdown.rstrip("\n") + "\n" + content
+    # One tight list (no paragraph in the items), or one table with the new row.
+    rendered = re.sub(r"\s*\n\s*", "", re.sub(r'\s(?:id|start)="[^"]*"', "", stored["html"]))
+    assert html in rendered, rendered
+
+
 async def test_content_for_a_heading_in_a_list_item_stays_in_the_item(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:

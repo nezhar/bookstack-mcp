@@ -26,6 +26,7 @@
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
@@ -111,7 +112,7 @@ class Heading:
 
 def build_outline(text: str, field: SourceField) -> list[Heading]:
     """List the headings of ``text``, parsed as markdown or HTML according to ``field``."""
-    raw = _markdown_headings(text) if field == "markdown" else _html_headings(text)
+    raw = _scan_markdown(text)[0] if field == "markdown" else _html_headings(text)
     # A section ends at the next heading of the same or a higher level: keep the headings
     # still open on a stack, and close those a new heading ends.
     section_ends = [len(text)] * len(raw)
@@ -217,8 +218,66 @@ class _Paragraph:
     quoted: bool = False
 
 
-def _markdown_headings(text: str) -> list[_RawHeading]:
-    """The ATX and setext headings of ``text``, at the top level or inside list items.
+@dataclass(frozen=True, slots=True)
+class _MarkdownEnd:
+    """What is still open at the end of markdown text.
+
+    ``items``: the open list items, outermost first, as (content column, list kind: the
+    bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
+    open paragraph's container column and whether it is quoted. ``table``: an open table's
+    container column. ``raw``: a fenced code or raw HTML block is open.
+    """
+
+    items: tuple[tuple[int, str], ...]
+    paragraph: tuple[int, bool] | None
+    table: int | None
+    raw: bool
+
+
+def continued_block(text: str, following: str) -> Literal["list", "table"] | None:
+    """What markdown ``following``, placed right after ``text`` and one line break, continues.
+
+    ``"list"``: its first line starts a list item, either in a list open at the end of
+    ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
+    number) or nested in the last open item. ``"table"``: its first line, holding a pipe,
+    is a row of the table that ends ``text``, and no line of it is a delimiter row (which
+    would start a table of its own). ``None`` otherwise. A blank line in between instead
+    would make the list loose (its items become paragraphs) or end the table.
+    """
+    lines = [raw.rstrip("\r\n") for raw in _LINE.findall(following)]
+    line = lines[0] if lines else ""
+    if "|" not in line and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
+        return None  # neither a row nor an item: skip reading the text
+    end = _scan_markdown(text)[1]
+    if end.raw:
+        return None
+    indent = _indent(line)
+    depth = 0
+    while depth < len(end.items) and indent >= end.items[depth][0]:
+        depth += 1
+    column = end.items[depth - 1][0] if depth else 0
+    rest = _dedent(line, column)
+    para = end.paragraph
+    kind = _block_start(
+        rest,
+        interrupts=para == (column, False),
+        paragraph=para is not None,
+        lazy=para is not None or end.table is not None,
+    )
+    if end.table is not None and "|" in line and (indent >= end.table or kind is None):
+        return None if any(_table_columns(row) for row in lines) else "table"
+    item = _MD_LIST_ITEM.match(rest) if kind == "list" else None
+    if item is None or not end.items:
+        return None
+    # The item closes the open items from depth on, and joins the list of the first of them.
+    if depth < len(end.items) and end.items[depth][1] != item.group(0)[-1]:
+        return None
+    return "list"
+
+
+def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
+    """The ATX and setext headings of ``text``, at the top level or inside list items, and
+    what is open at its end.
 
     A line-based approximation of CommonMark's block structure, as BookStack renders it
     (league/commonmark with GFM tables): list items are followed by their content column,
@@ -230,6 +289,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
     """
     found: list[_OpenHeading] = []
     lists: list[int] = []  # content columns of the open list items, innermost last
+    kinds: list[str] = []  # the kind of each open item's list: its bullet or delimiter
     item_ends: list[list[int | None]] = []  # for each open list item, the cell for its end
     empty_item = False  # whether the innermost list item has no content yet
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
@@ -261,6 +321,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             para = table = None
             if empty_item:  # a list item may start with at most one blank line
                 lists.pop()
+                kinds.pop()
                 item_ends.pop()[0] = here
                 empty_item = False
             continue
@@ -286,7 +347,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             continue
         for ended in item_ends[depth:]:
             ended[0] = here
-        del lists[depth:], item_ends[depth:]
+        del lists[depth:], kinds[depth:], item_ends[depth:]
         empty_item = False
         if para is not None and here_para:
             if underline := _MD_SETEXT.match(rest):
@@ -318,6 +379,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 column = start + gap
                 rest = _dedent(after, gap, start)
             lists.append(column)
+            kinds.append(item.group(0)[-1])
             item_ends.append([None])
             empty_item = not rest.strip(" \t")
             kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
@@ -344,10 +406,16 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
         elif kind is None and rest.strip(" \t"):
             para = _Paragraph([rest.strip(" \t")], here, column)
-    return [
+    headings = [
         (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
         for level, title, anchor, start, end, items in found
     ]
+    return headings, _MarkdownEnd(
+        items=tuple(zip(lists, kinds, strict=True)),
+        paragraph=None if para is None else (para.column, para.quoted),
+        table=table,
+        raw=fence is not None or html is not None,
+    )
 
 
 def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) -> str | None:

@@ -27,7 +27,7 @@ import re
 from typing import Literal
 
 from bookstack_mcp.editing.errors import InvalidArgument
-from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+from bookstack_mcp.editing.outline import Heading, build_outline, continued_block, find_section
 from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
@@ -78,13 +78,15 @@ def insert(
     after the heading line, or after the closing ``</hN>``). An end position first
     steps back over trailing whitespace so the content stays inside the section.
 
-    ``separator`` goes between the existing text and the content; it defaults to
-    ``"\\n\\n"`` for markdown and ``"\\n"`` for HTML. Below a markdown heading it must
+    ``separator`` goes between the existing text and the content. For markdown it defaults
+    to a blank line, or to one line break when the content continues the list or table the
+    text ends with (``outline.continued_block``): a blank line would make the list loose
+    or end the table. For HTML it defaults to ``"\\n"``. Below a markdown heading it must
     hold a line break, or the content would join the heading line, and text right below
-    the heading is kept a blank line away from the content, whatever the separator. On an
-    HTML page, content with no HTML tag is treated as plain text and wrapped in escaped
-    ``<p>`` paragraphs. Raises ``InvalidArgument``, ``SectionNotFound`` or
-    ``SectionAmbiguous``.
+    the heading is kept a blank line away from the content (a line break when the content
+    ends in an item of the list there), whatever the separator. On an HTML page, content
+    with no HTML tag is treated as plain text and wrapped in escaped ``<p>`` paragraphs.
+    Raises ``InvalidArgument``, ``SectionNotFound`` or ``SectionAmbiguous``.
     """
     if not content.strip():
         raise InvalidArgument("content must not be empty.")
@@ -100,6 +102,7 @@ def insert(
         raise InvalidArgument(
             f'position must be "end", "section_end" or "after_heading", not {position!r}.'
         )
+    join = separator is None and field == "markdown"  # pick the separator from the text
     if separator is None:
         separator = "\n\n" if field == "markdown" else "\n"
     elif field == "markdown" and position == "after_heading" and not _NEWLINE.search(separator):
@@ -136,16 +139,26 @@ def insert(
             0,
         )
     before, after = text[:at], text[at:]
-    if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
+    if join and before and continued_block(before, _indented("\n" + content, indent)[1:]):
+        separator = "\n"  # an item of the list, or rows of the table, the text ends with
+    below = position == "after_heading" and bool(after.strip()) and not _STARTS_BLANK.match(after)
+    if below:
         # Keep the content its own block: without a blank line after it, markdown would
         # merge it into the paragraph below, whatever the separator. The separator
         # replaces the heading's own line break.
         tail = "\n\n" if field == "markdown" else separator
         after = _LINE_BREAK.sub("", after, count=1)
-    inserted = (separator if before else "") + content
-    if indent:
-        inserted = _BEFORE_LINE.sub(lambda m: m.group(0) + " " * indent, inserted)
+    inserted = _indented((separator if before else "") + content, indent)
+    if below and field == "markdown" and continued_block(before + inserted, after) == "list":
+        tail = "\n"  # the list below goes on with the content's last item
     return before + inserted + tail + after
+
+
+def _indented(text: str, indent: int) -> str:
+    """``text`` with ``indent`` spaces after each line break followed by a line."""
+    if not indent:
+        return text
+    return _BEFORE_LINE.sub(lambda m: m.group(0) + " " * indent, text)
 
 
 def prepare_content(content: str, field: SourceField) -> str:
