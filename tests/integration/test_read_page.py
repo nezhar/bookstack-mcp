@@ -399,3 +399,23 @@ async def test_page_whose_view_may_open_or_end_a_fence_is_read_from_the_html(
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
     assert own in out["content"]
     assert other not in out["content"]
+
+
+async def test_name_only_code_gives_the_view_is_an_unknown_section(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # BookStack 26.05 ends the code's fence at its second line, so "# Install" reads as a
+    # heading in the view only.
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        name="Code name",
+        html="<h2>Readme</h2><pre><code>a\n```\n# Install\nfake</code></pre><p>readme text</p>",
+    )
+
+    result = await mcp.call_tool(
+        "read_page", {"page_id": page["id"], "section": "Install"}, raise_on_error=False
+    )
+
+    assert result.is_error
+    assert "'Readme'" in result.content[0].text  # type: ignore[union-attr]

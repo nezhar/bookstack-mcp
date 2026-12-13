@@ -741,3 +741,33 @@ async def test_fence_line_in_a_comment_does_not_count(
     )
     assert out["content"] == "## Install\n\ninstall text\n\n"
     assert out["notes"] == [HTML_ANCHOR_NOTE]
+
+
+async def test_name_only_code_gives_the_view_is_an_unknown_section(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack
+) -> None:
+    # BookStack 26.05 ends the code's fence at its second line, so "# Install" reads as a
+    # heading in the view only.
+    fake_bookstack.add(
+        "GET",
+        "/api/pages/12",
+        page(
+            12,
+            name="P",
+            editor="wysiwyg",
+            raw_html="<h2>Readme</h2><pre><code>a\n```\n# Install\nfake</code></pre>"
+            "<p>readme text</p>",
+        ),
+    )
+    fake_bookstack.add_text(
+        "GET",
+        "/api/pages/12/export/markdown",
+        "# P\n\n## Readme\n\n```\na\n```\n# Install\nfake\n```\n\nreadme text",
+    )
+    async with Client(make_server(tools=[read_page])) as mcp:
+        result = await mcp.call_tool(
+            "read_page", {"page_id": 12, "section": "Install"}, raise_on_error=False
+        )
+    assert result.is_error
+    text = result.content[0].text  # type: ignore[union-attr]
+    assert "'Readme'" in text

@@ -330,17 +330,22 @@ def _view_section(
     them ("Install the tool", not the view's "Install **the tool**"). A name found only in
     the view (as it writes it) is used there; a name found in neither raises
     ``SectionNotFound`` with the HTML's headings. No view heading is taken on a page where
-    the view may open or end a code fence that the HTML does not have.
+    the view may open or end a code fence that the HTML does not have, so there a name found
+    only in the view is not found.
     """
+    unsure = _may_break_a_fence(html)
     try:
         wanted = find_section(stored, section)
     except SectionNotFound:
+        missing = SectionNotFound(section, [h.text for h in stored])
+        if unsure:  # the name may be a line of code that the view reads as a heading
+            raise missing from None
         try:
             heading = find_section(view, section)
         except SectionNotFound:
-            raise SectionNotFound(section, [h.text for h in stored]) from None
+            raise missing from None
         return heading, heading
-    if _may_break_a_fence(html):
+    if unsure:
         return wanted, None
     index = next(i for i, h in enumerate(stored) if h is wanted)
     stored_keys = _stored_keys(html, stored)
