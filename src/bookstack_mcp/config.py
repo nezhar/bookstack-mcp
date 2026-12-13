@@ -14,7 +14,15 @@ from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    EnvSettingsSource,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 __all__ = [
     "AccessMode",
@@ -73,8 +81,8 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
     parts = [part for part in parts if part]
     if not parts:
         raise ValueError(
-            f"must list at least one entry of the form {_SCOPE_FORM}; leave it unset to "
-            "reach everything the API token's user can"
+            f"must list at least one entry of the form {_SCOPE_FORM}; for no limit (everything "
+            "the API token's user can reach), unset the variable instead of leaving it empty"
         )
     problems: list[str] = []
     entries: list[ScopeEntry] = []
@@ -105,6 +113,43 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
     if problems:
         raise ValueError("; ".join(problems))
     return tuple(entries)
+
+
+_SCOPE_VAR = "BOOKSTACK_MCP_SCOPE"
+
+
+class _BlankScope(PydanticBaseSettingsSource):
+    """Hands on a blank `BOOKSTACK_MCP_SCOPE`, so that its validator refuses it.
+
+    `env_ignore_empty` drops empty values, and without a scope the server reaches everything:
+    `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset would lift every limit.
+    The environment is looked at first, then the `.env` file, as `Settings` reads them.
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings], dotenv: PydanticBaseSettingsSource):
+        super().__init__(settings_cls)
+        self._sources: list[EnvSettingsSource] = [
+            EnvSettingsSource(settings_cls, env_ignore_empty=False)
+        ]
+        if isinstance(dotenv, DotEnvSettingsSource):
+            self._sources.append(
+                DotEnvSettingsSource(
+                    settings_cls,
+                    env_file=dotenv.env_file,
+                    env_file_encoding=dotenv.env_file_encoding,
+                    env_ignore_empty=False,
+                )
+            )
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        for source in self._sources:
+            value = source.env_vars.get(_SCOPE_VAR if source.case_sensitive else _SCOPE_VAR.lower())
+            if value is not None:
+                return {_SCOPE_VAR: value} if not value.strip() else {}
+        return {}
 
 
 # Secrets that also accept a `<NAME>_FILE` variable holding a path (Docker secrets).
@@ -150,9 +195,22 @@ class Settings(BaseSettings):
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
     scope: Annotated[tuple[ScopeEntry, ...] | None, NoDecode] = Field(
-        default=None, validation_alias="BOOKSTACK_MCP_SCOPE"
+        default=None, validation_alias=_SCOPE_VAR
     )
     """The shelves and books the server may reach, or `None` for no limit."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """The default sources, with a blank `BOOKSTACK_MCP_SCOPE` kept (see `_BlankScope`)."""
+        blank_scope = _BlankScope(settings_cls, dotenv_settings)
+        return init_settings, blank_scope, env_settings, dotenv_settings, file_secret_settings
 
     @classmethod
     def load(cls, env_file: str | Path | None = ".env") -> Self:
