@@ -154,7 +154,13 @@ async def write_page(
         source = select_source(page)
         change = compute(source)
         write_field = change.field or source.field
-        check_shrink(source.text, change.text, allow_shrink)
+        check_shrink(
+            source.text,
+            change.text,
+            allow_shrink,
+            before_field=source.field,
+            after_field=write_field,
+        )
 
         notes: list[str] = []
         result = PageWriteResult(

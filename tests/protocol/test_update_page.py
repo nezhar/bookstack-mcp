@@ -175,6 +175,31 @@ async def test_shrink_is_refused_without_allow_shrink(
     assert fake_bookstack.puts[0]["markdown"] == "short"
 
 
+async def test_format_change_needs_no_allow_shrink_for_the_same_text(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    html = (
+        '<h2 id="bkmrk-install">Install</h2>\n<p id="bkmrk-run-the-installer" class="callout">'
+        '<a href="https://example.com/files/setup.exe">Run the installer</a> as '
+        "<strong>administrator</strong>.</p>"
+    )
+    markdown = "## Install\n\nRun the installer as **administrator**."
+    assert len(markdown) < len(html) / 2
+    add_page(fake_bookstack, 7, raw_html=html, editor="wysiwyg")
+    result = await call(
+        make_server(tools=[update_page]), page_id=7, markdown=markdown, allow_format_change=True
+    )
+    assert not result.is_error, result.content
+    assert fake_bookstack.puts[0]["markdown"] == markdown
+
+    add_page(fake_bookstack, 8, raw_html=html, editor="wysiwyg")
+    result = await call(
+        make_server(tools=[update_page]), page_id=8, markdown="## Install", allow_format_change=True
+    )
+    assert result.is_error
+    assert "text would shrink" in result.content[0].text
+
+
 @pytest.mark.parametrize("markdown", [None, "new text"])
 async def test_stale_page_is_refused(
     make_server: MakeServer, fake_bookstack: MetaPageStore, markdown: str | None

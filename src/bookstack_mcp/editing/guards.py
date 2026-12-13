@@ -23,19 +23,46 @@
 
 """Preflight checks run before a page write."""
 
+import re
+
+from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.errors import PageStale, ShrinkRefused
+from bookstack_mcp.editing.source import SourceField
 
 SHRINK_RATIO = 0.5
+# A markdown link or image destination: `](url)` or `](url "title")`.
+_MD_DESTINATION = re.compile(r"\]\([^)]*\)")
 
 
-def check_shrink(before: str, after: str, allow_shrink: bool = False) -> None:
+def check_shrink(
+    before: str,
+    after: str,
+    allow_shrink: bool = False,
+    *,
+    before_field: SourceField | None = None,
+    after_field: SourceField | None = None,
+) -> None:
     """Refuse a result under half the original size unless ``allow_shrink``.
 
     Guards against an anchor that accidentally swallows most of a page. Raises
-    ``ShrinkRefused`` with both sizes in characters.
+    ``ShrinkRefused`` with both sizes in characters. When the format changes (HTML to
+    markdown or back), markup and markdown syntax are not comparable, so only the text is
+    measured: tags, and link destinations, left out.
     """
-    if not allow_shrink and len(after) < SHRINK_RATIO * len(before):
+    if allow_shrink:
+        return
+    if before_field is not None and after_field is not None and before_field != after_field:
+        before_text, after_text = _text(before, before_field), _text(after, after_field)
+        if len(after_text) < SHRINK_RATIO * len(before_text):
+            raise ShrinkRefused(len(before_text), len(after_text), text_only=True)
+    elif len(after) < SHRINK_RATIO * len(before):
         raise ShrinkRefused(len(before), len(after))
+
+
+def _text(source: str, field: SourceField) -> str:
+    if field == "markdown":
+        source = _MD_DESTINATION.sub("]", source)
+    return plain_text(source)
 
 
 def check_stale(page_updated_at: str, expected_updated_at: str | None) -> None:
