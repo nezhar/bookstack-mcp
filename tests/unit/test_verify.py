@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from bookstack_mcp.editing.append import insert
+from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
@@ -540,3 +540,12 @@ def test_markdown_replacement_is_checked_in_linear_time(line: str) -> None:
     assert result.verified
     # The pattern BookStack uses, run as a regular expression, took about 13 s here.
     assert elapsed < 1
+
+
+def test_html_fragments_are_checked_in_linear_time() -> None:
+    fragment = "x<b " * 40_000  # tags that never close
+    stored = prepare_content(fragment, "html")  # plain text, as append_to_page writes it
+    started = time.perf_counter()
+    assert contains(stored, fragment, "html")
+    assert verify(stored, "html", checks_for_insert(fragment, "html", before="")).verified
+    assert time.perf_counter() - started < 1

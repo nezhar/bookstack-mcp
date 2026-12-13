@@ -130,7 +130,7 @@ def contains(haystack: str, fragment: str, field: SourceField) -> bool:
     if field != "html":
         return (needle or _collapse(fragment)) in _collapse(haystack)
     in_markup = markup(fragment) in markup(haystack)
-    if not needle or _TAG.search(fragment):
+    if not needle or _has_tag(fragment):
         return in_markup
     return needle in normalise(haystack, field) or in_markup
 
@@ -241,9 +241,15 @@ def _grown(text: str, added: Added, field: SourceField) -> int:
 
 def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
-    if field == "html" and (_TAG.search(fragment) or not normalise(fragment, field)):
+    if field == "html" and (_has_tag(fragment) or not normalise(fragment, field)):
         return _overlapping(markup(text), markup(fragment))
     return _overlapping(normalise(text, field), normalise(fragment, field))
+
+
+def _has_tag(fragment: str) -> bool:
+    """Whether ``fragment`` holds a tag. A tag ends at a `>`, so the search stops at the
+    last one: past it, every `<` would be tried to the end of the text."""
+    return _TAG.search(fragment, 0, fragment.rfind(">") + 1) is not None
 
 
 def _overlapping(haystack: str, needle: str) -> int:

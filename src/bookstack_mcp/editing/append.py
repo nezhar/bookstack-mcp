@@ -32,7 +32,7 @@ from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
 
-_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>|<!--")
+_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
 _LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
@@ -139,9 +139,15 @@ def insert(
 
 def prepare_content(content: str, field: SourceField) -> str:
     """Return the content as it will be inserted: plain text on an HTML page becomes ``<p>``."""
-    if field == "html" and not _HTML_TAG.search(content):
+    if field == "html" and not _holds_html(content):
         return plain_text_to_html(content)
     return content
+
+
+def _holds_html(content: str) -> bool:
+    """Whether ``content`` holds a tag or a comment. A tag ends at a `>`, so the search
+    stops at the last one: past it, every `<` would be tried to the end of the content."""
+    return "<!--" in content or _HTML_TAG.search(content, 0, content.rfind(">") + 1) is not None
 
 
 def plain_text_to_html(content: str) -> str:
