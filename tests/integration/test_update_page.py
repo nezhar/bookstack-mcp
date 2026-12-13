@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import httpx2
@@ -15,9 +16,10 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.create_page import NAME_MAX_CHARS
-from bookstack_mcp.tools.update_page import update_page
+from bookstack_mcp.tools.update_page import DEFAULT_CHANGELOG, update_page
 
 from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
+from .test_create_page import _has_changelog, _revision_summary
 
 pytestmark = pytest.mark.integration
 
@@ -181,6 +183,31 @@ async def test_replace_markdown_content(
     assert data["revision_count"] == stored["revision_count"]
 
 
+@pytest.mark.parametrize("changelog", [None, "Reworded the intro"])
+async def test_changelog_is_the_revision_note(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    tinker: Callable[[str], str],
+    changelog: str | None,
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="The old intro.")
+    args = {} if changelog is None else {"changelog": changelog}
+
+    result = await update(server, page_id=page["id"], markdown="The new intro.", **args)
+
+    assert not result.is_error, result.content
+    notes = result.structured_content["notes"]
+    if _has_changelog(admin_client):
+        assert notes == []
+        assert _revision_summary(tinker, page["id"]) == (changelog or DEFAULT_CHANGELOG)
+    else:
+        # BookStack 26.05 takes no revision note: say so only when one was given.
+        assert len(notes) == (0 if changelog is None else 1)
+        assert all(note.startswith("changelog not sent") for note in notes)
+    assert read_page(admin_client, page["id"])["markdown"] == "The new intro."
+
+
 async def test_replacement_under_half_the_size_needs_allow_shrink(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
@@ -214,6 +241,66 @@ async def test_tags_are_replaced(
     assert stored == {("status", "final"), ("x", "")}
     returned = {(t["name"], t["value"]) for t in result.structured_content["tags"]}
     assert returned == stored
+
+
+async def test_tags_are_cleared_with_an_empty_list(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    tags = [{"name": "status", "value": "draft"}, {"name": "team", "value": "docs"}]
+    page = create_page(admin_client, sandbox_book, markdown="Text.", tags=tags)
+
+    result = await update(server, page_id=page["id"], tags=[])
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["changed"], data["tags"]) == (True, ["tags"], [])
+    stored = read_page(admin_client, page["id"])
+    assert stored["tags"] == []
+    assert stored["markdown"] == "Text."
+
+
+async def test_priority_sets_the_place_in_the_book(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    first = create_page(admin_client, sandbox_book, markdown="One.")
+    second = create_page(admin_client, sandbox_book, markdown="Two.")
+    priority = read_page(admin_client, second["id"])["priority"] + 5
+
+    result = await update(server, page_id=first["id"], priority=priority)
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["changed"]) == (True, ["priority"])
+    assert read_page(admin_client, first["id"])["priority"] == priority
+    book = _expect(api(admin_client, "GET", f"/books/{sandbox_book}"), 200)
+    assert [item["id"] for item in book["contents"]] == [second["id"], first["id"]]
+
+
+@pytest.mark.parametrize(
+    "args", [{"name": "Too late"}, {"markdown": "A replacement written too late."}]
+)
+async def test_page_changed_since_the_read_is_refused(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, args: dict[str, str]
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="The first text.")
+    read = read_page(admin_client, page["id"])
+    await asyncio.sleep(1.1)  # updated_at has whole seconds
+    other = {"markdown": "Someone else's text."}
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json=other), 200)
+    changed = read_page(admin_client, page["id"])
+    assert changed["updated_at"] != read["updated_at"]
+
+    result = await update(
+        server, page_id=page["id"], expected_updated_at=read["updated_at"], **args
+    )
+
+    assert result.is_error
+    message = result.content[0].text
+    assert "changed since it was read" in message
+    assert read["updated_at"] in message and changed["updated_at"] in message
+    after = read_page(admin_client, page["id"])
+    assert (after["name"], after["markdown"]) == (changed["name"], "Someone else's text.")
+    assert after["updated_at"] == changed["updated_at"]
 
 
 async def test_move_between_books_and_into_a_chapter(
