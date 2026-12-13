@@ -11,6 +11,7 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+import bookstack_mcp.tools.read_page as read_page_module
 from bookstack_mcp.tools.read_page import EXPORT_DENIED_NOTE, HTML_ANCHOR_NOTE, read_page
 
 from .conftest import FakeBookStack, MakeServer
@@ -135,6 +136,16 @@ async def test_html_page_without_export_permission_gets_the_source(
     section = await call(make_server(tools=[read_page]), page_id=2, section="Setup")
     assert section["content"].startswith('<h2 id="bkmrk-setup">Setup</h2>')
     assert "Usage" not in section["content"]
+
+
+async def test_markdown_view_download_is_size_limited(
+    make_server: MakeServer, pages: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(read_page_module, "MAX_EXPORT_BYTES", len(EXPORT.encode()) - 1)
+    async with Client(make_server(tools=[read_page])) as mcp:
+        result = await mcp.call_tool("read_page", {"page_id": 2}, raise_on_error=False)
+    assert result.is_error
+    assert f"larger than {len(EXPORT.encode()) - 1} bytes" in result.content[0].text
 
 
 async def test_source_returns_raw_html(make_server: MakeServer, pages: Any) -> None:

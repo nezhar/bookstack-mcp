@@ -171,7 +171,7 @@ async def test_get_connection_errors_and_timeouts_retried(exc: Exception) -> Non
     fake = FakeTime()
     script = Script(exc, OK)
     async with make_client(script, fake) as client:
-        assert await client.get_text("/pages/1/export/markdown") == '{"ok":true}'
+        assert await client.get_text("/pages/1/export/markdown", max_bytes=100) == '{"ok":true}'
     assert len(script.requests) == 2
 
 

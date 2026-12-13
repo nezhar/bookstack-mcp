@@ -143,10 +143,12 @@ async def test_text_and_binary_exports(admin: BookStackClient, sandbox_book: int
     page = await admin.post_json(
         "/pages", {"book_id": sandbox_book, "name": "Export me", "markdown": "Café body"}
     )
-    markdown = await admin.get_text(f"/pages/{page['id']}/export/markdown")
+    markdown = await admin.get_text(f"/pages/{page['id']}/export/markdown", max_bytes=100_000)
     assert "Café body" in markdown
-    plain = await admin.get_text(f"/pages/{page['id']}/export/plaintext")
+    plain = await admin.get_text(f"/pages/{page['id']}/export/plaintext", max_bytes=100_000)
     assert "Café body" in plain
+    with pytest.raises(BookStackResponseTooLarge):
+        await admin.get_text(f"/pages/{page['id']}/export/plaintext", max_bytes=5)
     pdf = await admin.get_bytes(f"/pages/{page['id']}/export/pdf", max_bytes=10_000_000)
     assert pdf.startswith(b"%PDF")
     with pytest.raises(BookStackResponseTooLarge):

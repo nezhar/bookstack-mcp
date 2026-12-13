@@ -19,6 +19,8 @@ from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 MAX_CHARS_LIMIT = 100_000
+MAX_EXPORT_BYTES = 16 * 1024 * 1024
+"""Largest markdown view downloaded for an HTML page."""
 GREP_MAX_LENGTH = 1000
 
 ReadFormat = Literal["markdown", "outline", "source"]
@@ -167,7 +169,9 @@ async def read_page(
         text, field = source.text, source.field
     else:
         try:
-            export = await deps.client.get_text(f"/pages/{page_id}/export/markdown")
+            export = await deps.client.get_text(
+                f"/pages/{page_id}/export/markdown", max_bytes=MAX_EXPORT_BYTES
+            )
         except BookStackForbidden:  # the role can view the page but not export it
             text, field = source.text, source.field
             notes.append(EXPORT_DENIED_NOTE)
