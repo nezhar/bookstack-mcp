@@ -61,6 +61,11 @@ async def call(mcp: Client[Any], tool: str, **args: Any) -> dict[str, Any]:
     return dict(result.structured_content)
 
 
+def by_id(comments: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Comments by id: BookStack orders threads by creation time, which can tie."""
+    return {comment["id"]: comment for comment in comments}
+
+
 async def error(mcp: Client[Any], tool: str, **args: Any) -> str:
     result = await mcp.call_tool(tool, args, raise_on_error=False)
     assert result.is_error, f"{tool} succeeded: {result.structured_content}"
@@ -105,7 +110,9 @@ async def test_list_comments_shows_a_thread(
         out = await call(mcp, "list_comments", page_id=page_id)
 
     assert (out["page_id"], out["threads"], out["archived_threads"]) == (page_id, 2, 0)
-    thread, other = out["comments"]
+    threads = by_id(out["comments"])
+    assert set(threads) == {first["id"], second["id"]}
+    thread, other = threads[first["id"]], threads[second["id"]]
     assert (thread["id"], thread["local_id"], thread["parent_id"]) == (
         first["id"],
         first["local_id"],
@@ -235,11 +242,18 @@ async def test_anchored_comment_is_stored_and_resolves(
         "bkmrk-e:3008917372189702:9-22"
     )
     assert (intro["quote"], emoji["quote"]) == ("the intro", "test and café")
-    assert [(c["quote"], c["quote_status"]) for c in listed["comments"]] == [
-        ("the intro", "resolved"),
-        ("test and café", "resolved"),
-    ]
-    assert [c["quote_status"] for c in after["comments"]] == ["outdated", "resolved"]
+    threads = by_id(listed["comments"])
+    assert (threads[intro["id"]]["quote"], threads[intro["id"]]["quote_status"]) == (
+        "the intro",
+        "resolved",
+    )
+    assert (threads[emoji["id"]]["quote"], threads[emoji["id"]]["quote_status"]) == (
+        "test and café",
+        "resolved",
+    )
+    threads = by_id(after["comments"])
+    assert threads[intro["id"]]["quote_status"] == "outdated"
+    assert threads[emoji["id"]]["quote_status"] == "resolved"
 
 
 async def test_anchor_on_a_markdown_page(
@@ -257,10 +271,15 @@ async def test_anchor_on_a_markdown_page(
     ref = read_comment(admin_client, added["id"])["content_ref"]
     assert STORED_REF.match(ref), ref
     assert read_comment(admin_client, title["id"])["content_ref"].startswith("bkmrk-page-title:")
-    assert [(c["quote"], c["quote_status"]) for c in listed["comments"]] == [
-        ("six months, then", "resolved"),
-        ("Comments", "resolved"),
-    ]
+    threads = by_id(listed["comments"])
+    assert (threads[added["id"]]["quote"], threads[added["id"]]["quote_status"]) == (
+        "six months, then",
+        "resolved",
+    )
+    assert (threads[title["id"]]["quote"], threads[title["id"]]["quote_status"]) == (
+        "Comments",
+        "resolved",
+    )
 
 
 # -- scope -----------------------------------------------------------------------------
