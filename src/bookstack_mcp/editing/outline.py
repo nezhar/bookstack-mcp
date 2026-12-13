@@ -91,15 +91,19 @@ class Heading:
 def build_outline(text: str, field: SourceField) -> list[Heading]:
     """List the headings of ``text``, parsed as markdown or HTML according to ``field``."""
     raw = _markdown_headings(text) if field == "markdown" else _html_headings(text)
+    # A section ends at the next heading of the same or a higher level: keep the headings
+    # still open on a stack, and close those a new heading ends.
+    section_ends = [len(text)] * len(raw)
+    open_sections: list[int] = []
+    for i, (level, _, _, offset) in enumerate(raw):
+        while open_sections and raw[open_sections[-1]][0] >= level:
+            section_ends[open_sections.pop()] = offset
+        open_sections.append(i)
     headings: list[Heading] = []
     for i, (level, title, anchor, offset) in enumerate(raw):
         next_any = raw[i + 1][3] if i + 1 < len(raw) else len(text)
-        section_end = next(
-            (later[3] for later in raw[i + 1 :] if later[0] <= level),
-            len(text),
-        )
         headings.append(
-            Heading(level, title, anchor, offset, next_any - offset, section_end - offset)
+            Heading(level, title, anchor, offset, next_any - offset, section_ends[i] - offset)
         )
     return headings
 

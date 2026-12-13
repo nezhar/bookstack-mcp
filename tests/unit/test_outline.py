@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
@@ -220,6 +222,22 @@ def test_entities_are_not_double_decoded() -> None:
 
 def test_mismatched_html_heading_tags_are_skipped() -> None:
     assert build_outline("<h1>bad</h2><p>x</p>", "html") == []
+
+
+@pytest.mark.parametrize(
+    ("field", "heading"), [("markdown", "## H{}\n"), ("html", "<h2>H{}</h2>\n")]
+)
+def test_outline_of_many_headings_is_built_in_linear_time(field: str, heading: str) -> None:
+    text = "# Top\n" if field == "markdown" else "<h1>Top</h1>\n"
+    text += "".join(heading.format(i) for i in range(100_000))
+    started = time.perf_counter()
+    outline = build_outline(text, field)  # type: ignore[arg-type]
+    elapsed = time.perf_counter() - started
+    assert len(outline) == 100_001
+    assert outline[0].section_length == len(text)
+    assert outline[-1].section_length == len(heading.format(99_999))
+    # Scanning the later headings for every heading took about 15 s here.
+    assert elapsed < 3
 
 
 def test_empty_text() -> None:
