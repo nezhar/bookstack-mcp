@@ -255,6 +255,7 @@ class _Builder(HTMLParser):
         self._tail = ""  # the text's last characters, for a tag split between data chunks
         self._inert_tail = ""
         self._links = 0  # open <a> elements
+        self._captions = 0  # open <caption> elements, in which HTMLPurifier deletes tables
         # How many open elements, from the outermost, HTMLPurifier may close early.
         self._closed_early = 0
         self._names: set[str] = set()  # name attributes, and ids inside templates
@@ -279,6 +280,8 @@ class _Builder(HTMLParser):
             self._inert -= 1
         elif node.tag == "a":
             self._links -= 1
+        elif node.tag == "caption":
+            self._captions -= 1
         required = _REQUIRED.get(node.tag)
         plain = node.plain and by_end_tag and (required is None or bool(required & node.seen))
         if node.index is not None:
@@ -308,7 +311,11 @@ class _Builder(HTMLParser):
             self._closed_early = len(self._stack)
         if self._inert or self._closed_early or (parent is not None and not parent.valid):
             return False
-        if tag not in allowed or (tag == "a" and self._links):
+        if (
+            tag not in allowed
+            or (tag == "a" and self._links)
+            or (tag == "table" and self._captions)
+        ):
             return False
         if parent is not None:
             again = tag in parent.seen
@@ -360,6 +367,8 @@ class _Builder(HTMLParser):
             self._inert += 1
         elif tag == "a":
             self._links += 1
+        elif tag == "caption":
+            self._captions += 1
         self._skip_newline = tag in _SKIP_FIRST_NEWLINE
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:

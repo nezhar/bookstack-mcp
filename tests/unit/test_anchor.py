@@ -611,6 +611,11 @@ def test_content_bookstack_shows_differently_is_not_anchored(part: str) -> None:
         "<ul id='bkmrk-t'><li>Cell here.</li><ol>\n</ol></ul>",
         # HTMLPurifier closes the row and table for the <q>: the cell after it moves out
         "<table><tr><td>A</td><q>B</q><td id='bkmrk-t'>Cell here.</td></tr></table>",
+        # ... and deletes a table inside a caption, text and all
+        "<table><caption><table><tbody><tr><td id='bkmrk-t'>Cell here.</td></tr></tbody>"
+        "</table></caption><tbody><tr><td>x</td></tr></tbody></table>",
+        "<table><caption><div><table><tbody><tr><td id='bkmrk-t'>Cell here.</td></tr>"
+        "</tbody></table></div></caption><tbody><tr><td>x</td></tr></tbody></table>",
     ],
 )
 def test_tables_and_lists_bookstack_rearranges_are_not_anchored(table: str) -> None:
