@@ -11,6 +11,8 @@ from typing import Annotated, Any
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import ToolResult
+from mcp_types import EmbeddedResource, TextResourceContents
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.config import Toolset
@@ -118,6 +120,32 @@ async def test_tags_and_annotations(make_server: MakeServer) -> None:
     delete = tools["delete_book"]
     assert sorted(delete.meta["fastmcp"]["tags"]) == ["core", "destructive", "write"]
     assert delete.annotations.destructive_hint is True
+
+
+@tool(Toolset.CORE, output=BookName)
+async def book_with_cover(book_id: int) -> ToolResult:
+    """Read a book's name, with its cover as a resource."""
+    book = BookName(id=book_id, name="Guide", url="https://docs.example.com/books/guide")
+    cover = EmbeddedResource(
+        type="resource",
+        resource=TextResourceContents(uri=book.url, mime_type="text/plain", text="cover"),
+    )
+    return ToolResult(content=[book, cover], structured_content=book)
+
+
+async def test_tool_result_with_output_model(make_server: MakeServer) -> None:
+    server = make_server(tools=[read_book, book_with_cover])
+    tools = await listed(server)
+    assert tools["book_with_cover"].output_schema == tools["read_book"].output_schema
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("book_with_cover", {"book_id": 3})
+    assert result.data.name == "Guide"
+    assert result.structured_content == {
+        "id": 3,
+        "name": "Guide",
+        "url": "https://docs.example.com/books/guide",
+    }
+    assert [block.type for block in result.content] == ["text", "resource"]
 
 
 def test_tool_decorator_rejects_bad_declarations() -> None:

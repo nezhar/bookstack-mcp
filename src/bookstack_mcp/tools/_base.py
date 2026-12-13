@@ -23,7 +23,9 @@ from typing import Any
 from fastmcp.dependencies import Depends
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
+from fastmcp.utilities.json_schema import compress_schema
 from mcp_types import ToolAnnotations
+from pydantic import BaseModel
 
 from bookstack_mcp.client import BookStackClient, Features, Links, SystemInfo
 from bookstack_mcp.client.errors import BookStackError, BookStackValidationError
@@ -191,6 +193,7 @@ class ToolSpec:
     needs: frozenset[str]
     title: str | None
     instance_wide: bool = False
+    output: type[BaseModel] | None = None
 
     @property
     def tags(self) -> set[str]:
@@ -212,6 +215,14 @@ class ToolSpec:
             open_world_hint=self.open_world,
         )
 
+    @property
+    def output_schema(self) -> dict[str, Any] | None:
+        """The output schema of `output`, as FastMCP derives one from a returned model."""
+        if self.output is None:
+            return None
+        schema = self.output.model_json_schema(mode="serialization")
+        return compress_schema(schema, prune_titles=True)
+
     def missing_features(self, features: Features) -> frozenset[str]:
         """The features in `needs` that `features` lacks."""
         return frozenset(n for n in self.needs if not getattr(features, n))
@@ -226,6 +237,7 @@ def tool(
     open_world: bool = False,
     needs: Iterable[str] = (),
     instance_wide: bool = False,
+    output: type[BaseModel] | None = None,
     name: str | None = None,
     title: str | None = None,
 ) -> Callable[[ToolFn], ToolSpec]:
@@ -242,6 +254,8 @@ def tool(
     - `instance_wide`: the tool works on the whole instance in a way the scope cannot narrow
       to its books (such as listing every tag in use, or creating a book outside any scope
       entry); it is hidden while `BOOKSTACK_MCP_SCOPE` is set.
+    - `output`: for a tool that returns a FastMCP `ToolResult` (to add content blocks such as
+      a file), the model of its structured content, advertised as the output schema.
     """
     needed = frozenset(needs)
     unknown = needed - FEATURE_NAMES
@@ -264,6 +278,7 @@ def tool(
             needs=needed,
             title=title,
             instance_wide=instance_wide,
+            output=output,
         )
 
     return decorate
