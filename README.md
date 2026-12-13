@@ -7,6 +7,7 @@ What an assistant can do with it:
 - **Find:** full-text search with BookStack's query syntax (tags, filters, scoped to a book or chapter), browse shelves, books and chapters, list tags and recently changed pages.
 - **Read:** pages as markdown, as a heading outline or as their stored source, in chunks, by section, or grep for exact text.
 - **Write:** create pages, change part of a page by exact find-and-replace, append to a page or a section, rename, move, retag or replace a page. Every edit can be previewed with a dry run, refuses to shrink a page by more than half unless told to, and re-reads the page to verify the write. Passing the `updated_at` from the read as `expected_updated_at` makes an edit refuse a page that changed since; this is a check before the write, not a lock, because BookStack has no conditional update.
+- **Organise** (toolset `structure`, off by default): create books and chapters; rename, describe or retag books, chapters and shelves; move chapters between books; add, remove or reorder a shelf's books.
 
 The [tool reference](docs/tools.md) lists every tool with its inputs. It is generated from the server, so it is always current.
 
@@ -98,7 +99,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_TOKEN_SECRET` | required | Secret of the API token. |
 | `BOOKSTACK_TOKEN_ID_FILE` | unset | Path of a file holding the token ID (for Docker secrets), instead of `BOOKSTACK_TOKEN_ID`. Set one or the other. |
 | `BOOKSTACK_TOKEN_SECRET_FILE` | unset | Path of a file holding the token secret, instead of `BOOKSTACK_TOKEN_SECRET`. Set one or the other. |
-| `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. All current tools are in `core`; the tool reference shows each tool's toolset. |
+| `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. The tool reference shows each tool's toolset. |
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | `true` shows destructive (delete) tools; they stay hidden otherwise, and always in read-only mode. |
 | `BOOKSTACK_MCP_SCOPE` | unset | Limits the server to some shelves and books, each read-only or writable: comma-separated `shelf:<id>=read` or `=write` and `book:<id>=read` or `=write` entries, such as `shelf:3=read,book:12=write`. Unset: everything the API user may reach; set but empty stops the server at startup. See [Limiting the server to some shelves and books](#limiting-the-server-to-some-shelves-and-books). |
@@ -131,6 +132,7 @@ What a client of the server sees:
 
 - Nothing outside the scope: `search`, `browse` and `recent_changes` leave it out, and reading an item outside it by id fails exactly like reading a missing item.
 - Editing a page needs `write` on the page's book, creating one needs `write` on the book or on the chapter's book, and moving one needs `write` on both books. A write to a `read` book fails before anything is written, with an error saying that the book is read-only for this server.
+- Changing a book or chapter, or creating a chapter, needs `write` on its book; moving a chapter needs `write` on both books. Changing a shelf needs a `write` entry for that shelf, and every book that joins or leaves the shelf needs `write` already, because a book on a shelf entry gets that entry's mode; the server reads the shelf again right after the change. `create_book` is refused while a scope is set, because the new book would be outside it.
 - Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
 - Page includes (`{{@<page id>}}`) stay as written: `read_page` returns the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
 - `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them. When there is more than that, a note in the answer says what was left unchecked and how to narrow the request. A search with `book_id` or `chapter_id` inside the scope pages through BookStack's results as without a scope.

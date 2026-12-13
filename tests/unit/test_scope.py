@@ -396,6 +396,43 @@ async def test_require_shelf(make_scope: Any) -> None:
         scope.require_shelf(8)
 
 
+async def test_require_shelf_write(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=read,shelf:8=write")
+    scope.require_shelf(8, write=True)
+    with pytest.raises(ScopeError, match=r"^Shelf 7 is read-only for this server"):
+        scope.require_shelf(7, write=True)
+    with pytest.raises(ScopeError, match=r"^Shelf 9 is not in this server's scope"):
+        scope.require_shelf(9, write=True)
+    make_scope(None).require_shelf(9, write=True)
+    read_only = make_scope("shelf:8=write", read_only=True)
+    with pytest.raises(ScopeError, match=r"^Shelf 8 is read-only"):
+        read_only.require_shelf(8, write=True)
+
+
+async def test_refresh_shelf_takes_the_books_read_after_a_change(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1, 2], s8=[3])
+    scope = make_scope("shelf:7=write,shelf:8=read", shelves)
+    assert await scope.can_write(1)
+    await scope.refresh_shelf(7, {"id": 7, "books": [{"id": 2}, {"id": 5}]})
+    assert [await scope.mode(b) for b in (1, 2, 3, 5)] == [None, "write", "read", "write"]
+    await scope.refresh_shelf(9, {"id": 9, "books": [{"id": 6}]})  # not a scope entry
+    assert await scope.mode(6) is None
+    assert sorted(shelves.requests) == ["/api/shelves/7", "/api/shelves/8"]
+
+
+async def test_refresh_shelf_without_an_answer_drops_its_books(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1], s8=[3])
+    clock = Clock()
+    scope = make_scope("shelf:7=write,shelf:8=read", shelves, clock=clock)
+    assert await scope.can_write(1)
+    await scope.refresh_shelf(7, None)
+    assert await scope.mode(1) is None
+    assert await scope.mode(3) == "read"
+    clock.now += SHELF_RETRY_S
+    assert await scope.can_write(1)
+    assert len(shelves.requests) == 4
+
+
 async def test_search_hits(make_scope: Any) -> None:
     scope = make_scope("shelf:7=read,book:1=write", Shelves(s7=[2]))
     readable = await scope.readable_books()

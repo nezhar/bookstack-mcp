@@ -115,7 +115,8 @@ async def rename_page(
     via="page")`, with `write=True` before a write. With only an id, `await
     deps.scope.page(page_id, write=...)` or `deps.scope.chapter(...)` reads the item, checks
     it and returns it. For a book id the caller gave, `await deps.scope.require(book_id,
-    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id)`.
+    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id, write=...)`. After changing a
+    shelf, pass its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`.
   - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
     BookStack gives for a missing item of that kind, so the caller learns nothing about it.
     A write to a `read` book, or to a book id the caller named outside the scope, raises

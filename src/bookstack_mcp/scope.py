@@ -3,7 +3,8 @@
 The setting lists shelves and books, each `read` or `write` (`config.parse_scope`). A book entry
 covers that book. A shelf entry covers the books on the shelf, as `GET /api/shelves/{id}` lists
 them; shelves are read at startup and again on the first check after `SHELF_REFRESH_S`, so a
-book added to a shelf is covered after the next refresh. A book's mode:
+book added to a shelf is covered after the next refresh. A shelf this server changes itself is
+refreshed right after the change (`refresh_shelf`). A book's mode:
 
 1. A book entry decides for its book, whatever shelves the book is on.
 2. Otherwise the book gets the widest mode of the shelf entries it is on: `write` over `read`.
@@ -118,6 +119,28 @@ def _book_id(item: object) -> int | None:
     return book_id
 
 
+def _shelf_book_ids(shelf_id: int, shelf: object) -> frozenset[int]:
+    """The ids of the books in `shelf`, a `GET /api/shelves/{shelf_id}` answer."""
+    books = shelf.get("books") if isinstance(shelf, Mapping) else None
+    if not isinstance(books, list):
+        raise BookStackError(
+            f"GET /api/shelves/{shelf_id} did not list the shelf's books.",
+            hint="Check that BOOKSTACK_URL points at a supported BookStack.",
+        )
+    return frozenset(
+        book_id
+        for book in books
+        if isinstance(book, Mapping) and (book_id := _id(book.get("id"))) is not None
+    )
+
+
+def _log_unreadable(shelf_id: int, exc: BookStackError) -> None:
+    logger.warning(
+        "a shelf in BOOKSTACK_MCP_SCOPE could not be read; it covers no books until it can be",
+        extra={"shelf_id": shelf_id, "status": exc.status},
+    )
+
+
 class Scope:
     """The shelves and books this server may reach. Build it with `Scope.from_settings`.
 
@@ -192,26 +215,11 @@ class Scope:
         shelf_books: dict[int, frozenset[int]] = {}
         for shelf_id in self._shelves:
             try:
-                shelf = await self._client.get_json(f"/shelves/{shelf_id}")
-                books = shelf.get("books") if isinstance(shelf, Mapping) else None
-                if not isinstance(books, list):
-                    raise BookStackError(
-                        f"GET /api/shelves/{shelf_id} did not list the shelf's books.",
-                        hint="Check that BOOKSTACK_URL points at a supported BookStack.",
-                    )
+                ids = _shelf_book_ids(shelf_id, await self._client.get_json(f"/shelves/{shelf_id}"))
             except BookStackError as exc:
-                logger.warning(
-                    "a shelf in BOOKSTACK_MCP_SCOPE could not be read; it covers no books "
-                    "until it can be",
-                    extra={"shelf_id": shelf_id, "status": exc.status},
-                )
+                _log_unreadable(shelf_id, exc)
                 statuses.append(ShelfStatus(shelf_id, None, str(exc)))
                 continue
-            ids = frozenset(
-                book_id
-                for book in books
-                if isinstance(book, Mapping) and (book_id := _id(book.get("id"))) is not None
-            )
             shelf_books[shelf_id] = ids
             statuses.append(ShelfStatus(shelf_id, len(ids)))
             logger.debug(
@@ -222,6 +230,25 @@ class Scope:
         self._shelf_books = shelf_books
         self._next_refresh = self._clock() + (self._retry_s if failed else self._refresh_s)
         return statuses
+
+    async def refresh_shelf(self, shelf_id: int, shelf: object) -> None:
+        """Refresh the cached books of shelf entry `shelf_id` after this server changed the shelf.
+
+        `shelf` is the shelf as `GET /api/shelves/{id}` returned it after the change, or `None`
+        when it could not be read: then the shelf covers no books until the shelves are read
+        again, `SHELF_RETRY_S` later. A shelf that is not a scope entry is ignored.
+        """
+        if shelf_id not in self._shelves:
+            return
+        async with self._lock:
+            books = dict(self._shelf_books)
+            try:
+                books[shelf_id] = _shelf_book_ids(shelf_id, shelf)
+            except BookStackError as exc:
+                _log_unreadable(shelf_id, exc)
+                books.pop(shelf_id, None)
+                self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
+            self._shelf_books = books
 
     async def _current_shelf_books(self) -> Mapping[int, frozenset[int]]:
         """The books on each shelf entry, read again first when the lists are too old."""
@@ -290,10 +317,31 @@ class Scope:
                 "writable, or ask the server's operator to allow writing here."
             )
 
-    def require_shelf(self, shelf_id: int) -> None:
-        """Pass for a shelf listed in the scope (any shelf without one); else it looks missing."""
-        if self._active and shelf_id not in self._shelves:
+    def require_shelf(self, shelf_id: int, *, write: bool = False) -> None:
+        """Pass for a shelf listed in the scope (any shelf without one), with `write` only for a
+        `write` entry.
+
+        Outside the scope a read fails like a missing shelf; a write raises `ScopeError` saying
+        the shelf is not in the scope, which says nothing about whether it exists. A write to a
+        `read` shelf raises `ScopeError` saying it is read-only.
+        """
+        if not self._active:
+            return
+        mode = self._shelves.get(shelf_id)
+        if mode is None:
+            if write:
+                raise ScopeError(
+                    f"Shelf {shelf_id} is not in this server's scope (BOOKSTACK_MCP_SCOPE), so "
+                    "it cannot change it. Nothing was written; use a shelf the scope makes "
+                    "writable, or ask the server's operator to add this one."
+                )
             raise not_found("shelf")
+        if write and mode == "read":
+            raise ScopeError(
+                f"Shelf {shelf_id} is read-only for this server: BOOKSTACK_MCP_SCOPE lets it read "
+                "the shelf but not change it. Nothing was written; ask the server's operator to "
+                "allow writing here."
+            )
 
     async def page(self, page_id: int, *, write: bool = False) -> Mapping[str, Any]:
         """`GET /pages/{page_id}`, then `require` its book (`write` for a write)."""
