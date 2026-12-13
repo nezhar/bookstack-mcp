@@ -52,9 +52,11 @@ class TokenBucket:
     a sleep that resumes late sends its request late. So a request checks the record again
     when it wakes, and waits on if a request ahead of it went later than planned.
 
-    Requests go in the order they reserved: one that wakes while a request ahead of it still
-    waits (after a stall, many wake at once, and the event loop orders equal times as it
-    likes) waits for that one first.
+    Requests keep the order they reserved in, unless a cancelled request's slot is reused: one
+    that wakes while a request ahead of it still waits (after a stall, many wake at once, and
+    the event loop orders equal times as it likes) waits for that one first. A slot given back
+    by a cancelled request, though, goes to the next new request, even when an older one is
+    already awake and held back.
     """
 
     def __init__(
