@@ -519,3 +519,16 @@ async def test_scope_shelf_read_back_failure_drops_its_books(
     assert (await _error(server, kind="book", id=3, name="x")).startswith(
         "Book 3 is not in this server's scope"
     )
+
+
+async def test_stored_tags_are_reported_as_stored(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # The input limits on tags apply to what is sent, not to what is read back.
+    stored = [{"name": "team", "value": "v" * 250}]
+    fake_bookstack.add("PUT", "/api/books/2", _book(tags=stored))
+    out = await _ok(
+        _server(make_server), kind="book", id=2, tags=[{"name": "team", "value": "ops"}]
+    )
+    assert out["tags"] == stored
+    assert out["verified"] is False

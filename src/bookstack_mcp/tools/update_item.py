@@ -26,6 +26,13 @@ class ShelfBook(BaseModel):
     name: str
 
 
+class StoredTag(BaseModel):
+    """A tag as stored; the limits of `TagInput` apply to tags sent, not to tags read back."""
+
+    name: str
+    value: str
+
+
 class UpdatedItem(BaseModel):
     """The outcome of update_item."""
 
@@ -41,7 +48,7 @@ class UpdatedItem(BaseModel):
         description="The shelf's books in order after the update, as the API user sees them; "
         "null for books and chapters, or when the shelf could not be read back."
     )
-    tags: list[TagInput] | None = Field(
+    tags: list[StoredTag] | None = Field(
         description="The item's tags after the update; null when tags were not sent."
     )
     verified: bool | None = Field(
@@ -265,7 +272,7 @@ def _result(
     tags = None
     if "tags" in body:
         tags = [
-            TagInput(name=str(t.get("name", "")), value=str(t.get("value") or ""))
+            StoredTag(name=str(t.get("name", "")), value=str(t.get("value") or ""))
             for t in stored.get("tags") or []
             if isinstance(t, Mapping) and str(t.get("name", "")).strip()
         ]
