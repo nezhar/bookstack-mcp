@@ -401,14 +401,14 @@ class BookStackClient:
 
     async def get_text(self, path: str, max_bytes: int) -> str:
         """A text response, such as a markdown, plain-text or HTML export, read up to
-        ``max_bytes``. Decoded with the response's charset, or UTF-8 when it names no text
-        encoding Python knows."""
+        ``max_bytes``. Decoded with the response's charset, or as UTF-8 when Python has no
+        codec of that name or the codec cannot decode the text."""
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
         raw = await self._request("GET", path, max_bytes=max_bytes)
         try:
             return raw.content.decode(raw.charset, errors="replace")
-        except LookupError:
+        except (LookupError, UnicodeError):  # unknown, or not usable for text
             return raw.content.decode("utf-8", errors="replace")
 
     async def get_bytes(self, path: str, max_bytes: int) -> bytes:

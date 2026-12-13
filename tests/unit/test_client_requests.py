@@ -167,9 +167,10 @@ async def test_get_text_decodes_charset() -> None:
         assert await client.get_text("/pages/1/export/plaintext", max_bytes=100) == "Grüße"
 
 
-@pytest.mark.parametrize("charset", ["x-unknown", "base64"])
+@pytest.mark.parametrize("charset", ["x-unknown", "base64", "undefined", "idna", "punycode"])
 async def test_get_text_falls_back_to_utf8_for_an_unusable_charset(charset: str) -> None:
-    # "base64" is a codec Python knows, but not a text encoding.
+    # "base64" is a codec Python knows, but not a text encoding. "undefined", "idna" and
+    # "punycode" are text codecs that cannot decode these bytes, even with errors="replace".
     body = "Grüße".encode()
     rec = Recorder(
         httpx2.Response(
