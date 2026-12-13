@@ -363,3 +363,39 @@ async def test_code_that_may_end_its_fence_early_is_read_from_the_html(
     assert "readme text" in readme["content"]
     assert "quoted install" in install["content"]
     assert "readme text" not in install["content"]
+
+
+@pytest.mark.parametrize(
+    ("html", "own", "other"),
+    [
+        # BookStack 26.05 leaves "```" in text as it is, so it opens a fence that the code
+        # below closes, and the code's "## Install" reads as a heading.
+        (
+            "<h1>Guide</h1><p>```</p><h2>Install</h2><p>real install text</p>"
+            "<pre><code>## Install\nfake from sample</code></pre>",
+            "real install text",
+            "```",
+        ),
+        # A carriage return ends a line of code in the view.
+        (
+            "<h2>Readme</h2><pre><code>a&#13;```&#13;# Install&#13;</code></pre>"
+            "<p>readme text</p><blockquote><h1>Install</h1><p>quoted install</p></blockquote>",
+            "quoted install",
+            "readme text",
+        ),
+    ],
+)
+async def test_page_whose_view_may_open_or_end_a_fence_is_read_from_the_html(
+    mcp: Client[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    html: str,
+    own: str,
+    other: str,
+) -> None:
+    page = create_page(admin_client, sandbox_book, name="Fence text", html=html)
+    out = await read(mcp, page_id=page["id"], section="Install")
+
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert own in out["content"]
+    assert other not in out["content"]

@@ -683,3 +683,61 @@ async def test_code_that_ends_its_fence_early_is_no_heading(
     )
     assert out["content"] == content
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "export", "content"),
+    [
+        # BookStack 26.05 leaves "```" in text as it is, so it opens a fence that the code
+        # below closes, and the code's "## Install" reads as a heading.
+        (
+            "<h1>Guide</h1><p>```</p><h2>Install</h2><p>real install text</p>"
+            "<pre><code>## Install\nfake from sample</code></pre>",
+            "# Guide\n\n```\n\n## Install\n\nreal install text\n\n"
+            "```\n## Install\nfake from sample\n```",
+            "<h2>Install</h2><p>real install text</p>"
+            "<pre><code>## Install\nfake from sample</code></pre>",
+        ),
+        # A carriage return ends a line of code in the view.
+        (
+            "<h2>Readme</h2><pre><code>a&#13;```&#13;# Install&#13;</code></pre>"
+            "<p>readme text</p><blockquote><h1>Install</h1><p>quoted install</p></blockquote>",
+            "## Readme\n\n```\na\r```\r# Install\r\n```\n\nreadme text\n\n"
+            "> # Install\n> \n> quoted install",
+            "<h1>Install</h1><p>quoted install</p></blockquote>",
+        ),
+        # The view writes the backticks of an entity.
+        (
+            "<h2>Readme</h2><pre><code>a\n&#96;&#96;&#96;\n# Install\n</code></pre>"
+            "<p>readme text</p><blockquote><h1>Install</h1><p>quoted install</p></blockquote>",
+            "## Readme\n\n```\na\n```\n# Install\n\n```\n\nreadme text\n\n"
+            "> # Install\n> \n> quoted install",
+            "<h1>Install</h1><p>quoted install</p></blockquote>",
+        ),
+    ],
+)
+async def test_page_whose_view_may_open_or_end_a_fence_is_read_from_the_html(
+    make_server: MakeServer,
+    fake_bookstack: TextFakeBookStack,
+    raw_html: str,
+    export: str,
+    content: str,
+) -> None:
+    out = await _html_section(make_server, fake_bookstack, raw_html, export, "Install")
+    assert out["content"] == content
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+async def test_fence_line_in_a_comment_does_not_count(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack
+) -> None:
+    out = await _html_section(
+        make_server,
+        fake_bookstack,
+        "<h2>Install</h2><p>install text</p><!-- see <pre>\n```\n</pre> -->"
+        "<h2>Next</h2><p>next text</p>",
+        "## Install\n\ninstall text\n\n## Next\n\nnext text",
+        "Install",
+    )
+    assert out["content"] == "## Install\n\ninstall text\n\n"
+    assert out["notes"] == [HTML_ANCHOR_NOTE]
