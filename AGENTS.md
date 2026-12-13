@@ -125,7 +125,9 @@ async def rename_page(
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
     When a bound cuts the reading short (`ScanResult.complete` is false), say so in the
     answer's `notes`: how much was checked and how to narrow the request; never let a cut
-    list look complete. Where every row is in the scope by construction (a search inside a
+    list look complete. Never return a count BookStack gives for a whole list or search
+    (`total`) while a scope is set: it counts items outside the scope, and comparing it
+    across two requests (another query, filter or `since`) tells what those items contain. Where every row is in the scope by construction (a search inside a
     book in the scope), skip the filtering and keep BookStack's own paging. Where a missing
     id gives an empty list in BookStack, an id outside the scope does too.
   - Never return rendered content while a scope is set: the page's `html` field and the

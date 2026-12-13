@@ -200,12 +200,13 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> Searc
     one more result shows there is more, or BookStack has no more, or after
     `SCOPED_MAX_REQUESTS` requests. `total` counts the results inside the scope found so
     far: exact when BookStack had no more results, a lower bound otherwise. When the
-    requests ran out first, a note says how many results were left unchecked.
+    requests ran out first, a note says so. It never gives BookStack's total, which counts
+    results outside the scope: comparing it across queries would tell what those contain.
     """
     readable = await deps.scope.readable_books()
     wanted = page * count
     kept: list[dict[str, Any]] = []
-    unchecked = 0
+    capped = False
     for raw_page in range(1, SCOPED_MAX_REQUESTS + 1):
         body = await deps.client.get_json(
             "/search", {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
@@ -217,18 +218,18 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> Searc
         if len(items) < SCOPED_PAGE_SIZE or raw_page * SCOPED_PAGE_SIZE >= raw_total:
             break
     else:
-        unchecked = raw_total - SCOPED_MAX_HITS
+        capped = True
     results = [_result(item, deps) for item in kept[wanted - count : wanted]]
     notes: list[str] = []
-    if unchecked > 0:
+    if capped:
         within = ""
         if deps.features.scoped_search:
             within = ", or search one book in the scope with book_id"
         notes.append(
-            f"BookStack found {raw_total} results, but only its first {SCOPED_MAX_HITS} were "
-            f"checked against BOOKSTACK_MCP_SCOPE; results in the scope among the other "
-            f"{unchecked} are not shown. Narrow the search: add words or a filter such as "
-            f"{{type:page}} or [tag]{within}."
+            f"BookStack has more than {SCOPED_MAX_HITS} results; only the first "
+            f"{SCOPED_MAX_HITS} were checked against BOOKSTACK_MCP_SCOPE, so results in the "
+            "scope after those are not shown. Narrow the search: add words or a filter such "
+            f"as {{type:page}} or [tag]{within}."
         )
     return SearchResults(
         total=len(kept),

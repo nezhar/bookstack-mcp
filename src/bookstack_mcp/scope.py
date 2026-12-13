@@ -93,14 +93,15 @@ class ShelfStatus:
 class ScanResult:
     """The rows `Scope.scan_list` kept, and whether it read the list to its end.
 
-    When it did not, tell the caller with a note: `read` rows of BookStack's `total` were
-    checked, and rows in the scope after those are missing.
+    When it did not, tell the caller with a note: only the first `read` rows were checked,
+    and rows in the scope after those are missing. Never give BookStack's total for the
+    list: it counts rows outside the scope, and comparing it across requests would count
+    those.
     """
 
     rows: list[dict[str, Any]]
     complete: bool
     read: int = 0
-    total: int = 0
 
 
 def _id(value: object) -> int | None:
@@ -346,9 +347,9 @@ class Scope:
             rows += [row for row in page.data if keep(row)]
             read += len(page.data)
             if len(page.data) < MAX_COUNT or read >= page.total:
-                return ScanResult(rows, complete=True, read=read, total=max(page.total, read))
+                return ScanResult(rows, complete=True, read=read)
         logger.warning(
             "stopped reading a list for BOOKSTACK_MCP_SCOPE; later items are left out",
             extra={"path": path, "count": read},
         )
-        return ScanResult(rows, complete=False, read=read, total=page.total)
+        return ScanResult(rows, complete=False, read=read)

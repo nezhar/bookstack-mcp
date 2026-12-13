@@ -141,10 +141,10 @@ async def _scoped_list(
     if not found.complete:
         what = path.strip("/")
         notes.append(
-            f"BookStack lists {found.total} {what}, but only the first {found.read} by name "
-            f"were checked against BOOKSTACK_MCP_SCOPE; {what} in the scope after those are "
-            "not listed, and the total counts only those found. Narrow the list with "
-            "name_contains."
+            f"BookStack lists more than {found.read} {what}; only the first {found.read} by "
+            f"name were checked against BOOKSTACK_MCP_SCOPE, so {what} in the scope after "
+            "those are not listed, and the total counts only those found. Narrow the list "
+            "with name_contains."
         )
     return ListPage(found.rows[offset : offset + count], len(found.rows)), notes
 

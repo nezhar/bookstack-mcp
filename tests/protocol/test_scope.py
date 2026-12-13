@@ -228,21 +228,22 @@ async def test_recent_changes_keeps_only_pages_in_scope(
     assert first["total"] == second["total"] == 3
 
 
-def long_list(in_scope_from: int) -> Any:
-    """A list of 6000 rows, 500 per request, in book 9 up to row `in_scope_from`, then book 1."""
+def long_list(in_scope_from: int, total: int = 6000) -> Any:
+    """A list of `total` rows, 500 per request, in book 9 up to row `in_scope_from`, then
+    book 1."""
 
     def answer(request: httpx2.Request) -> dict[str, Any]:
         offset, count = int(request.url.params["offset"]), int(request.url.params["count"])
-        rows = [
+        found = [
             {
                 "id": n + 1,
                 "name": f"R{n}",
                 "book_id": 1 if n >= in_scope_from else 9,
                 "updated_at": "2026-10-01 10:00:00",
             }
-            for n in range(offset, min(offset + count, 6000))
+            for n in range(offset, min(offset + count, total))
         ]
-        return {"data": rows, "total": 6000}
+        return {"data": found, "total": total}
 
     return answer
 
@@ -259,9 +260,9 @@ async def test_browse_says_when_the_list_was_too_long_to_check(
 
     assert (out["books"]["items"], out["books"]["total"]) == ([], 0)
     assert out["notes"] == [
-        "BookStack lists 6000 books, but only the first 5000 by name were checked against "
-        "BOOKSTACK_MCP_SCOPE; books in the scope after those are not listed, and the total "
-        "counts only those found. Narrow the list with name_contains."
+        "BookStack lists more than 5000 books; only the first 5000 by name were checked "
+        "against BOOKSTACK_MCP_SCOPE, so books in the scope after those are not listed, and "
+        "the total counts only those found. Narrow the list with name_contains."
     ]
 
 
@@ -284,10 +285,36 @@ async def test_recent_changes_says_when_there_were_too_many_to_check(
 
     assert (out["pages"], out["total"]) == ([], 0)
     assert out["notes"] == [
-        "BookStack lists 6000 pages changed since then, but only the 5000 newest were checked "
-        "against BOOKSTACK_MCP_SCOPE; older changes in the scope are not listed, and the total "
+        "More than 5000 pages changed since then; only the 5000 newest were checked against "
+        "BOOKSTACK_MCP_SCOPE, so older changes in the scope are not listed, and the total "
         "counts only those found. Use a later since, or book_id for one book in the scope."
     ]
+
+
+@pytest.mark.parametrize(
+    ("tool", "path", "scope", "args"),
+    [
+        (browse, "/api/books", "book:9999=read", {}),
+        (recent_changes, "/api/pages", SCOPE, {"since": "2026-10-01"}),
+    ],
+)
+async def test_long_lists_tell_nothing_about_rows_outside_the_scope(
+    make_server: MakeServer,
+    library: FakeBookStack,
+    tool: Any,
+    path: str,
+    scope: str,
+    args: dict[str, Any],
+) -> None:
+    # The same call before and after 1000 more rows appear outside the scope answers alike.
+    library.add("GET", "/api/shelves", {"data": [], "total": 0})
+    server = make_server(tools=[tool], scope=scope)
+    answers = []
+    for rows in (6000, 7000):
+        library.add("GET", path, long_list(in_scope_from=10_000, total=rows))
+        answers.append(await call(server, tool.name, **args))
+    assert answers[0] == answers[1]
+    assert answers[0]["notes"]
 
 
 async def test_recent_changes_in_a_book_outside_is_empty(
@@ -358,13 +385,44 @@ async def test_search_stops_after_the_request_limit(
     assert [r["id"] for r in out["results"]] == [1099, 2099, 3099, 4099, 5099]
     assert (out["has_more"], out["total"]) == (False, 5)
     assert len([r for r in library.requests if r.url.path == "/api/search"]) == 5
-    # BookStack has 100 results past the 500 read: the answer says they were not checked.
+    # BookStack has results past the 500 read: the answer says they were not checked.
     assert out["notes"] == [
-        "BookStack found 600 results, but only its first 500 were checked against "
-        "BOOKSTACK_MCP_SCOPE; results in the scope among the other 100 are not shown. "
-        "Narrow the search: add words or a filter such as {type:page} or [tag], or search "
-        "one book in the scope with book_id."
+        "BookStack has more than 500 results; only the first 500 were checked against "
+        "BOOKSTACK_MCP_SCOPE, so results in the scope after those are not shown. Narrow the "
+        "search: add words or a filter such as {type:page} or [tag], or search one book in "
+        "the scope with book_id."
     ]
+
+
+def instance(hidden: int) -> Any:
+    """2000 pages in book 9, outside the scope, then 2 in book 1. `hidden` of the outside
+    pages contain "Q3 layoffs", so a query excluding that phrase leaves them out."""
+    pages = [{"type": "page", "id": n, "name": SECRET, "book_id": 9} for n in range(2000)]
+    pages += [{"type": "page", "id": 5000 + n, "name": "In", "book_id": 1} for n in range(2)]
+
+    def answer(request: httpx2.Request) -> dict[str, Any]:
+        query = request.url.params["query"]
+        page_no, count = int(request.url.params["page"]), int(request.url.params["count"])
+        found = [p for p in pages if '-"Q3 layoffs"' not in query or p["id"] >= hidden]
+        first = (page_no - 1) * count
+        return {"data": found[first : first + count], "total": len(found)}
+
+    return answer
+
+
+@pytest.mark.parametrize("args", [{}, {"page": 50, "count": 100}])
+async def test_search_tells_nothing_about_results_outside_the_scope(
+    make_server: MakeServer, library: FakeBookStack, args: dict[str, Any]
+) -> None:
+    # Two queries that differ only in pages outside the scope answer alike, notes included.
+    library.add("GET", "/api/search", instance(hidden=3))
+    server = make_server(tools=[search], scope=SCOPE)
+
+    every = await call(server, "search", query="{type:page}", **args)
+    fewer = await call(server, "search", query='{type:page} -"Q3 layoffs"', **args)
+
+    assert every == fewer
+    assert every["notes"] and every["results"] == []
 
 
 @pytest.mark.parametrize(("version", "book_hint"), [("v26.09.2", True), ("v26.05.5", False)])

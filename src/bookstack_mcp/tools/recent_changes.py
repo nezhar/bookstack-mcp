@@ -137,9 +137,9 @@ async def _scoped_pages(
     notes: list[str] = []
     if not found.complete:
         notes.append(
-            f"BookStack lists {found.total} pages changed since then, but only the "
-            f"{found.read} newest were checked against BOOKSTACK_MCP_SCOPE; older changes in "
-            "the scope are not listed, and the total counts only those found. Use a later "
-            "since, or book_id for one book in the scope."
+            f"More than {found.read} pages changed since then; only the {found.read} newest "
+            "were checked against BOOKSTACK_MCP_SCOPE, so older changes in the scope are not "
+            "listed, and the total counts only those found. Use a later since, or book_id "
+            "for one book in the scope."
         )
     return ListPage(found.rows[offset : offset + count], len(found.rows)), notes
