@@ -173,10 +173,15 @@ async def test_include_tag_survives_in_source(
     md_page = create_page(admin_client, sandbox_book, name="MD includer", markdown=f"{tag}\n")
 
     html_out = await read(mcp, page_id=html_page["id"], format="source")
+    html_view = await read(mcp, page_id=html_page["id"])
     md_out = await read(mcp, page_id=md_page["id"], format="source")
     md_view = await read(mcp, page_id=md_page["id"])
 
     assert tag in html_out["content"]
+    # BookStack's markdown view of an HTML page converts the stored HTML, includes unresolved.
+    assert html_view["notes"] == [HTML_ANCHOR_NOTE]
+    assert tag in html_view["content"]
+    assert "Setup" not in html_view["content"]
     assert tag in md_out["content"]
     assert tag in md_view["content"]
 
