@@ -350,6 +350,9 @@ MAY_INCLUDE = [
     # libxml2 leaves the stray end tag out of the text: "{{@5}}".
     pytest.param({"raw_html": "<p>{{@</span>5}}</p>"}, id="split"),
     pytest.param({"raw_html": "<p>{&#xD800;{@5}}</p>"}, id="dropped-reference"),
+    # libxml2 drops a reference without digits: "{{@9001}}".
+    pytest.param({"raw_html": "<p>{&#;{@9001}}</p>"}, id="empty-reference"),
+    pytest.param({"raw_html": "<p>{&#x;{@9001}}</p>"}, id="empty-hex-reference"),
     pytest.param({"raw_html": '<meta charset="utf-7"><p>+AHsAew-@5}}</p>'}, id="utf-7"),
     pytest.param({"raw_html": "<p>x</p>", "markdown": f"{{{{@{OUTSIDE}}}}}"}, id="markdown"),
 ]

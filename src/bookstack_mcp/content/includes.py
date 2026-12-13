@@ -11,8 +11,10 @@ dropped, stray markup such as `</span>` or `</3>` left out of the text it splits
 
 So `may_hold_include` does not look for tags at all. Every tag starts with `{{`, and its two braces
 only meet in the text libxml2 builds when nothing but markup, dropped characters and references
-that decode to nothing lies between them. A page may hold an include when its content, as stored
-or with character references decoded (invalid ones removed, dropped characters removed), has
+that decode to nothing lies between them; libxml2 also drops malformed references such as `&#;`,
+`&#x;` or a bare `&#`. A page may hold an include when its content, as stored or with character
+references decoded (invalid ones removed, dropped characters removed), and each of those again
+with every reference-like `&...;` removed, valid or not, has
 
 - `{{`, or
 - a `{` right before markup (`{<`) and, anywhere after it, a `{` right after markup (`>{`), or
@@ -29,8 +31,12 @@ import re
 
 __all__ = ["may_hold_include", "readings"]
 
-# Numeric character references, with or without the closing semicolon, as libxml2 reads them.
-_NUMERIC_REFERENCE = re.compile(r"&#(?:([0-9]+)|[xX]([0-9a-fA-F]+));?")
+# Numeric character references, with or without the closing semicolon, as libxml2 reads them;
+# without digits (`&#;`, `&#x`) libxml2 drops the reference.
+_NUMERIC_REFERENCE = re.compile(r"&#(?:([0-9]+)|[xX]([0-9a-fA-F]+)|[xX]?);?")
+
+# Anything that looks like a character reference, valid or not.
+_REFERENCE_LIKE = re.compile(r"&[#A-Za-z0-9]*;?")
 
 # Characters libxml2 drops from text: those XML 1.0 forbids.
 _DROPPED = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -39,7 +45,10 @@ _DROPPED = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 def may_hold_include(content: str) -> bool:
     """True when BookStack could find a page include tag in `content`, a page's stored HTML or
     markdown."""
-    return any(_suspicious(reading) for reading in readings(content))
+    return any(
+        _suspicious(reading) or _suspicious(_REFERENCE_LIKE.sub("", reading))
+        for reading in readings(content)
+    )
 
 
 def _suspicious(text: str) -> bool:
@@ -70,6 +79,8 @@ def _decode(text: str) -> str:
 def _numeric(match: re.Match[str]) -> str:
     decimal, hexadecimal = match.groups()
     digits = decimal if decimal is not None else hexadecimal
+    if digits is None:  # no digits at all
+        return ""
     if len(digits.lstrip("0")) > 8:  # far past U+10FFFF
         return ""
     code = int(digits, 10 if decimal is not None else 16)
