@@ -248,6 +248,7 @@ class BookStackClient:
         data: Mapping[str, str] | None = None,
         files: Mapping[str, FileSpec] | None = None,
         max_bytes: int | None = None,
+        timeout: float | None = None,
     ) -> RawResponse:
         """Send a request and return the response, or raise a ``BookStackError``.
 
@@ -259,7 +260,8 @@ class BookStackClient:
         spent, and a retried read's timeout is cut to what is left of it (a retried write
         keeps the full timeout, since it may be stored). Logs one line per attempt
         and one per retry. With ``max_bytes`` the body is streamed and the read stops with
-        ``BookStackResponseTooLarge`` past the limit.
+        ``BookStackResponseTooLarge`` past the limit. ``timeout`` replaces the client's timeout
+        for this request.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
@@ -271,7 +273,8 @@ class BookStackClient:
             return max(waited_s, self._clock() - started)
 
         attempt = 1
-        timeout = self._timeout
+        full_timeout = self._timeout if timeout is None else timeout
+        attempt_timeout = full_timeout
         while True:
             try:
                 return await self._send(
@@ -283,7 +286,7 @@ class BookStackClient:
                     data=data,
                     files=files,
                     max_bytes=max_bytes,
-                    timeout=timeout,
+                    timeout=attempt_timeout,
                 )
             except BookStackError as error:
                 delay = self._retry.delay(method, error, attempt, spent_s())
@@ -312,7 +315,7 @@ class BookStackClient:
                 if method.upper() in IDEMPOTENT_METHODS:
                     # A retried write (after a 429) may be stored; cutting its timeout could
                     # report a stored write as failed, so it keeps the full timeout.
-                    timeout = min(self._timeout, left)
+                    attempt_timeout = min(full_timeout, left)
                 attempt += 1
 
     async def _send(
@@ -407,13 +410,14 @@ class BookStackClient:
 
     # Exports and binary data.
 
-    async def get_text(self, path: str, max_bytes: int) -> str:
+    async def get_text(self, path: str, max_bytes: int, *, timeout: float | None = None) -> str:
         """A text response, such as a markdown, plain-text or HTML export, read up to
         ``max_bytes``. Decoded with the response's charset, or as UTF-8 when Python has no
-        character set of that name or cannot decode the text with it."""
+        character set of that name or cannot decode the text with it. ``timeout`` replaces the
+        client's timeout for this request."""
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
-        raw = await self._request("GET", path, max_bytes=max_bytes)
+        raw = await self._request("GET", path, max_bytes=max_bytes, timeout=timeout)
         try:
             codec = codecs.lookup(raw.charset).name
             if codec not in NOT_CHARSETS:
@@ -422,11 +426,14 @@ class BookStackClient:
             pass
         return raw.content.decode("utf-8", errors="replace")
 
-    async def get_bytes(self, path: str, max_bytes: int) -> bytes:
-        """A binary response, such as a PDF export, read up to ``max_bytes``."""
+    async def get_bytes(self, path: str, max_bytes: int, *, timeout: float | None = None) -> bytes:
+        """A binary response, such as a PDF export, read up to ``max_bytes``.
+
+        ``timeout`` replaces the client's timeout for this request.
+        """
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
-        return (await self._request("GET", path, max_bytes=max_bytes)).content
+        return (await self._request("GET", path, max_bytes=max_bytes, timeout=timeout)).content
 
     # Lists.
 

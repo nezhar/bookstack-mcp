@@ -25,7 +25,7 @@ The assistant acts as a BookStack user, so it sees and changes exactly what that
 1. **Create a role** for the assistant (Settings, Roles, Create New Role) with:
    - "Access system API" (`access-api`), which every API call needs.
    - "Change page editor" (`editor-change`), so pages the assistant writes as markdown open in the markdown editor.
-   - "Export content" (`content-export`), so `read_page` and the page resource show HTML pages as markdown. Without it, they return their stored HTML.
+   - "Export content" (`content-export`), which the `export` tool needs, and so `read_page` and the page resource show HTML pages as markdown. Without it, those two return the stored HTML.
    - View permissions on the shelves, books, chapters and pages it may read.
    - Create and update permissions only where it may write. Leave them out entirely for a read-only assistant, and leave delete permissions out.
 
@@ -109,6 +109,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). Retries of a failed request stop 30 seconds after it was first sent, so with the default a request that timed out is not sent again. |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
 | `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` | `10000000` | Largest file `add_attachment` uploads, in bytes (1 to 1000000000); a larger file is refused before anything is sent. BookStack has its own limit, `FILE_UPLOAD_SIZE_LIMIT` (in MB, default 50). |
+| `BOOKSTACK_MCP_MAX_BINARY_BYTES` | `10485760` | Largest PDF `export` returns, in bytes (1 to 104857600); a larger one fails with a link to download it in BookStack. |
 | `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
 | `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack, or of a directory of CA certificates named by subject hash (as `openssl rehash` names them). When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
@@ -138,6 +139,7 @@ What a client of the server sees:
 - Changing a book or chapter, or creating a chapter, needs `write` on its book; moving a chapter needs `write` on both books. Changing a shelf needs a `write` entry for that shelf, and every book that joins or leaves the shelf needs `write` already, because a book on a shelf entry gets that entry's mode; the server reads the shelf again right after the change. `create_book` is hidden while a scope is set, because the new book would be outside it.
 - Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
 - Page includes (`{{@<page id>}}`) stay as written: `read_page` and the page resource return the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
+- `export` renders includes in its HTML, plain-text and PDF formats, and BookStack's markdown export of a book renders the HTML pages at the book's top level. For those, the server first reads every page the export covers and the pages their includes reach, and refuses the export when one of them is missing or outside the scope, or when text around an include could join into another one. The markdown export of a page or chapter is not checked; it keeps the tags as written.
 - `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them. When there is more than that, a note in the answer says what was left unchecked and how to narrow the request. A search with `book_id` or `chapter_id` inside the scope pages through BookStack's results as without a scope.
 
 The scope is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.

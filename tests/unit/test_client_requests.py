@@ -238,6 +238,15 @@ async def test_get_bytes_rejects_declared_length() -> None:
             await client.get_bytes("/image-gallery/1/data", max_bytes=10)
 
 
+async def test_timeout_for_one_request() -> None:
+    rec = Recorder(httpx2.Response(200, content=b"%PDF"))
+    async with make_client(rec, timeout=30) as client:
+        await client.get_bytes("/pages/1/export/pdf", max_bytes=10, timeout=120)
+        await client.get_text("/pages/1/export/html", max_bytes=10, timeout=90)
+        await client.get_text("/pages/1/export/markdown", max_bytes=10)
+    assert [r.extensions["timeout"]["read"] for r in rec.requests] == [120, 90, 30]
+
+
 async def test_one_log_line_per_request(caplog: pytest.LogCaptureFixture) -> None:
     rec = Recorder()
     caplog.set_level(logging.INFO, logger="bookstack_mcp.client.http")
