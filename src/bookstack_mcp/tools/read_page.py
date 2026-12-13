@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from html import unescape
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -328,7 +329,8 @@ def _view_section(
     ``section`` is matched against the stored HTML's headings, as format="outline" lists
     them ("Install the tool", not the view's "Install **the tool**"). A name found only in
     the view (as it writes it) is used there; a name found in neither raises
-    ``SectionNotFound`` with the HTML's headings.
+    ``SectionNotFound`` with the HTML's headings. No view heading is taken on a page whose
+    code may end its fence early in the view.
     """
     try:
         wanted = find_section(stored, section)
@@ -338,6 +340,8 @@ def _view_section(
         except SectionNotFound:
             raise SectionNotFound(section, [h.text for h in stored]) from None
         return heading, heading
+    if _code_ends_its_fence(html):
+        return wanted, None
     index = next(i for i, h in enumerate(stored) if h is wanted)
     stored_keys = _stored_keys(html, stored)
     view_keys = _view_keys(markdown, view)
@@ -353,6 +357,12 @@ _CLOSING_HASHES = re.compile(r"(?: #+)+$")
 _VIEW_ATX = re.compile(r"#{1,6}[ \t]")
 _HTML_HEADING = re.compile(r"<h([1-6])\b[^>]*>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
 _HTML_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
+# BookStack 26.05 (league/html-to-markdown 5.1.2) fences code in three backticks even when a
+# line of it starts with three backticks, which ends the fence there: the rest of the code then
+# reads as markdown, and a "# " line in it as a heading.
+_HTML_PRE = re.compile(r"<(/?)pre\b[^<>]*>", re.IGNORECASE)
+_HTML_TAG = re.compile(r"<[^<>]*>")
+_FENCE_LINE = re.compile(r"^[ \t]*(?:`{3}|~{3})", re.MULTILINE)
 
 _HeadingKey = tuple[int, str]
 
@@ -363,6 +373,22 @@ def _heading_key(level: int, text: str) -> _HeadingKey:
     agree."""
     text = " ".join(_VIEW_MARKUP.sub("", _VIEW_LINK.sub(r"\1", text)).split())
     return level, _CLOSING_HASHES.sub("", text).casefold()
+
+
+def _code_ends_its_fence(html: str) -> bool:
+    """Whether a ``<pre>`` in ``html`` holds a line starting with three backticks or tildes."""
+    masked = mask_html_comments(html)
+    codes: list[str] = []
+    start: int | None = None
+    for tag in _HTML_PRE.finditer(masked):
+        if not tag.group(1):
+            start = tag.end() if start is None else start
+        elif start is not None:
+            codes.append(masked[start : tag.start()])
+            start = None
+    if start is not None:
+        codes.append(masked[start:])
+    return any(_FENCE_LINE.search(unescape(_HTML_TAG.sub("", code))) for code in codes)
 
 
 def _stored_keys(html: str, stored: Sequence[Heading]) -> list[_HeadingKey]:

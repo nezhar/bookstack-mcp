@@ -654,3 +654,32 @@ async def test_heading_with_a_blank_first_line_still_ends_a_section(
     out = await _html_section(make_server, fake_bookstack, raw_html, export, "Setup")
     assert out["content"] == "<h2>Setup</h2><p>setup text</p><blockquote>"
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+@pytest.mark.parametrize(
+    ("section", "content"),
+    [
+        ("Install", "<h1>Install</h1><p>quoted install</p></blockquote>"),
+        (
+            "Readme",
+            "<h2>Readme</h2><pre><code>a\n```\n# Install\n</code></pre><p>readme text</p>"
+            "<blockquote>",
+        ),
+    ],
+)
+async def test_code_that_ends_its_fence_early_is_no_heading(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack, section: str, content: str
+) -> None:
+    # BookStack 26.05 fences this code in three backticks, so the fence ends at its second line
+    # and "# Install" reads as a heading in the view.
+    out = await _html_section(
+        make_server,
+        fake_bookstack,
+        "<h2>Readme</h2><pre><code>a\n```\n# Install\n</code></pre><p>readme text</p>"
+        "<blockquote><h1>Install</h1><p>quoted install</p></blockquote>",
+        "## Readme\n\n```\na\n```\n# Install\n\n```\n\nreadme text\n\n"
+        "> # Install\n> \n> quoted install",
+        section,
+    )
+    assert out["content"] == content
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]

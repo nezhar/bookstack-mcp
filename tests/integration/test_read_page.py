@@ -342,3 +342,24 @@ async def test_heading_with_a_blank_first_line_still_ends_a_section(
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
     assert "setup text" in out["content"]
     assert "usage text" not in out["content"]
+
+
+async def test_code_that_may_end_its_fence_early_is_read_from_the_html(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # BookStack 26.05 fences this code in three backticks, so the fence ends at its second line
+    # and "# Install" reads as a heading in the view.
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        name="Fence",
+        html="<h2>Readme</h2><pre><code>a\n```\n# Install\n</code></pre><p>readme text</p>"
+        "<blockquote><h1>Install</h1><p>quoted install</p></blockquote>",
+    )
+    readme = await read(mcp, page_id=page["id"], section="Readme")
+    install = await read(mcp, page_id=page["id"], section="Install")
+
+    assert readme["notes"] == install["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert "readme text" in readme["content"]
+    assert "quoted install" in install["content"]
+    assert "readme text" not in install["content"]
