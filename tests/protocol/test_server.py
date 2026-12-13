@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 import pytest
@@ -637,6 +638,33 @@ async def test_a_switch_during_the_handshake_still_reaches_the_client(
     ):
         await changes.seen.wait()
         assert "search_in_book" in await tool_names(mcp)
+
+
+class RenamedConnection(Middleware):
+    """Hands the middleware after it a session without `_connection`, as an SDK that renamed
+    that attribute would."""
+
+    async def on_initialize(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
+    ) -> Any:
+        stand_in = SimpleNamespace(session=SimpleNamespace())
+        return await call_next(context.copy(fastmcp_context=stand_in))
+
+
+async def test_a_session_without_its_connection_still_completes_the_handshake(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    server.middleware.insert(0, RenamedConnection())
+    async with asyncio.timeout(5), Client(server, mode="legacy") as mcp:
+        assert "search_in_book" not in await tool_names(mcp)
+        assert announcer.clients == 0
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        assert "search_in_book" in await tool_names(mcp)  # at its next listing
 
 
 async def test_the_version_probe_stops_with_the_server(bookstack_client: BookStackClient) -> None:

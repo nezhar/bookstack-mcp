@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import mcp_types as mt
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms import Visibility
 from fastmcp.tools import Tool, ToolResult
@@ -249,8 +249,21 @@ class ToolListAnnouncer(Middleware):
         # the client. The SDK makes a session for each message; the connection lasts as
         # long as the client does.
         if self._listening and context.fastmcp_context is not None:
-            self._connections.add(context.fastmcp_context.session._connection)
+            self._note(context.fastmcp_context)
         return result
+
+    def _note(self, context: Context) -> None:
+        """Remember the client's connection. `_connection` is the SDK's own attribute: should
+        it change, the client misses the notice and sees the tools at its next listing, but
+        its handshake, already answered, does not fail."""
+        try:
+            connection = getattr(context.session, "_connection", None)
+            if connection is None:
+                logger.debug("the session has no connection to send the tool list notice on")
+                return
+            self._connections.add(connection)
+        except Exception:
+            logger.debug("could not note the client for the tool list notice", exc_info=True)
 
     async def announce(self) -> None:
         for connection in list(self._connections):
