@@ -6,6 +6,7 @@ BookStack is faked here; what BookStack returns is proven in tests/integration/t
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -24,28 +25,47 @@ OUTSIDE = 9001  # a page in book 9, outside the scope
 MISSING = 9099
 SCOPE = "book:3=read"
 FILES = {"toolsets": "files"}
+UPDATED = "2026-12-01T10:00:00.000000Z"
 
 
 class FileFakeBookStack(FakeBookStack):
-    """Adds routes answering with raw bytes labelled application/octet-stream, as exports are."""
+    """Adds routes answering with raw bytes labelled application/octet-stream, as exports are.
+
+    A callable body is called with the request, to change the library while BookStack exports.
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        self.files: dict[tuple[str, str], bytes] = {}
+        self.files: dict[tuple[str, str], bytes | Callable[[httpx2.Request], bytes]] = {}
 
-    def add_file(self, path: str, body: bytes | str) -> None:
+    def add_file(self, path: str, body: bytes | str | Callable[[httpx2.Request], bytes]) -> None:
         self.files[("GET", path)] = body.encode() if isinstance(body, str) else body
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         key = (request.method, request.url.path)
         if key in self.files:
             self.requests.append(request)
+            body = self.files[key]
             return httpx2.Response(
                 200,
-                content=self.files[key],
+                content=body(request) if callable(body) else body,
                 headers={"Content-Type": "application/octet-stream"},
             )
         return super().handler(request)
+
+    def list_pages(self, request: httpx2.Request) -> dict[str, Any]:
+        """`GET /api/pages`, from the page routes, with BookStack's `filter[...]` equality."""
+        rows = []
+        for (method, path), (status, body) in self.routes.items():
+            if method == "GET" and path.startswith("/api/pages/") and status == 200:
+                row = {k: body.get(k) for k in ("id", "book_id", "chapter_id", "updated_at")}
+                if all(
+                    str(row.get(key[7:-1])) == value
+                    for key, value in request.url.params.items()
+                    if key.startswith("filter[")
+                ):
+                    rows.append(row)
+        return {"data": rows, "total": len(rows)}
 
 
 @pytest.fixture
@@ -63,6 +83,7 @@ def page(page_id: int, book_id: int = 3, raw_html: str = "<p>Text</p>", **fields
         "markdown": "",
         "raw_html": raw_html,
         "html": raw_html,
+        "updated_at": UPDATED,
     }
     body.update(fields)
     return body
@@ -72,6 +93,7 @@ def page(page_id: int, book_id: int = 3, raw_html: str = "<p>Text</p>", **fields
 def library(fake_bookstack: FileFakeBookStack) -> FileFakeBookStack:
     """Page 1, chapter 5 and book 3 (all in book 3), page 9001 in book 9, page 9099 missing."""
     fake = fake_bookstack
+    fake.add("GET", "/api/pages", fake.list_pages)
     fake.add("GET", "/api/pages/1", page(1, name="Guide", slug="guide"))
     chapter = {"id": 5, "book_id": 3, "name": "Ch", "slug": "ch", "book_slug": "manual"}
     fake.add("GET", "/api/chapters/5", chapter)
@@ -353,7 +375,80 @@ async def test_rendered_export_without_includes_is_allowed(
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     result = await call(server, kind="page", id=1, format="html")
     assert result.structured_content["content"] == "html of /api/pages/1"
-    assert [r.url.path for r in library.requests] == ["/api/pages/1", "/api/pages/1/export/html"]
+    # After the export the page is listed again, to see that it did not change meanwhile.
+    assert [r.url.path for r in library.requests] == [
+        "/api/pages/1",
+        "/api/pages/1/export/html",
+        "/api/pages",
+    ]
+    assert library.requests[-1].url.params["filter[id]"] == "1"
+
+
+def edit_during_export(
+    fake: FileFakeBookStack, path: str, edit: Callable[[], None]
+) -> Callable[[httpx2.Request], bytes]:
+    """An export answer that first changes the library, as a concurrent edit would."""
+
+    def answer(request: httpx2.Request) -> bytes:
+        edit()
+        return PDF if path.endswith("/pdf") else f"export of {path}".encode()
+
+    fake.add_file(path, answer)
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "edit"),
+    [
+        # Someone adds an include to the page while BookStack renders it.
+        pytest.param("page", 1, "include", id="page-edited"),
+        pytest.param("chapter", 5, "include", id="chapter-page-edited"),
+        pytest.param("book", 3, "include", id="book-page-edited"),
+        # A page joins the book, or a page is moved into the chapter.
+        pytest.param("book", 3, "new-page", id="book-page-added"),
+        pytest.param("chapter", 5, "new-page", id="chapter-page-added"),
+    ],
+)
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+async def test_export_is_thrown_away_when_its_pages_change_meanwhile(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    edit: str,
+    fmt: str,
+) -> None:
+    library.add("GET", "/api/pages/10", page(10, chapter_id=5))
+    tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
+
+    def change() -> None:
+        if edit == "include":
+            later = "2026-12-01T10:00:01.000000Z"
+            library.add(
+                "GET", "/api/pages/10", page(10, raw_html=tag, chapter_id=5, updated_at=later)
+            )
+            library.add("GET", "/api/pages/1", page(1, raw_html=tag, updated_at=later))
+        else:
+            library.add("GET", "/api/pages/12", page(12, raw_html=tag, chapter_id=5))
+
+    edit_during_export(library, f"/api/{kind}s/{item_id}/export/{fmt}", change)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    message = await error(server, kind=kind, id=item_id, format=fmt)
+
+    what = "this page" if kind == "page" else f"pages in this {kind}"
+    assert message.startswith(f"Export refused: {what} changed while BookStack made the export")
+    assert message.endswith("Try again.")
+    assert "export of" not in message
+
+
+async def test_pages_without_an_update_time_are_not_trusted(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    includer("<p>Text</p>", library, updated_at=None)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: this page changed while BookStack made the export")
 
 
 async def test_markdown_export_of_a_page_or_chapter_is_not_checked(
@@ -383,10 +478,9 @@ async def test_without_a_scope_nothing_is_checked(
 async def test_chapter_export_checks_every_page_of_the_chapter(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
-    rows = [{"id": 10, "book_id": 3, "chapter_id": 5}, {"id": 11, "book_id": 3, "chapter_id": 5}]
-    library.add("GET", "/api/pages", {"data": rows, "total": 2})
-    library.add("GET", "/api/pages/10", page(10))
-    library.add("GET", "/api/pages/11", page(11, raw_html=f"<p>{{{{@{OUTSIDE}}}}}</p>"))
+    library.add("GET", "/api/pages/10", page(10, chapter_id=5))
+    tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
+    library.add("GET", "/api/pages/11", page(11, raw_html=tag, chapter_id=5))
     server = make_server(tools=[export], scope=SCOPE, **FILES)
 
     message = await error(server, kind="chapter", id=5, format="plaintext")
@@ -409,8 +503,6 @@ async def test_chapter_export_checks_every_page_of_the_chapter(
 async def test_book_export_checks_every_page_in_the_book(
     make_server: MakeServer, library: FileFakeBookStack, fmt: str, fields: dict[str, Any]
 ) -> None:
-    rows = [{"id": 20, "book_id": 3, "chapter_id": 0}, {"id": 21, "book_id": 3, **fields}]
-    library.add("GET", "/api/pages", {"data": rows, "total": 2})
     library.add("GET", "/api/pages/20", page(20))
     tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
     library.add("GET", "/api/pages/21", page(21, raw_html=tag, **fields))
@@ -427,7 +519,6 @@ async def test_book_export_checks_every_page_in_the_book(
 async def test_book_markdown_refusal_suggests_smaller_exports(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
-    library.add("GET", "/api/pages", {"data": [{"id": 20, "book_id": 3}], "total": 1})
     library.add("GET", "/api/pages/20", page(20, raw_html=f"<p>{{{{@{OUTSIDE}}}}}</p>"))
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     message = await error(server, kind="book", id=3, format="markdown")

@@ -257,6 +257,22 @@ async def test_items_outside_fail_like_missing_ones(
                 assert SECRET not in message
 
 
+async def test_rendered_exports_inside_the_scope_without_includes(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    chapter = create(admin_client, "/chapters", book_id=books.inside, name="Clean chapter")
+    page = create(admin_client, "/pages", book_id=books.inside, name="Clean", markdown="Clean.")
+    create(admin_client, "/pages", chapter_id=chapter["id"], name="Deeper", html="<p>Deep.</p>")
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        html = await out(mcp, kind="page", id=page["id"], format="html")
+        text = await out(mcp, kind="book", id=books.inside, format="plaintext")
+        pdf = await call(mcp, kind="chapter", id=chapter["id"], format="pdf")
+    # The pages are listed again after each export and must not have changed.
+    assert "Clean." in html["content"]
+    assert "Clean." in text["content"] and "Deep." in text["content"]
+    assert pdf.structured_content["mime_type"] == "application/pdf"
+
+
 async def test_include_from_outside_is_refused_in_rendered_exports(
     bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
 ) -> None:
