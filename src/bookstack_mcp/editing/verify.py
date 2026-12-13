@@ -66,10 +66,14 @@ class Removed:
 
 @dataclass(frozen=True, slots=True)
 class Added:
-    """A fragment that must occur at least ``at_least`` times in the stored text."""
+    """A fragment that must occur at least ``at_least`` times in the stored text.
+
+    With ``exact`` the raw text is searched as it is (for whitespace-only markdown changes).
+    """
 
     fragment: str
     at_least: int
+    exact: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +146,7 @@ def checks_for_edits(
     a link's ``href`` or ``<b>`` to ``<em>``) or not visible in ``before``'s normalised
     text (an attribute): those are counted on the raw text, which still shows whether
     the write stuck. A markdown edit that changes only whitespace (nesting a list item,
-    a blank line before a table) is counted exactly.
+    a blank line before a table) is counted exactly, old and new text alike.
 
     When the edits change the page, the stored text must also differ from ``before``,
     so a write that was ignored never passes, even when every fragment check would. For
@@ -151,6 +155,7 @@ def checks_for_edits(
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_not_contain: list[Removed] = []
+    must_grow: list[Added] = []
     for e in edits:
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
@@ -171,8 +176,15 @@ def checks_for_edits(
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
             must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
+        if exact:
+            # BookStack trims the ends of what it stores.
+            wanted = _overlapping(after.strip(), e.new_string)
+            if wanted > _overlapping(before, e.new_string):
+                must_grow.append(Added(e.new_string, wanted, exact=True))
     changed = after != before if field == "markdown" else not same_page(after, before)
-    return Checks(must_contain, must_not_contain, must_change=before if changed else None)
+    return Checks(
+        must_contain, must_not_contain, must_grow, must_change=before if changed else None
+    )
 
 
 def checks_for_insert(content: str, field: SourceField, before: str | None = None) -> Checks:
@@ -191,7 +203,7 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     """Run ``checks`` against the source read back after the write. Never raises."""
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
-    short = sum(1 for a in checks.must_grow if _occurrences(stored, a.fragment, field) < a.at_least)
+    short = sum(1 for a in checks.must_grow if _grown(stored, a, field) < a.at_least)
     differs = checks.must_equal is not None and not _equal(stored, checks.must_equal, field)
     failures = missing + present + short + int(differs)
     if failures == 0 and stored == checks.must_change:
@@ -213,12 +225,20 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
     return _collapse(text).count(needle)
 
 
+def _grown(text: str, added: Added, field: SourceField) -> int:
+    if added.exact:
+        return _overlapping(text, added.fragment)
+    return _occurrences(text, added.fragment, field)
+
+
 def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
     if field == "html" and (_TAG.search(fragment) or not normalise(fragment, field)):
-        haystack, needle = markup(text), markup(fragment)
-    else:
-        haystack, needle = normalise(text, field), normalise(fragment, field)
+        return _overlapping(markup(text), markup(fragment))
+    return _overlapping(normalise(text, field), normalise(fragment, field))
+
+
+def _overlapping(haystack: str, needle: str) -> int:
     if not needle:
         return 0
     count, at = 0, haystack.find(needle)

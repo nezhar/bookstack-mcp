@@ -436,3 +436,13 @@ def test_full_markdown_replacement_allows_for_extracted_images(
     sent: str, stored: str, verified: bool
 ) -> None:
     assert verify(stored, "markdown", Checks([], [], must_equal=sent)).verified is verified
+
+
+def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
+    before = "- a\n- b\n\nfoo\n"
+    edits = [Edit("- b", "  - b"), Edit("foo", "bar")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert verify(after.strip(), "markdown", checks).verified
+    # Only the second edit was stored.
+    assert not verify("- a\n- b\n\nbar", "markdown", checks).verified
