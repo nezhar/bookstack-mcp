@@ -13,7 +13,12 @@ from fastmcp import Client
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.read_page import EXPORT_DENIED_NOTE, HTML_ANCHOR_NOTE, read_page
+from bookstack_mcp.tools.read_page import (
+    EXPORT_DENIED_NOTE,
+    HTML_ANCHOR_NOTE,
+    SECTION_FROM_SOURCE_NOTE,
+    read_page,
+)
 
 from .conftest import BookStackInstance, Credentials, _expect, api
 
@@ -189,3 +194,35 @@ async def test_unknown_section_lists_headings(
     text = result.content[0].text  # type: ignore[union-attr]
     for heading in ("Setup", "Linux", "Usage"):
         assert repr(heading) in text
+
+
+async def test_html_sections_when_the_markdown_view_has_other_headings(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # BookStack's markdown view writes the quoted heading as "> ### Note", which is no
+    # heading, and drops the empty one: the view has fewer headings than the HTML.
+    html = (
+        "<h2>Install <strong>the tool</strong></h2><p>Run it.</p>"
+        "<blockquote><h3>Note</h3><p>Quoted.</p></blockquote>"
+        "<h2></h2>"
+        "<h2>Note on upgrades</h2><p>Upgrade.</p>"
+    )
+    page = create_page(admin_client, sandbox_book, name="Quoted", html=html)
+    view = await read(mcp, page_id=page["id"])
+    assert "> ### Note" in view["content"]
+
+    install = await read(mcp, page_id=page["id"], section="Install the tool")
+    note = await read(mcp, page_id=page["id"], section="Note")
+    upgrades = await read(mcp, page_id=page["id"], section="Note on upgrades")
+
+    assert install["section"] == "Install the tool"
+    assert install["content"].startswith("## Install **the tool**")
+    assert "Quoted." in install["content"]
+    assert "Upgrade." not in install["content"]
+    assert note["section"] == "Note"
+    assert note["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert note["content"].startswith("<h3")
+    assert "Quoted." in note["content"]
+    assert "Upgrade." not in note["content"]
+    assert upgrades["content"].startswith("## Note on upgrades")
+    assert upgrades["notes"] == [HTML_ANCHOR_NOTE]

@@ -16,6 +16,7 @@ from bookstack_mcp.tools.read_page import (
     EXPORT_DENIED_NOTE,
     EXPORT_TOO_LARGE_NOTE,
     HTML_ANCHOR_NOTE,
+    SECTION_FROM_SOURCE_NOTE,
     read_page,
 )
 
@@ -207,6 +208,69 @@ async def test_html_section_named_as_the_outline_lists_it(
         assert out["section"] == "Install the tool"
     out = await call(server, page_id=5, section=name)
     assert out["content"] == "## Install **the tool**\n\nRun it.\n\n"
+
+
+QUOTED_RAW_HTML = (
+    "<h2>Install <strong>the tool</strong></h2>\n<p>Run it.</p>\n"
+    "<blockquote><h3>Note</h3><p>Quoted.</p></blockquote>\n"
+    "<h2></h2>\n"
+    "<h2>Note on upgrades</h2>\n<p>Upgrade.</p>\n"
+)
+# BookStack's conversion: the quoted heading is no heading in markdown, the empty one is gone.
+QUOTED_EXPORT = (
+    "# Tool page\n\n## Install **the tool**\n\nRun it.\n\n> ### Note\n> \n> Quoted.\n\n"
+    "## Note on upgrades\n\nUpgrade.\n"
+)
+
+
+@pytest.fixture
+def quoted(fake_bookstack: TextFakeBookStack) -> TextFakeBookStack:
+    fake_bookstack.add(
+        "GET", "/api/pages/6", page(6, name="Tool page", editor="wysiwyg", raw_html=QUOTED_RAW_HTML)
+    )
+    fake_bookstack.add_text("GET", "/api/pages/6/export/markdown", QUOTED_EXPORT)
+    return fake_bookstack
+
+
+async def test_html_section_found_when_the_view_has_other_headings(
+    make_server: MakeServer, quoted: TextFakeBookStack
+) -> None:
+    server = make_server(tools=[read_page])
+    names = [h["text"] for h in (await call(server, page_id=6, format="outline"))["outline"]]
+    assert names == ["Install the tool", "Note", "", "Note on upgrades"]
+
+    install = await call(server, page_id=6, section="Install the tool")
+    assert install["section"] == "Install the tool"
+    assert (
+        install["content"] == "## Install **the tool**\n\nRun it.\n\n> ### Note\n> \n> Quoted.\n\n"
+    )
+    upgrades = await call(server, page_id=6, section="Note on upgrades")
+    assert upgrades["content"] == "## Note on upgrades\n\nUpgrade.\n"
+
+
+async def test_html_section_that_is_no_heading_in_the_view_comes_from_the_source(
+    make_server: MakeServer, quoted: TextFakeBookStack
+) -> None:
+    # "Note" is a heading of the stored HTML only: the view's "Note on upgrades" is another
+    # section, so the stored HTML of the section is returned, and the result says so.
+    out = await call(make_server(tools=[read_page]), page_id=6, section="Note")
+    assert out["section"] == "Note"
+    assert out["content"] == "<h3>Note</h3><p>Quoted.</p></blockquote>\n"
+    assert out["source_field"] == "html"
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+async def test_unknown_html_section_lists_the_outline_names(
+    make_server: MakeServer, quoted: TextFakeBookStack
+) -> None:
+    async with Client(make_server(tools=[read_page])) as mcp:
+        result = await mcp.call_tool(
+            "read_page", {"page_id": 6, "section": "Missing"}, raise_on_error=False
+        )
+    assert result.is_error
+    text = result.content[0].text  # type: ignore[union-attr]
+    assert "'Install the tool'" in text
+    assert "**" not in text
 
 
 async def test_section_of_outline(make_server: MakeServer, pages: Any) -> None:

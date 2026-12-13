@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -38,6 +40,11 @@ EXPORT_DENIED_NOTE = (
 EXPORT_TOO_LARGE_NOTE = (
     "This page is stored as HTML, and its markdown view is larger than "
     f"{MAX_EXPORT_BYTES // (1024 * 1024)} MiB: this is the stored HTML source instead."
+)
+SECTION_FROM_SOURCE_NOTE = (
+    "This page is stored as HTML, and in its markdown view this section's heading is no "
+    "heading (it sits in a quote, list, table or raw HTML there): this is the section of the "
+    "stored HTML source instead."
 )
 
 
@@ -183,8 +190,16 @@ async def read_page(
     # Only a section or an outline needs the headings; building them costs time on long pages.
     outline = build_outline(text, field) if section is not None or format == "outline" else []
     if section is not None:
-        exported = source if field != source.field else None
-        heading, section_name = _find_section(outline, section, exported)
+        if field == source.field:
+            heading = find_section(outline, section)
+            section_name = heading.text
+        else:
+            stored = build_outline(source.text, source.field)
+            wanted, heading = _view_section(stored, outline, section)
+            section_name = wanted.text
+            if heading is None:
+                text, field, heading = source.text, source.field, wanted
+                notes = [SECTION_FROM_SOURCE_NOTE]
         base = heading.offset
         text = text[base : base + heading.section_length]
 
@@ -281,27 +296,49 @@ async def markdown_view(deps: Deps, page_id: int, name: str, source: PageSource)
     return MarkdownView(strip_export_title(export, name), "markdown", [HTML_ANCHOR_NOTE])
 
 
-def _find_section(
-    outline: Sequence[Heading], section: str, exported_from: PageSource | None
-) -> tuple[Heading, str]:
-    """The heading for ``section`` in ``outline``, and the heading text to report.
+def _view_section(
+    stored: Sequence[Heading], view: Sequence[Heading], section: str
+) -> tuple[Heading, Heading | None]:
+    """For an HTML page read as its markdown view: the heading ``section`` names, and the
+    view's heading at the same place, or ``None`` when the view has no heading there.
 
-    For an HTML page read through its markdown export, ``section`` is matched against the
-    stored HTML's headings, as format="outline" lists them ("Install the tool", not the
-    export's "Install **the tool**"), and the export's heading at the same position is used.
+    ``section`` is matched against the stored HTML's headings, as format="outline" lists
+    them ("Install the tool", not the view's "Install **the tool**"). The view can have other
+    headings than the HTML: an empty heading is left out, and one in a quote, list item,
+    table cell or raw HTML is no heading there. So the two outlines are matched in order on
+    their level and text, without markdown markup, and a heading of the HTML without a
+    match has no place in the view. A name found only in the view (as it writes it) is used
+    there; a name found in neither raises ``SectionNotFound`` with the HTML's headings.
     """
-    if exported_from is not None:
-        stored = build_outline(exported_from.text, exported_from.field)
+    try:
+        wanted = find_section(stored, section)
+    except SectionNotFound:
         try:
-            wanted = find_section(stored, section)
+            heading = find_section(view, section)
         except SectionNotFound:
-            pass
-        else:
-            if len(stored) == len(outline):
-                index = next(i for i, h in enumerate(stored) if h is wanted)
-                return outline[index], wanted.text
-    heading = find_section(outline, section)
-    return heading, heading.text
+            raise SectionNotFound(section, [h.text for h in stored]) from None
+        return heading, heading
+    index = next(i for i, h in enumerate(stored) if h is wanted)
+    return wanted, _matching_headings(stored, view).get(index)
+
+
+_VIEW_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_VIEW_MARKUP = re.compile(r"[\\*_`~]")
+
+
+def _heading_key(heading: Heading) -> tuple[int, str]:
+    """A heading's level and text, compared without markdown links, emphasis, code marks,
+    escapes, case or extra spaces, so an HTML heading and its markdown agree."""
+    text = _VIEW_MARKUP.sub("", _VIEW_LINK.sub(r"\1", heading.text))
+    return heading.level, " ".join(text.split()).casefold()
+
+
+def _matching_headings(stored: Sequence[Heading], view: Sequence[Heading]) -> dict[int, Heading]:
+    """For each index into ``stored``, the heading of ``view`` it matches, in order."""
+    matcher = SequenceMatcher(
+        None, [_heading_key(h) for h in stored], [_heading_key(h) for h in view], autojunk=False
+    )
+    return {i + k: view[j + k] for i, j, size in matcher.get_matching_blocks() for k in range(size)}
 
 
 def _outline_out(outline: Sequence[Heading], within: Heading | None) -> list[OutlineHeading]:
