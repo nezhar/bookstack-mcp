@@ -39,7 +39,8 @@ _MD_SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _MD_NOT_PARAGRAPH = re.compile(r"^(?: {4}|\t| {0,3}(?:[-*+>|]|\d{1,9}[.)])(?:[ \t]|$))")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
-_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# A fence: a backtick fence's info string may not hold a backtick ("```a`b" is a code span).
+_MD_FENCE = re.compile(r"^ {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 # CommonMark's raw HTML blocks: what opens one, and what closes it (None: a blank line).
 # Their lines are HTML, never headings. Only blocks at the start of a line count: one indented
 # inside a list item ends with the item, which this line-based parser does not track, so it is
@@ -188,7 +189,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 html_block = None
         elif fence is None:
             if fence_match:
-                fence = fence_match.group(1)
+                fence = fence_match.group(1) or fence_match.group(2)
             elif opened := _html_block_start(stripped):
                 closes = opened[0]
                 if closes is None or not closes.search(stripped):
@@ -202,9 +203,10 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 paragraph = (stripped, offset)
         elif (
             fence_match
-            and fence_match.group(1)[0] == fence[0]
-            and len(fence_match.group(1)) >= len(fence)
-            and not stripped[fence_match.end() :].strip()
+            and (closing := fence_match.group(1) or fence_match.group(2))[0] == fence[0]
+            and len(closing) >= len(fence)
+            # Only spaces and tabs may follow a closing fence, not a no-break space.
+            and not stripped[fence_match.end() :].strip(" \t")
         ):
             fence = None
         offset += len(line)

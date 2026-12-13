@@ -71,6 +71,17 @@ def test_fence_with_trailing_text_does_not_close() -> None:
     assert [h.text for h in build_outline(text, "markdown")] == ["Out"]
 
 
+def test_backtick_in_a_backtick_fences_info_string_opens_no_fence() -> None:
+    # CommonMark: "```a`b" is a paragraph with a code span, not a fence.
+    text = "```a`b\n# H\n~~~a`b\n# Code\n~~~\n# After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["H", "After"]
+
+
+def test_no_break_space_after_a_closing_fence_does_not_close_it() -> None:
+    text = "```\ncode\n```\u00a0\n# Inside\n```\n# After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["After"]
+
+
 def test_markdown_headings_inside_comment_blocks_are_ignored() -> None:
     text = "<!--\n## Setup\n-->\n## Setup\nBody\n<!-- # one line -->\n# End\n"
     outline = build_outline(text, "markdown")
