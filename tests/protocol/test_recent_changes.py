@@ -73,6 +73,27 @@ async def test_defaults_to_seven_days(
     assert abs(sent - expected) < timedelta(minutes=1)
 
 
+async def test_early_and_late_since_are_sent_whole(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # MySQL reads a year of one or two digits as 19xx or 20xx, so years are padded to four;
+    # a time with an offset past year 1 or 9999 is clamped instead of failing.
+    fake_bookstack.add("GET", "/api/pages", {"data": [], "total": 0})
+    cases = [
+        ("0999-05-06", "0999-05-06 00:00:00", "0999-05-06T00:00:00Z"),
+        ("0001-01-01T00:00:00+05:00", "0001-01-01 00:00:00", "0001-01-01T00:00:00Z"),
+        ("9999-12-31T23:00:00-05:00", "9999-12-31 23:59:59", "9999-12-31T23:59:59Z"),
+    ]
+    async with Client(make_server(tools=[recent_changes])) as mcp:
+        for since, sent, reported in cases:
+            fake_bookstack.requests.clear()
+            result = await mcp.call_tool("recent_changes", {"since": since})
+            params = dict(fake_bookstack.requests[0].url.params)
+            assert params["filter[updated_at:gte]"] == sent, since
+            assert result.structured_content is not None
+            assert result.structured_content["since"] == reported, since
+
+
 async def test_bad_since_is_a_tool_error(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
