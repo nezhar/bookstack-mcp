@@ -15,6 +15,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from os import PathLike
+from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Protocol, Self
 
@@ -148,8 +149,12 @@ def list_params(
 
 
 def _ssl_verify(verify: bool | str | PathLike[str] | ssl.SSLContext) -> bool | ssl.SSLContext:
+    """A path is a PEM file of CA certificates, or a directory of them named by subject hash
+    (as ``openssl rehash`` names them), which OpenSSL reads as ``capath``."""
     if isinstance(verify, bool | ssl.SSLContext):
         return verify
+    if Path(verify).is_dir():
+        return ssl.create_default_context(capath=str(verify))
     return ssl.create_default_context(cafile=str(verify))
 
 
