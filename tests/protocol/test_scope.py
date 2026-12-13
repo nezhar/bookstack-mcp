@@ -228,6 +228,68 @@ async def test_recent_changes_keeps_only_pages_in_scope(
     assert first["total"] == second["total"] == 3
 
 
+def long_list(in_scope_from: int) -> Any:
+    """A list of 6000 rows, 500 per request, in book 9 up to row `in_scope_from`, then book 1."""
+
+    def answer(request: httpx2.Request) -> dict[str, Any]:
+        offset, count = int(request.url.params["offset"]), int(request.url.params["count"])
+        rows = [
+            {
+                "id": n + 1,
+                "name": f"R{n}",
+                "book_id": 1 if n >= in_scope_from else 9,
+                "updated_at": "2026-10-01 10:00:00",
+            }
+            for n in range(offset, min(offset + count, 6000))
+        ]
+        return {"data": rows, "total": 6000}
+
+    return answer
+
+
+async def test_browse_says_when_the_list_was_too_long_to_check(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/shelves", {"data": [], "total": 0})
+    library.add("GET", "/api/books", long_list(0))
+    # Book 5600 is in the scope, but past the 5000 books read.
+    server = make_server(tools=[browse], scope="book:5600=read")
+
+    out = await call(server, "browse")
+
+    assert (out["books"]["items"], out["books"]["total"]) == ([], 0)
+    assert out["notes"] == [
+        "BookStack lists 6000 books, but only the first 5000 by name were checked against "
+        "BOOKSTACK_MCP_SCOPE; books in the scope after those are not listed, and the total "
+        "counts only those found. Narrow the list with name_contains."
+    ]
+
+
+async def test_browse_has_no_note_when_the_list_was_read_to_its_end(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/shelves", {"data": [], "total": 0})
+    library.add("GET", "/api/books", {"data": [{"id": 1, "name": "B1"}], "total": 1})
+    server = make_server(tools=[browse], scope=SCOPE)
+    assert (await call(server, "browse"))["notes"] == []
+
+
+async def test_recent_changes_says_when_there_were_too_many_to_check(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/pages", long_list(5500))
+    server = make_server(tools=[recent_changes], scope=SCOPE)
+
+    out = await call(server, "recent_changes")
+
+    assert (out["pages"], out["total"]) == ([], 0)
+    assert out["notes"] == [
+        "BookStack lists 6000 pages changed since then, but only the 5000 newest were checked "
+        "against BOOKSTACK_MCP_SCOPE; older changes in the scope are not listed, and the total "
+        "counts only those found. Use a later since, or book_id for one book in the scope."
+    ]
+
+
 async def test_recent_changes_in_a_book_outside_is_empty(
     make_server: MakeServer, library: FakeBookStack
 ) -> None:
@@ -296,6 +358,81 @@ async def test_search_stops_after_the_request_limit(
     assert [r["id"] for r in out["results"]] == [1099, 2099, 3099, 4099, 5099]
     assert (out["has_more"], out["total"]) == (False, 5)
     assert len([r for r in library.requests if r.url.path == "/api/search"]) == 5
+    # BookStack has 100 results past the 500 read: the answer says they were not checked.
+    assert out["notes"] == [
+        "BookStack found 600 results, but only its first 500 were checked against "
+        "BOOKSTACK_MCP_SCOPE; results in the scope among the other 100 are not shown. "
+        "Narrow the search: add words or a filter such as {type:page} or [tag], or search "
+        "one book in the scope with book_id."
+    ]
+
+
+@pytest.mark.parametrize(("version", "book_hint"), [("v26.09.2", True), ("v26.05.5", False)])
+async def test_search_note_suggests_book_id_only_where_it_works(
+    make_server: MakeServer, library: FakeBookStack, version: str, book_hint: bool
+) -> None:
+    library.add("GET", "/api/search", search_answer)
+    server = make_server(tools=[search], scope=SCOPE, version=version)
+    [note] = (await call(server, "search", query="salaries"))["notes"]
+    assert ("book_id" in note) is book_hint
+
+
+async def test_search_reading_to_the_end_has_no_note(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/search", search_answer)
+    server = make_server(tools=[search], scope=SCOPE)
+    out = await call(server, "search", query="salaries", count=2)
+    assert (out["has_more"], out["notes"]) == (True, [])
+
+
+def book_hits(request: httpx2.Request) -> dict[str, Any]:
+    """1000 results in book 1, paged as BookStack pages them."""
+    page_no, count = int(request.url.params["page"]), int(request.url.params["count"])
+    first = (page_no - 1) * count
+    found = [
+        {"type": "page", "id": n, "name": f"P{n}", "book_id": 1}
+        for n in range(first, min(first + count, 1000))
+    ]
+    return {"data": found, "total": 1000}
+
+
+async def test_search_in_a_book_inside_uses_bookstack_paging(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/search/book/1", book_hits)
+    server = make_server(tools=[search], scope=SCOPE)
+
+    out = await call(server, "search", query="x", book_id=1, page=30, count=20)
+
+    assert [r["id"] for r in out["results"]] == list(range(580, 600))
+    assert (out["count"], out["total"], out["has_more"], out["notes"]) == (20, 1000, True, [])
+    [request] = [r for r in library.requests if r.url.path.startswith("/api/search")]
+    assert dict(request.url.params) == {"query": "x", "page": "30", "count": "20"}
+
+
+async def test_search_in_a_chapter_inside_uses_bookstack_paging(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/search/chapter/11", book_hits)
+    server = make_server(tools=[search], scope=SCOPE)
+
+    out = await call(server, "search", query="x", chapter_id=11, page=50, count=20)
+
+    assert [r["id"] for r in out["results"]] == list(range(980, 1000))
+    assert (out["count"], out["total"], out["has_more"]) == (20, 1000, False)
+    [request] = [r for r in library.requests if r.url.path.startswith("/api/search")]
+    assert dict(request.url.params) == {"query": "x", "page": "50", "count": "20"}
+
+
+@pytest.mark.parametrize("chapter_id", [91, 99])
+async def test_search_in_a_chapter_outside_or_missing_is_empty(
+    make_server: MakeServer, library: FakeBookStack, chapter_id: int
+) -> None:
+    server = make_server(tools=[search], scope=SCOPE)
+    out = await call(server, "search", query="x", chapter_id=chapter_id)
+    assert (out["results"], out["total"], out["has_more"]) == ([], 0, False)
+    assert not [r for r in library.requests if r.url.path.startswith("/api/search")]
 
 
 async def test_search_second_page_of_the_scope(

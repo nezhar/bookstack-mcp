@@ -133,7 +133,7 @@ What a client of the server sees:
 - Editing a page needs `write` on the page's book, creating one needs `write` on the book or on the chapter's book, and moving one needs `write` on both books. A write to a `read` book fails before anything is written, with an error saying that the book is read-only for this server.
 - Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
 - Page includes (`{{@<page id>}}`) stay as written: `read_page` returns the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
-- `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them.
+- `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them. When there is more than that, a note in the answer says what was left unchecked and how to narrow the request. A search with `book_id` or `chapter_id` inside the scope pages through BookStack's results as without a scope.
 
 The scope is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.
 

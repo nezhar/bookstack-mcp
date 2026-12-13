@@ -91,10 +91,16 @@ class ShelfStatus:
 
 @dataclass(frozen=True)
 class ScanResult:
-    """The rows `Scope.scan_list` kept, and whether it read the list to its end."""
+    """The rows `Scope.scan_list` kept, and whether it read the list to its end.
+
+    When it did not, tell the caller with a note: `read` rows of BookStack's `total` were
+    checked, and rows in the scope after those are missing.
+    """
 
     rows: list[dict[str, Any]]
     complete: bool
+    read: int = 0
+    total: int = 0
 
 
 def _id(value: object) -> int | None:
@@ -328,20 +334,21 @@ class Scope:
         """Read the list endpoint `path` 500 rows at a time and keep the rows `keep` accepts.
 
         For lists BookStack cannot filter by book: the tool filters, then pages the kept rows
-        itself. Stops at the end of the list or after `SCAN_MAX_REQUESTS` requests.
+        itself. Stops at the end of the list or after `SCAN_MAX_REQUESTS` requests; then
+        `complete` is false, and the tool must say in a note what was left unchecked.
         """
         rows: list[dict[str, Any]] = []
-        offset = 0
+        read = 0
         for _ in range(SCAN_MAX_REQUESTS):
             page = await self._client.list_page(
-                path, count=MAX_COUNT, offset=offset, sort=sort, filters=filters
+                path, count=MAX_COUNT, offset=read, sort=sort, filters=filters
             )
             rows += [row for row in page.data if keep(row)]
-            offset += MAX_COUNT
-            if len(page.data) < MAX_COUNT or offset >= page.total:
-                return ScanResult(rows, complete=True)
+            read += len(page.data)
+            if len(page.data) < MAX_COUNT or read >= page.total:
+                return ScanResult(rows, complete=True, read=read, total=max(page.total, read))
         logger.warning(
             "stopped reading a list for BOOKSTACK_MCP_SCOPE; later items are left out",
-            extra={"path": path, "count": offset},
+            extra={"path": path, "count": read},
         )
-        return ScanResult(rows, complete=False)
+        return ScanResult(rows, complete=False, read=read, total=page.total)

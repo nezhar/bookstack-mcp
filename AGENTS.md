@@ -123,7 +123,11 @@ async def rename_page(
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
-    Where a missing id gives an empty list in BookStack, an id outside the scope does too.
+    When a bound cuts the reading short (`ScanResult.complete` is false), say so in the
+    answer's `notes`: how much was checked and how to narrow the request; never let a cut
+    list look complete. Where every row is in the scope by construction (a search inside a
+    book in the scope), skip the filtering and keep BookStack's own paging. Where a missing
+    id gives an empty list in BookStack, an id outside the scope does too.
   - Never return rendered content while a scope is set: the page's `html` field and the
     HTML, PDF and plain-text exports have page includes (`{{@id}}`, `{{@id#section}}`)
     resolved by BookStack as the API user, pages outside the scope included (up to three
@@ -188,7 +192,7 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 - File uploads that update something go as multipart `POST` with the field `_method=PUT`, because PHP ignores form bodies on PUT.
 - Page content: if `markdown` is non-empty the page is stored as markdown, so patch and write `markdown`. Otherwise patch `raw_html` and write `html`. Never write back the rendered `html`, which has page includes expanded.
 - Page includes are resolved, as the API user, in the page's `html` field and in the HTML, PDF and plain-text exports. The markdown export does not resolve them: it returns the stored markdown, or BookStack's conversion of the stored HTML. Search previews come from the page's plain text, which leaves includes out.
-- An item that is missing or not visible gives a 404 whose message is `Page not found.` or `Shelf not found.` for pages and shelves, and `The requested resource could not be found.` for books and chapters (Eloquent's `ModelNotFoundException`). A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead.
+- An item that is missing or not visible gives a 404 whose message is `Page not found.` or `Shelf not found.` for pages and shelves, and `The requested resource could not be found.` for books and chapters (Eloquent's `ModelNotFoundException`). A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead. A search inside a book (26.09+) returns only that book's pages and chapters, one inside a chapter only its pages (`SearchRunner::searchBook`, `searchChapter`).
 - A page's `editor` field only changes when the API user's role has the `editor-change` permission.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.
 - The default API rate limit is 180 requests per minute per user (`API_REQUESTS_PER_MIN`).

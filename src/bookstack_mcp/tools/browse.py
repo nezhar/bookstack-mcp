@@ -77,6 +77,8 @@ class BrowseResult(BaseModel):
     """The chapter's pages in BookStack's order (chapter level)."""
     next: str
     """How to go deeper or page on."""
+    notes: list[str] = Field(default_factory=list)
+    """Things worth telling the user."""
 
 
 def escape_like(term: str) -> str:
@@ -124,28 +126,40 @@ def _content_node(links: Links, raw: dict[str, Any], book_slug: str) -> ContentN
 
 async def _scoped_list(
     deps: Deps, path: str, ids: frozenset[int], offset: int, count: int, filters: Any
-) -> ListPage:
-    """One page of `path` (sorted by name) with only the rows whose id is in `ids`."""
+) -> tuple[ListPage, list[str]]:
+    """One page of `path` (sorted by name) with only the rows whose id is in `ids`, and a
+    note when the list was too long to check to its end."""
     if not ids:
-        return ListPage([], 0)
+        return ListPage([], 0), []
     found = await deps.scope.scan_list(
         path,
         keep=lambda row: isinstance(row.get("id"), int) and row["id"] in ids,
         sort="name",
         filters=filters,
     )
-    return ListPage(found.rows[offset : offset + count], len(found.rows))
+    notes: list[str] = []
+    if not found.complete:
+        what = path.strip("/")
+        notes.append(
+            f"BookStack lists {found.total} {what}, but only the first {found.read} by name "
+            f"were checked against BOOKSTACK_MCP_SCOPE; {what} in the scope after those are "
+            "not listed, and the total counts only those found. Narrow the list with "
+            "name_contains."
+        )
+    return ListPage(found.rows[offset : offset + count], len(found.rows)), notes
 
 
 async def _library(deps: Deps, name_contains: str | None, offset: int, count: int) -> BrowseResult:
     filters = {"name:like": f"%{escape_like(name_contains)}%"} if name_contains else None
+    notes: list[str] = []
     if deps.scope.active:
         # BookStack cannot filter a list by a set of ids: read the lists and keep the scope.
         readable = await deps.scope.readable_books()
-        shelves, books = await asyncio.gather(
+        (shelves, shelf_notes), (books, book_notes) = await asyncio.gather(
             _scoped_list(deps, "/shelves", deps.scope.shelf_ids, offset, count, filters),
             _scoped_list(deps, "/books", readable, offset, count, filters),
         )
+        notes = shelf_notes + book_notes
     else:
         shelves, books = await asyncio.gather(
             deps.client.list_page(
@@ -179,6 +193,7 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
             total=books.total,
         ),
         next=" ".join(next_steps),
+        notes=notes,
     )
 
 
