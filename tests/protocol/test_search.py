@@ -45,6 +45,18 @@ async def test_search_is_read_only_core(make_server: MakeServer) -> None:
     assert "deps" not in listed.input_schema["properties"]
 
 
+async def test_description_names_bookstack_query_limits(make_server: MakeServer) -> None:
+    async with Client(make_server(tools=[search])) as mcp:
+        [listed] = await mcp.list_tools()
+    description = " ".join((listed.description or "").split())
+    # A word with one of BookStack's index delimiters in it becomes a required exact match
+    # (SearchOptions::parseStandardTermString), and SearchOptions::limitOptions keeps the
+    # first 10 words, 4 exact matches, 8 tags and 10 filters for a logged-in user.
+    assert "don't" in description
+    assert ", ! ? : ; ( ) < > ` ' « »" in description
+    assert "at most 10 words, 4 phrases, 8 tags and 10 filters" in description
+
+
 async def test_unscoped_search(make_server: MakeServer, fake_bookstack: FakeBookStack) -> None:
     fake_bookstack.add("GET", "/api/search", {"data": [PAGE_HIT, BOOK_HIT], "total": 5})
     async with Client(make_server(tools=[search])) as mcp:

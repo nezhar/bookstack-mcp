@@ -108,6 +108,24 @@ async def test_like_tag_operator_needs_no_spaces(
     assert spaced["results"] == []
 
 
+async def test_punctuated_word_must_appear(bookstack: BookStackInstance, corpus: Corpus) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        either = await _search(mcp, query=f"{corpus.word} nosuchword")
+        punctuated = await _search(mcp, query=f"{corpus.word} no:such")
+    assert {corpus.draft_id, corpus.plain_id} <= {r["id"] for r in either["results"]}
+    assert punctuated["results"] == []
+
+
+async def test_phrases_past_the_fourth_are_ignored(
+    bookstack: BookStackInstance, corpus: Corpus
+) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        three = await _search(mcp, query=f'"{corpus.word}" "draft" "nosuchphrase"')
+        five = await _search(mcp, query=f'"{corpus.word}" "draft" "page" "The" "nosuchphrase"')
+    assert three["results"] == []
+    assert [r["id"] for r in five["results"]] == [corpus.draft_id]
+
+
 async def test_type_filter_and_word(bookstack: BookStackInstance, corpus: Corpus) -> None:
     async with _mcp(bookstack, bookstack.admin) as mcp:
         # Plain words are OR'ed in BookStack and can't be negated; a phrase can.

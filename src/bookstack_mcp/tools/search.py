@@ -120,6 +120,8 @@ async def search(
 
     Query syntax:
     - Plain words match any of them (OR), best matches first; they cannot be excluded.
+      A word containing any of , ! ? : ; ( ) < > ` ' « » (such as don't or key:value)
+      counts as an exact phrase instead, so it must appear.
     - "exact phrase" must appear in the name or content; -"phrase" excludes it.
     - Tags: [name] or [name=value], with operators =, !=, <, >, <=, >= and like
       (% is the wildcard), e.g. [status=draft] or [reviewlike2026%]. No spaces around
@@ -130,6 +132,8 @@ async def search(
       {updated_before:2026-01-01}, {is_template}, {is_restricted}, {viewed_by_me},
       {not_viewed_by_me}, {sort_by:last_commented}; -{filter} negates one.
     - Phrases, tags and filters must all match.
+    - BookStack uses at most 10 words, 4 phrases, 8 tags and 10 filters of a query and
+      silently ignores the rest.
     - BookStack silently drops an unknown {filter}, so the query then matches more than
       intended. The shelf type is bookshelf, not shelf.
 
