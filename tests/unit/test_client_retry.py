@@ -368,18 +368,31 @@ async def test_upload_503_is_not_retried() -> None:
 # Rate limiter.
 
 
-async def test_bucket_allows_burst_of_10_then_150_per_minute() -> None:
+async def test_bucket_allows_burst_of_10_then_one_every_0_4_s() -> None:
     fake = FakeTime()
     bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
-    start = fake.now
     for _ in range(10):
         assert await bucket.acquire() == 0
     assert fake.sleeps == []
-    for _ in range(150):
+    for _ in range(140):
         await bucket.acquire()
-    # 150 more after the burst take one minute: one token every 0.4 s.
-    assert fake.now - start == pytest.approx(60.0)
     assert all(s == pytest.approx(0.4) for s in fake.sleeps)
+
+
+async def test_bucket_never_sends_more_than_the_rate_in_any_minute() -> None:
+    # After an idle spell the burst of 10 goes at once; the bucket alone would then let 150
+    # more through within the same minute (160 in all, past BookStack's limit when the
+    # setting matches it). The rate is a hard cap: at most 150 in any 60 s.
+    fake = FakeTime()
+    bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
+    sent: list[float] = []
+    for _ in range(400):
+        await bucket.acquire()
+        sent.append(fake.now)
+    assert sent[:10] == [sent[0]] * 10
+    assert all(later - earlier >= 60.0 for earlier, later in zip(sent, sent[150:], strict=False))
+    # The cap costs no throughput: 400 requests take as long as 400 at 150 per minute.
+    assert sent[-1] - sent[0] < 160.0
 
 
 async def test_bucket_refills_continuously_up_to_burst() -> None:
@@ -440,13 +453,13 @@ async def test_retries_take_tokens_too() -> None:
 async def test_waiting_for_a_retry_token_counts_against_the_budget() -> None:
     fake = FakeTime()
     script = Script(*[OK] * 9, status(503))
-    async with make_client(script, fake, requests_per_minute=1) as client:
+    async with make_client(script, fake, requests_per_minute=10) as client:
         for _ in range(9):
-            await client.get_json("/pages/1")  # 9 of the 10 burst tokens
+            await client.get_json("/pages/1")  # 9 of the minute's 10 requests
         with pytest.raises(BookStackServerError):
-            await client.get_json("/pages/2")  # 503 with the last token
-    # The retry's token would take about a minute, past the 30 s budget: the 503 surfaces
-    # after the 0.5 s backoff instead of attempts a minute apart.
+            await client.get_json("/pages/2")  # 503 with the 10th
+    # The retry's token would come a minute after the first request, past the 30 s budget:
+    # the 503 surfaces after the 0.5 s backoff instead of attempts a minute apart.
     assert fake.sleeps == [0.5]
     assert len(script.requests) == 10
 

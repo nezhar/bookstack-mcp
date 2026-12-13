@@ -169,8 +169,9 @@ class BookStackClient:
     ``/api`` (``"/pages/12"``). Use as ``async with BookStackClient(...) as client`` or call
     ``aclose()``.
 
-    ``requests_per_minute`` sets the client-side rate limit (burst 10); ``retry`` the retry
-    policy. ``clock`` and ``sleep`` drive both and exist so tests need not wait for real.
+    ``requests_per_minute`` caps the requests in any 60 s (up to 10 may go at once);
+    ``retry`` sets the retry policy. ``clock`` and ``sleep`` drive both and exist so tests
+    need not wait for real.
     """
 
     def __init__(
