@@ -637,3 +637,45 @@ async def test_a_switch_during_the_handshake_still_reaches_the_client(
     ):
         await changes.seen.wait()
         assert "search_in_book" in await tool_names(mcp)
+
+
+async def test_the_version_probe_stops_with_the_server(bookstack_client: BookStackClient) -> None:
+    stopped = asyncio.Event()
+
+    async def never() -> SystemInfo | None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        return None
+
+    settings = make_settings()
+    server = build_server(
+        settings, bookstack_client, fallback_system(settings), tools=ALL, late_system=never
+    )
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with asyncio.timeout(5):
+        async with Client(server, mode="legacy") as mcp:
+            await mcp.list_tools()
+        await stopped.wait()
+    assert not announcer.listening
+    assert not [t for t in asyncio.all_tasks() if "_learn_version" in repr(t.get_coro())]
+
+
+async def test_a_failing_version_probe_is_logged_with_its_traceback(
+    bookstack_client: BookStackClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    late = EndingVersion("fails")
+    late.answer.set()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    async with asyncio.timeout(5), Client(server, mode="legacy") as mcp:
+        await until(lambda: any(r.levelname == "ERROR" for r in caplog.records))
+        version = (await mcp.call_tool("bookstack_version", {})).data
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage() == "could not switch to the BookStack version read after startup"
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)
+    assert record.exc_info[2] is not None  # the traceback
+    assert version == "v26.05.0"
