@@ -14,7 +14,13 @@ from fastmcp.exceptions import McpError
 
 from bookstack_mcp import __version__
 from bookstack_mcp.tools import discover_tools
-from bookstack_mcp.tools.read_page import EXPORT_DENIED_NOTE, HTML_ANCHOR_NOTE, read_page
+from bookstack_mcp.tools import read_page as read_page_module
+from bookstack_mcp.tools.read_page import (
+    EXPORT_DENIED_NOTE,
+    EXPORT_TOO_LARGE_NOTE,
+    HTML_ANCHOR_NOTE,
+    read_page,
+)
 
 from .conftest import MakeServer
 from .test_read_page import TextFakeBookStack
@@ -231,6 +237,18 @@ async def test_html_page_without_export_permission_gives_the_source(
     text = await read(make_server(tools=[]), "bookstack://page/12")
     assert text.startswith("# Page 12\n\n<p>Hi</p>\n\n---\n\n")
     assert text.endswith(f"\n\n{EXPORT_DENIED_NOTE}\n")
+
+
+async def test_html_page_with_a_too_large_export_gives_the_source(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export = "# Page 12\n\nHi\n"
+    monkeypatch.setattr(read_page_module, "MAX_EXPORT_BYTES", len(export.encode()) - 1)
+    fake_bookstack.add("GET", "/api/pages/12", page(12, markdown="", raw_html="<p>Hi</p>"))
+    fake_bookstack.add_text("GET", "/api/pages/12/export/markdown", export)
+    text = await read(make_server(tools=[]), "bookstack://page/12")
+    assert text.startswith("# Page 12\n\n<p>Hi</p>\n\n---\n\n")
+    assert text.endswith(f"\n\n{EXPORT_TOO_LARGE_NOTE}\n")
 
 
 async def test_page_outside_the_scope_fails_like_a_missing_page(
