@@ -114,6 +114,68 @@ def test_invalid_setting_stops_startup_without_its_value(monkeypatch: pytest.Mon
     assert "4243" not in message and "everything" not in message
 
 
+BLANK_REFUSED = (
+    "invalid configuration: BOOKSTACK_MCP_SCOPE: must list at least one entry of the form "
+    "shelf:<id>=read|write or book:<id>=read|write; for no limit (everything the API token's "
+    "user can reach), unset the variable instead of leaving it empty"
+)
+
+
+def refused() -> str:
+    with pytest.raises(ConfigError) as info:
+        Settings.load()
+    return str(info.value)
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+def test_blank_setting_stops_startup(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    # As `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file gives it with VAR unset.
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", blank)
+    assert refused() == BLANK_REFUSED
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize(
+    "line", ["BOOKSTACK_MCP_SCOPE=", 'BOOKSTACK_MCP_SCOPE=""', "bookstack_mcp_scope= "]
+)
+def test_blank_setting_in_the_env_file_stops_startup(tmp_path: Path, line: str) -> None:
+    (tmp_path / ".env").write_text(f"{line}\n", encoding="utf-8")
+    assert refused() == BLANK_REFUSED
+
+
+@pytest.mark.usefixtures("env")
+def test_blank_setting_in_the_environment_is_not_filled_from_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "")
+    assert refused() == BLANK_REFUSED
+
+
+@pytest.mark.usefixtures("env")
+def test_setting_in_the_environment_wins_over_a_blank_one_in_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=read")
+    assert Settings.load().scope == (entry("book", 1, "read"),)
+
+
+@pytest.mark.usefixtures("env")
+def test_blank_env_file_setting_is_ignored_when_the_file_is_skipped(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=\n", encoding="utf-8")
+    assert Settings.load(env_file=None).scope is None
+
+
+@pytest.mark.usefixtures("env")
+def test_other_blank_settings_still_mean_their_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_READ_ONLY", "")
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=read")
+    settings = Settings.load()
+    assert (settings.read_only, settings.scope) == (False, (entry("book", 1, "read"),))
+
+
 # -- resolution ------------------------------------------------------------------------
 
 

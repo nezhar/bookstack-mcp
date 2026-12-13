@@ -35,6 +35,7 @@ class RecentChanges(BaseModel):
     pages: list[ChangedPage]
     total: int = Field(description="Matching pages across all pages of results.")
     offset: int
+    notes: list[str] = Field(default_factory=list, description="Things worth telling the user.")
 
 
 def parse_since(since: str | None, now: datetime | None = None) -> datetime:
@@ -88,8 +89,9 @@ async def recent_changes(
         "draft": False,
         "book_id": book_id,
     }
+    notes: list[str] = []
     if deps.scope.active and book_id is None:
-        result = await _scoped_pages(deps, filters, count, offset)
+        result, notes = await _scoped_pages(deps, filters, count, offset)
     elif book_id is not None and not await deps.scope.can_read(book_id):
         result = ListPage([], 0)  # what BookStack lists for a book that does not exist
     else:
@@ -114,20 +116,30 @@ async def recent_changes(
         pages=pages,
         total=result.total,
         offset=offset,
+        notes=notes,
     )
 
 
 async def _scoped_pages(
     deps: Deps, filters: dict[str, ParamValue], count: int, offset: int
-) -> ListPage:
-    """The pages matching `filters` in books inside the scope, newest first, paged here."""
+) -> tuple[ListPage, list[str]]:
+    """The pages matching `filters` in books inside the scope, newest first, paged here,
+    and a note when there were too many changes to check them all."""
     readable = await deps.scope.readable_books()
     if not readable:
-        return ListPage([], 0)
+        return ListPage([], 0), []
     found = await deps.scope.scan_list(
         "/pages",
         keep=lambda row: row.get("book_id") in readable,
         sort="-updated_at",
         filters=filters,
     )
-    return ListPage(found.rows[offset : offset + count], len(found.rows))
+    notes: list[str] = []
+    if not found.complete:
+        notes.append(
+            f"More than {found.read} pages changed since then; only the {found.read} newest "
+            "were checked against BOOKSTACK_MCP_SCOPE, so older changes in the scope are not "
+            "listed, and the total counts only those found. Use a later since, or book_id "
+            "for one book in the scope."
+        )
+    return ListPage(found.rows[offset : offset + count], len(found.rows)), notes

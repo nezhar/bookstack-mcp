@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client import BookStackNotFound
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -17,6 +18,8 @@ SCOPED_PAGE_SIZE = 100
 """BookStack's largest search page, used to read results for filtering by the scope."""
 SCOPED_MAX_REQUESTS = 5
 """Most search requests one call sends to fill a page while the scope drops results."""
+SCOPED_MAX_HITS = SCOPED_PAGE_SIZE * SCOPED_MAX_REQUESTS
+"""How many of BookStack's results one call checks against the scope, at most."""
 
 _TAG = re.compile(r"<[^>]*>")
 _SPACE = re.compile(r"\s+")
@@ -46,11 +49,21 @@ class SearchResult(BaseModel):
 
 
 class SearchResults(BaseModel):
-    total: int
+    total: int = Field(
+        description="Matching results. With BOOKSTACK_MCP_SCOPE set and no book_id or "
+        "chapter_id, the results in the scope found so far: a lower bound while has_more is "
+        "true or a note says results were not checked."
+    )
     page: int
     count: int
     has_more: bool
     results: list[SearchResult]
+    notes: list[str] = Field(default_factory=list, description="Things worth telling the user.")
+
+
+def _no_results(page: int) -> SearchResults:
+    """What BookStack answers for a search in a book or chapter that does not exist."""
+    return SearchResults(total=0, page=page, count=0, has_more=False, results=[])
 
 
 def preview_text(preview_html: Any) -> str:
@@ -142,12 +155,24 @@ async def search(
         path = "/search"
 
     if deps.scope.active:
-        if book_id is not None and not await deps.scope.can_read(book_id):
-            # What BookStack answers for a book that does not exist.
-            return SearchResults(total=0, page=page, count=0, has_more=False, results=[])
-        return await _scoped_search(deps, path, query, page, count)
+        # Inside a book or chapter in the scope, every result is in the scope: BookStack's
+        # own paging and total apply. Outside it, the answer is that of a missing one.
+        if book_id is not None:
+            if not await deps.scope.can_read(book_id):
+                return _no_results(page)
+        elif chapter_id is not None:
+            try:
+                await deps.scope.chapter(chapter_id)
+            except BookStackNotFound:
+                return _no_results(page)
+        else:
+            return await _scoped_search(deps, query, page, count)
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
     items, total = _hits(body)
+    if deps.scope.active:
+        # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
+        readable = await deps.scope.readable_books()
+        items = [item for item in items if deps.scope.search_hit_in_scope(item, readable)]
     results = [_result(item, deps) for item in items]
     return SearchResults(
         total=total,
@@ -167,22 +192,24 @@ def _hits(body: Any) -> tuple[list[dict[str, Any]], int]:
     return hits, int(body.get("total") or 0)
 
 
-async def _scoped_search(deps: Deps, path: str, query: str, page: int, count: int) -> SearchResults:
-    """Search with `BOOKSTACK_MCP_SCOPE` set: results outside the scope are left out.
+async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> SearchResults:
+    """Search everything with `BOOKSTACK_MCP_SCOPE` set: results outside it are left out.
 
     `page` and `count` page the results inside the scope. They are found by reading
     BookStack's results from the start, 100 at a time, until the requested page is full and
     one more result shows there is more, or BookStack has no more, or after
     `SCOPED_MAX_REQUESTS` requests. `total` counts the results inside the scope found so
-    far: exact when BookStack had no more results, a lower bound when the reading stopped
-    early. A book or chapter outside the scope gives no results, as a missing one does.
+    far: exact when BookStack had no more results, a lower bound otherwise. When the
+    requests ran out first, a note says so. It never gives BookStack's total, which counts
+    results outside the scope: comparing it across queries would tell what those contain.
     """
     readable = await deps.scope.readable_books()
     wanted = page * count
     kept: list[dict[str, Any]] = []
+    capped = False
     for raw_page in range(1, SCOPED_MAX_REQUESTS + 1):
         body = await deps.client.get_json(
-            path, {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
+            "/search", {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
         )
         items, raw_total = _hits(body)
         kept += [item for item in items if deps.scope.search_hit_in_scope(item, readable)]
@@ -190,11 +217,25 @@ async def _scoped_search(deps: Deps, path: str, query: str, page: int, count: in
             break
         if len(items) < SCOPED_PAGE_SIZE or raw_page * SCOPED_PAGE_SIZE >= raw_total:
             break
+    else:
+        capped = True
     results = [_result(item, deps) for item in kept[wanted - count : wanted]]
+    notes: list[str] = []
+    if capped:
+        within = ""
+        if deps.features.scoped_search:
+            within = ", or search one book in the scope with book_id"
+        notes.append(
+            f"BookStack has more than {SCOPED_MAX_HITS} results; only the first "
+            f"{SCOPED_MAX_HITS} were checked against BOOKSTACK_MCP_SCOPE, so results in the "
+            "scope after those are not shown. Narrow the search: add words or a filter such "
+            f"as {{type:page}} or [tag]{within}."
+        )
     return SearchResults(
         total=len(kept),
         page=page,
         count=len(results),
         has_more=len(kept) > wanted,
         results=results,
+        notes=notes,
     )

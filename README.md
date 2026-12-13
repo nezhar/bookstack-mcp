@@ -101,7 +101,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. All current tools are in `core`; the tool reference shows each tool's toolset. |
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | `true` shows destructive (delete) tools; they stay hidden otherwise, and always in read-only mode. |
-| `BOOKSTACK_MCP_SCOPE` | unset | Limits the server to some shelves and books, each read-only or writable: comma-separated `shelf:<id>=read` or `=write` and `book:<id>=read` or `=write` entries, such as `shelf:3=read,book:12=write`. Unset: everything the API user may reach. See [Limiting the server to some shelves and books](#limiting-the-server-to-some-shelves-and-books). |
+| `BOOKSTACK_MCP_SCOPE` | unset | Limits the server to some shelves and books, each read-only or writable: comma-separated `shelf:<id>=read` or `=write` and `book:<id>=read` or `=write` entries, such as `shelf:3=read,book:12=write`. Unset: everything the API user may reach; set but empty stops the server at startup. See [Limiting the server to some shelves and books](#limiting-the-server-to-some-shelves-and-books). |
 | `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends per minute (1 to 10000). Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
@@ -125,7 +125,7 @@ Ids are in the BookStack API's answers (`GET /api/shelves`, `GET /api/books`) an
 - A book entry decides for its book, whatever shelves the book is on. A book on several listed shelves can be written when any of them says `write`.
 - Pages and chapters belong to their book. A shelf itself is only shown when it is listed.
 - `BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `read`.
-- An invalid entry stops the server at startup with a message naming the entry's position. The startup log line shows the entries as ids and modes only.
+- An invalid entry stops the server at startup with a message naming the entry's position. So does a set but empty value, such as `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset: unset the variable for no limit. The startup log line shows the entries as ids and modes only.
 
 What a client of the server sees:
 
@@ -133,7 +133,7 @@ What a client of the server sees:
 - Editing a page needs `write` on the page's book, creating one needs `write` on the book or on the chapter's book, and moving one needs `write` on both books. A write to a `read` book fails before anything is written, with an error saying that the book is read-only for this server.
 - Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
 - Page includes (`{{@<page id>}}`) stay as written: `read_page` returns the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
-- `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them.
+- `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them. When there is more than that, a note in the answer says what was left unchecked and how to narrow the request. A search with `book_id` or `chapter_id` inside the scope pages through BookStack's results as without a scope.
 
 The scope is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.
 
