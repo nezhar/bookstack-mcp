@@ -123,7 +123,10 @@ def insert(
                 tail = "\n"
         # Inside list items, the content goes into the innermost one still open where it
         # lands: the heading's own, or one around it when the section runs on past it.
-        indent = next((column for column, end in reversed(heading.list_items) if end > at), 0)
+        indent = next(
+            (column for column, end in reversed(heading.list_items) if end is None or end > at),
+            0,
+        )
     before, after = text[:at], text[at:]
     if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
         # Keep the content its own block: without a blank line after it, markdown

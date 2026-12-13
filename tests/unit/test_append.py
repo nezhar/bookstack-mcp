@@ -274,11 +274,15 @@ def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
         ),
         ("- Install\n  ---\n", "Install", "- Install\n  ---\n\n  New instructions.\n"),
         ("-\t## Install\n", "Install", "-\t## Install\n\n    New instructions.\n"),
+        ("- a\n- ## Install\n", "Install", "- a\n- ## Install\n\n  New instructions.\n"),
     ],
 )
+# BookStack stores markdown trimmed: without a final line break, the last item is still open.
+@pytest.mark.parametrize("final", ["\n", ""])
 def test_after_heading_in_a_list_item_stays_in_the_item(
-    text: str, section: str, expected: str
+    text: str, section: str, expected: str, final: str
 ) -> None:
+    text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
     out = insert(text, "New instructions.", "markdown", position="after_heading", section=section)
     assert out == expected
 
@@ -323,6 +327,8 @@ def test_after_heading_in_a_list_item_stays_in_the_item(
         ),
     ],
 )
-def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str) -> None:
+@pytest.mark.parametrize("final", ["\n", ""])
+def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str, final: str) -> None:
+    text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
     out = insert(text, "New.\n```\n<b>\n```", "markdown", position="section_end", section="Install")
     assert out == expected

@@ -138,6 +138,44 @@ async def test_content_for_a_heading_in_a_list_item_stays_in_the_item(
     assert items == ["Install Read this first. Existing instructions. Restart.", "Usage Run it."]
 
 
+@pytest.mark.parametrize(
+    ("markdown", "position", "expected"),
+    [
+        (
+            "- ## Install\n\n  Existing instructions.\n",
+            "section_end",
+            ["Install Existing instructions. Restart."],
+        ),
+        ("- a\n- ## Install\n", "after_heading", ["a", "Install Restart."]),
+    ],
+)
+async def test_content_for_the_last_list_item_of_a_page_stays_in_it(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    markdown: str,
+    position: str,
+    expected: list[str],
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown=markdown)
+    # BookStack stores the markdown trimmed: the page ends right after the last item.
+    assert read_page(admin_client, page["id"])["markdown"] == markdown.rstrip("\n")
+
+    result = await append(
+        server, page_id=page["id"], content="Restart.", position=position, section="Install"
+    )
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["html"]
+    assert stored.count("<ul") == 1
+    items = [
+        " ".join(re.sub(r"<[^>]*>", " ", item).split())
+        for item in re.findall(r"<li\b[^>]*>(.*?)</li>", stored, re.DOTALL)
+    ]
+    assert items == expected
+
+
 async def test_plain_text_on_an_html_page_arrives_as_a_paragraph(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:

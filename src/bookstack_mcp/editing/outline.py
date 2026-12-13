@@ -95,8 +95,8 @@ class Heading:
     ``heading_length`` covers the heading itself: its line, its lines down to a setext
     underline, or the element up to ``</hN>``, without a line break after it.
     ``list_items`` are the markdown list items holding the heading, outermost first: each
-    one's content column and the offset of the line that ends it (the text's length when
-    none does). Content indented by a column stays in that item.
+    one's content column and the offset of the line that ends it (``None`` when none does:
+    the item is still open at the end of the text). Content indented by a column stays in that item.
     """
 
     level: int
@@ -106,7 +106,7 @@ class Heading:
     length: int
     section_length: int
     heading_length: int
-    list_items: tuple[tuple[int, int], ...] = ()
+    list_items: tuple[tuple[int, int | None], ...] = ()
 
 
 def build_outline(text: str, field: SourceField) -> list[Heading]:
@@ -198,9 +198,9 @@ def _path_key(path: str) -> str:
 
 # (level, text, anchor, offset, end, list items): where the heading starts and where it
 # ends, and the list items holding it, as (content column, end).
-_RawHeading = tuple[int, str, str | None, int, int, tuple[tuple[int, int], ...]]
+_RawHeading = tuple[int, str, str | None, int, int, tuple[tuple[int, int | None], ...]]
 # While parsing, a list item's end is a cell, filled in when the item ends.
-_OpenHeading = tuple[int, str, str | None, int, int, list[tuple[int, list[int]]]]
+_OpenHeading = tuple[int, str, str | None, int, int, list[tuple[int, list[int | None]]]]
 
 
 @dataclass(slots=True)
@@ -230,7 +230,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
     """
     found: list[_OpenHeading] = []
     lists: list[int] = []  # content columns of the open list items, innermost last
-    item_ends: list[list[int]] = []  # for each open list item, the cell for its end
+    item_ends: list[list[int | None]] = []  # for each open list item, the cell for its end
     empty_item = False  # whether the innermost list item has no content yet
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
@@ -318,7 +318,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 column = start + gap
                 rest = _dedent(after, gap, start)
             lists.append(column)
-            item_ends.append([len(text)])
+            item_ends.append([None])
             empty_item = not rest.strip(" \t")
             kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
         if kind == "fence":
