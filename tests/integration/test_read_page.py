@@ -256,3 +256,51 @@ async def test_repeated_html_section_is_never_taken_from_another_place(
     assert "pages example" not in books["content"]
     assert "pages example" in pages["content"]
     assert "books example" not in pages["content"]
+
+
+async def test_html_headings_the_view_writes_otherwise(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The view writes "Usage #" as "Usage" and keeps only the first line of "Install<br>Linux".
+    renamed = create_page(
+        admin_client,
+        sandbox_book,
+        name="Renamed",
+        html="<h2>Usage #</h2><p>hash usage</p><h2>Install<br>Linux</h2><p>linux install</p>"
+        "<h2>Notes</h2><p>notes</p>",
+    )
+    usage = await read(mcp, page_id=renamed["id"], section="Usage #")
+    linux = await read(mcp, page_id=renamed["id"], section="Linux")
+
+    assert (usage["content_format"], usage["notes"]) == ("markdown", [HTML_ANCHOR_NOTE])
+    assert usage["content"].startswith("## Usage")
+    assert "hash usage" in usage["content"]
+    assert "linux install" not in usage["content"]
+    assert (linux["content_format"], linux["notes"]) == ("markdown", [HTML_ANCHOR_NOTE])
+    assert linux["content"].startswith("## Install")
+    assert "linux install" in linux["content"]
+    assert "notes" not in linux["content"]
+
+
+async def test_html_heading_is_never_paired_with_one_the_view_renames(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The quoted and table headings are no headings in the view, where "Usage #" and
+    # "Install<br>Linux" read as they do.
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        name="Hidden",
+        html="<h2>Install<br>Linux</h2><p>linux install</p>"
+        "<table><tbody><tr><td><h2>Install</h2><p>cell install</p></td></tr></tbody></table>"
+        "<h2>Notes</h2><p>notes</p><h2>Usage #</h2><p>hash usage</p>"
+        "<blockquote><h2>Usage</h2><p>quoted usage</p></blockquote>",
+    )
+    for section, own, other in (
+        ("Install", "cell install", "linux install"),
+        ("Usage", "quoted usage", "hash usage"),
+    ):
+        out = await read(mcp, page_id=page["id"], section=section)
+        assert out["notes"] == [SECTION_FROM_SOURCE_NOTE], section
+        assert own in out["content"]
+        assert other not in out["content"]

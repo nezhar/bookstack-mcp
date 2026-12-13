@@ -15,10 +15,17 @@ from bookstack_mcp.client.errors import BookStackForbidden, BookStackResponseToo
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.content.markdown_view import strip_export_title
+from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.errors import SectionNotFound
 from bookstack_mcp.editing.grep import CONTEXT_MAX, CONTEXT_MIN, MAX_MATCHES_MAX, MAX_MATCHES_MIN
 from bookstack_mcp.editing.grep import grep as grep_text
-from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+from bookstack_mcp.editing.outline import (
+    Heading,
+    build_outline,
+    find_section,
+    mask_html_comments,
+    strip_html_comments,
+)
 from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -207,7 +214,7 @@ async def read_page(
             section_name = heading.text
         else:
             stored = build_outline(source.text, source.field)
-            wanted, heading = _view_section(stored, outline, section)
+            wanted, heading = _view_section(source.text, stored, outline, section)
             section_name = wanted.text
             if heading is None:
                 text, field, heading = source.text, source.field, wanted
@@ -311,10 +318,11 @@ async def markdown_view(deps: Deps, page_id: int, name: str, source: PageSource)
 
 
 def _view_section(
-    stored: Sequence[Heading], view: Sequence[Heading], section: str
+    html: str, stored: Sequence[Heading], view: Sequence[Heading], section: str
 ) -> tuple[Heading, Heading | None]:
     """For an HTML page read as its markdown view: the heading ``section`` names, and the
     view's heading of the same section, or ``None`` when the view cannot be told to hold it.
+    ``stored`` is the outline of ``html``.
 
     ``section`` is matched against the stored HTML's headings, as format="outline" lists
     them ("Install the tool", not the view's "Install **the tool**"). A name found only in
@@ -330,36 +338,61 @@ def _view_section(
             raise SectionNotFound(section, [h.text for h in stored]) from None
         return heading, heading
     index = next(i for i, h in enumerate(stored) if h is wanted)
-    return wanted, _view_heading(stored, view, index)
+    stored_keys = _stored_keys(html, stored)
+    view_keys = [_heading_key(h.level, h.text) for h in view]
+    return wanted, _view_heading(stored, stored_keys, view, view_keys, index)
 
 
 _VIEW_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _VIEW_MARKUP = re.compile(r"[\\*_`~]")
+# The view drops a closing run of "#" ("## Usage #" is "Usage" there), so neither side keeps one.
+_CLOSING_HASHES = re.compile(r"(?: #+)+$")
+_HTML_HEADING = re.compile(r"<h([1-6])\b[^>]*>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
+_HTML_BREAK = re.compile(r"<br\b[^>]*>", re.IGNORECASE)
 
 _HeadingKey = tuple[int, str]
 
 
-def _heading_key(heading: Heading) -> _HeadingKey:
+def _heading_key(level: int, text: str) -> _HeadingKey:
     """A heading's level and text, compared without markdown links, emphasis, code marks,
-    escapes, case or extra spaces, so an HTML heading and its markdown agree."""
-    text = _VIEW_MARKUP.sub("", _VIEW_LINK.sub(r"\1", heading.text))
-    return heading.level, " ".join(text.split()).casefold()
+    escapes, a closing run of "#", case or extra spaces, so an HTML heading and its markdown
+    agree."""
+    text = " ".join(_VIEW_MARKUP.sub("", _VIEW_LINK.sub(r"\1", text)).split())
+    return level, _CLOSING_HASHES.sub("", text).casefold()
 
 
-def _view_heading(stored: Sequence[Heading], view: Sequence[Heading], index: int) -> Heading | None:
+def _stored_keys(html: str, stored: Sequence[Heading]) -> list[_HeadingKey]:
+    """The keys of the HTML's headings as the view writes them: one with a line break in it is
+    a heading of its first line there, the rest a line of text."""
+    masked = mask_html_comments(html)
+    keys: list[_HeadingKey] = []
+    for heading in stored:
+        text = heading.text
+        match = _HTML_HEADING.match(masked, heading.offset)
+        if match and (brk := _HTML_BREAK.search(masked, match.start(2), match.end(2))):
+            text = plain_text(strip_html_comments(html[match.start(2) : brk.start()]))
+        keys.append(_heading_key(heading.level, text))
+    return keys
+
+
+def _view_heading(
+    stored: Sequence[Heading],
+    stored_keys: Sequence[_HeadingKey],
+    view: Sequence[Heading],
+    view_keys: Sequence[_HeadingKey],
+    index: int,
+) -> Heading | None:
     """The view's heading for ``stored[index]`` when the view's section under it is surely the
     same section; else ``None``.
 
-    The view's headings are the stored ones in order, less those it writes as no heading:
-    empty ones, and ones in a quote, list item, table cell or raw HTML. ``_sure_pairs`` pairs
+    The view's headings are the stored ones in order, less those it writes as no heading
+    (empty ones, and ones in a quote, list item, table cell or raw HTML). ``_sure_pairs`` pairs
     the headings that can stand for only one stored heading. The section is the view's when
     its heading is so paired with ``stored[index]``, and the heading that ends it in the view
     with the one that ends it in the HTML (an empty heading does not count there, as the view
     leaves it out), or when both run to the end. Otherwise a missing, repeated or differently
     written heading could make the view's section another one, or longer.
     """
-    stored_keys = [_heading_key(h) for h in stored]
-    view_keys = [_heading_key(h) for h in view]
     sure = _sure_pairs(stored_keys, view_keys)
     start = next((j for j, i in sure.items() if i == index), None)
     if start is None:
@@ -388,8 +421,8 @@ def _sure_pairs(stored: Sequence[_HeadingKey], view: Sequence[_HeadingKey]) -> d
     Takes O(n log n) time for n headings.
     """
     places: defaultdict[_HeadingKey, list[int]] = defaultdict(list)
-    for i, key in enumerate(stored):
-        places[key].append(i)
+    for i, stored_key in enumerate(stored):
+        places[stored_key].append(i)
     earliest: list[int | None] = []
     floor = 0
     for key in view:

@@ -537,3 +537,52 @@ async def test_heading_matched_only_from_one_end_is_not_paired(
     )
     assert out["content"] == "<h2>Install</h2><p>quoted install</p></blockquote>"
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "export", "section", "content"),
+    [
+        # The view drops a closing " #": "Usage #" reads "Usage" there, as the quoted one does.
+        (
+            "<h2>Usage #</h2><p>hash-usage text</p>"
+            "<blockquote><h2>Usage</h2><p>quoted usage text</p></blockquote>",
+            "## Usage #\n\nhash-usage text\n\n> ## Usage\n> \n> quoted usage text",
+            "Usage",
+            "<h2>Usage</h2><p>quoted usage text</p></blockquote>",
+        ),
+        # The view keeps only the first line of a heading with a line break in it.
+        (
+            "<h2>Install<br>Linux</h2><p>linux text</p><table><tbody><tr><td><h2>Install</h2>"
+            "<p>cell install text</p></td></tr></tbody></table><h2>Other</h2><p>other text</p>",
+            "## Install  \nLinux\n\nlinux text\n\n<table><tbody><tr><td>## Install\n\n"
+            "cell install text\n\n</td></tr></tbody></table>\n\n## Other\n\nother text",
+            "Install",
+            "<h2>Install</h2><p>cell install text</p></td></tr></tbody></table>",
+        ),
+    ],
+)
+async def test_heading_the_view_renames_is_not_taken_for_another(
+    make_server: MakeServer,
+    fake_bookstack: TextFakeBookStack,
+    raw_html: str,
+    export: str,
+    section: str,
+    content: str,
+) -> None:
+    out = await _html_section(make_server, fake_bookstack, raw_html, export, section)
+    assert out["content"] == content
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+async def test_renamed_heading_still_pairs_when_nothing_else_reads_the_same(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack
+) -> None:
+    out = await _html_section(
+        make_server,
+        fake_bookstack,
+        "<h2>Usage #</h2><p>usage text</p><h2>Install<br>Linux</h2><p>linux text</p>",
+        "## Usage #\n\nusage text\n\n## Install  \nLinux\n\nlinux text",
+        "Usage #",
+    )
+    assert out["content"] == "## Usage #\n\nusage text\n\n"
+    assert out["notes"] == [HTML_ANCHOR_NOTE]
