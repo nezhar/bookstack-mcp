@@ -2,7 +2,7 @@
 
 import pytest
 
-from bookstack_mcp.editing._markup import markup
+from bookstack_mcp.editing._markup import markup, same_page
 
 
 @pytest.mark.parametrize(
@@ -27,3 +27,61 @@ from bookstack_mcp.editing._markup import markup
 )
 def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> None:
     assert markup(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a">a</p>\n<p id="bkmrk-b">b</p>', "<p>a</p>\n<p>b</p>"),
+        ('<p id="bkmrk-a">a</p>', "\n\n<p>a</p>\r\n"),
+        ('<pre id="bkmrk-a">a\nb</pre>', "<pre>a\r\nb</pre>"),
+        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br/>y</p>"),
+        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br></br>y</p>"),
+        ('<div id="bkmrk-"></div>', "<div/>"),
+        ('<p id="bkmrk-a">a&nbsp;b</p>', "<p>a\xa0b</p>"),
+        ('<p id="bkmrk-1">1 &lt; 2</p>', "<p>1 < 2</p>"),
+        ('<script id="bkmrk-">a<b</script>', "<script>a<b</script>"),
+        ('<p id="bkmrk-x">x</p><!-- note -->', "<p>x</p><!-- note -->"),
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-to-a"><a href="#bkmrk-a">to A</a></p>',
+            '<h2 id="a">A</h2><p><a href="#a">to A</a></p>',
+        ),
+        (
+            '<p id="bkmrk-x"><a href="#elsewhere">x</a></p>',
+            '<p><a href="#elsewhere">x</a></p>',
+        ),
+        (
+            '<p id="bkmrk-"><img src="" alt="a"></p>',
+            '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
+        ),
+    ],
+)
+def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> None:
+    assert same_page(stored, sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a">a b</p>', "<p>a  b</p>"),
+        ('<p id="bkmrk-a">a b</p>', "<p>a&nbsp;b</p>"),
+        ('<p id="bkmrk-b"><b>b</b></p>', "<p>&lt;b&gt;b&lt;/b&gt;</p>"),
+        ('<p id="bkmrk-a">a</p>', "<p>a</p><p>b</p>"),
+        ('<p id="bkmrk-a" class="x">a</p>', "<p>a</p>"),
+        ('<p id="bkmrk-a">a</p>', "<div>a</div>"),
+        ('<script id="bkmrk-">a&lt;b</script>', "<script>a<b</script>"),
+        # A link directly in the body keeps its old target, which no longer exists.
+        (
+            '<h2 id="bkmrk-a">A</h2><a href="#a">to A</a>',
+            '<h2 id="a">A</h2><a href="#a">to A</a>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2><p><a href="#bkmrk-b">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">x</a></p>',
+        ),
+        ('<p id="bkmrk-"><img src="x.png" alt="b"></p>', '<p><img src="data:x" alt="a"></p>'),
+        ('<p id="bkmrk-"><img src="x.png"></p>', '<p><img src="y.png"></p>'),
+    ],
+)
+def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:
+    assert not same_page(stored, sent)

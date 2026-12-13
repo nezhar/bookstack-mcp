@@ -316,3 +316,57 @@ def test_edit_replacing_escaped_text_with_markup_is_checked_on_the_markup() -> N
     checks = checks_for_edits(before, after, edits, "html")
     assert not verify(before, "html", checks).verified
     assert verify('<p id="bkmrk-a"><b>a</b></p>', "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ("<pre>a\n    b</pre>", '<pre id="bkmrk-a-b">a\n b</pre>'),
+        ("<p>&lt;b&gt;x&lt;/b&gt;</p>", '<p id="bkmrk-x"><b>x</b></p>'),
+        ("<p><b>x</b></p>", '<p id="bkmrk-x">&lt;b&gt;x&lt;/b&gt;</p>'),
+        ("<p>10&nbsp;EUR</p>", '<p id="bkmrk-10">10 EUR</p>'),
+        ("<p>a</p><p>b</p>", '<p id="bkmrk-a">a</p><p id="bkmrk-b">b</p><p id="bkmrk-c">c</p>'),
+    ],
+)
+def test_full_html_replacement_keeps_whitespace_in_pre_and_escapes_apart(
+    sent: str, stored: str
+) -> None:
+    assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        (
+            '<h2 id="intro">Intro</h2>\n<p><a href="#intro">Back to the intro</a></p>',
+            '<h2 id="bkmrk-intro">Intro</h2>\n'
+            '<p id="bkmrk-back-to-the-intro"><a href="#bkmrk-intro">Back to the intro</a></p>',
+        ),
+        (
+            '<p>See <a href="#bkmrk-x">x</a></p><p id="bkmrk-x">x</p>',
+            '<p id="bkmrk-see-x">See <a href="#bkmrk-x">x</a></p><p id="bkmrk-x">x</p>',
+        ),
+        (
+            '<p><img src="data:image/png;base64,iVBORw0KGgo=" alt="dot"></p>',
+            '<p id="bkmrk-"><img src="http://bs.test/uploads/images/gallery/2026-12/'
+            'embedded-image-abcdefgh.png" alt="dot"></p>',
+        ),
+        (
+            "<p>caf&eacute; <br/> <a href='x y'>l</a> <input type=checkbox checked></p>\r\n",
+            '<p id="bkmrk-caf%C3%A9-l">café <br> <a href="x%20y">l</a> '
+            '<input type="checkbox" checked="checked"></p>',
+        ),
+        ("<p>a\r\nb</p>", '<p id="bkmrk-a-b">a\nb</p>'),
+    ],
+)
+def test_full_html_replacement_allows_for_bookstacks_rewrites(sent: str, stored: str) -> None:
+    assert verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+def test_full_html_replacement_detects_a_link_to_another_element() -> None:
+    sent = '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">to A</a></p>'
+    stored = (
+        '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+        '<p id="bkmrk-to-a"><a href="#bkmrk-b">to A</a></p>'
+    )
+    assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified

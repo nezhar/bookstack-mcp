@@ -26,9 +26,31 @@ _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*
 # A `<` that starts markup; any other `<` is text.
 _MARKUP_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SINGLE_QUOTED = re.compile(r"=\s*'([^']*)'")
+_NEWLINE = re.compile(r"\r\n?")
 _SPACE = re.compile(r"\s+")
 # Elements whose content is not parsed for tags or references.
 _RAW_TEXT = frozenset({"script", "style"})
+_VOID = frozenset(
+    {
+        "area",
+        "base",
+        "basefont",
+        "br",
+        "col",
+        "embed",
+        "frame",
+        "hr",
+        "img",
+        "input",
+        "isindex",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 # libxml2 writes these as a bare name, whatever their value.
 _BOOLEAN = frozenset(
     {
@@ -49,6 +71,7 @@ _BOOLEAN = frozenset(
 )
 # libxml2 percent-escapes these and drops their leading whitespace.
 _URI = frozenset({"href", "src", "action"})
+_LINK_TARGET = "\x00"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +116,63 @@ def markup(text: str) -> str:
         else:
             parts.append(_serialise(token))
     return _SPACE.sub(" ", "".join(parts)).strip()
+
+
+def same_page(stored: str, sent: str) -> bool:
+    """Whether BookStack stored ``sent`` as ``stored``, allowing only for its save-time changes.
+
+    Ids are left out; a link to an element on the page is compared by the element it points
+    at. An image sent with a ``data:image`` source may come back with any source: BookStack
+    uploads it, or empties the source when it cannot.
+    """
+    kept, wanted = _page(stored), _page(sent)
+    if len(kept) != len(wanted):
+        return False
+    for have, want in zip(kept, wanted, strict=True):
+        if isinstance(want, _Start) and want.name == "img" and isinstance(have, _Start):
+            source = dict(want.attributes).get("src", "")
+            if "data:image" in source:
+                have, want = _without_src(have), _without_src(want)
+        if have != want:
+            return False
+    return True
+
+
+@functools.lru_cache(maxsize=4)
+def _page(text: str) -> tuple[_Token, ...]:
+    tokens = _tokens(_NEWLINE.sub("\n", text).strip())
+    targets: dict[str, int] = {}
+    starts = [t for t in tokens if isinstance(t, _Start)]
+    for ordinal, start in enumerate(starts):
+        for name, value in start.attributes:
+            if name == "id" and value:
+                targets.setdefault(value, ordinal)
+    page: list[_Token] = []
+    for token in tokens:
+        if isinstance(token, _End) and token.name in _VOID:
+            continue
+        if not isinstance(token, _Start):
+            page.append(token)
+            continue
+        attributes = sorted(
+            (name, _link(value, targets) if name == "href" else value)
+            for name, value in token.attributes
+            if name != "id"
+        )
+        page.append(_Start(token.name, tuple(attributes)))
+        if token.closed and token.name not in _VOID:
+            page.append(_End(token.name))
+    return tuple(page)
+
+
+def _link(value: str, targets: dict[str, int]) -> str:
+    """Point an in-page link at its target's position, which BookStack keeps."""
+    target = targets.get(value.lstrip("#"))
+    return value if target is None else f"{_LINK_TARGET}{target}"
+
+
+def _without_src(tag: _Start) -> _Start:
+    return _Start(tag.name, tuple((n, v) for n, v in tag.attributes if n != "src"), tag.closed)
 
 
 def _tokens(text: str) -> list[_Token]:

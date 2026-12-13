@@ -181,3 +181,24 @@ async def test_format_change_is_refused_without_the_flag(
     stored = read_page(admin_client, page["id"])
     assert stored["markdown"] == ""
     assert "HTML text, longer." in stored["raw_html"]
+
+
+async def test_html_replacement_with_its_own_ids_and_links_is_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html="<p>Old text.</p>")
+    html = (
+        '<h2 id="intro">Intro</h2>\n'
+        '<p>Read the <a href="#usage">usage</a> first.</p>\n'
+        '<h2 id="usage">Usage</h2>\n'
+        "<pre>run  --fast\n    --quiet</pre>"
+    )
+
+    result = await update(server, page_id=page["id"], html=html)
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["raw_html"]
+    assert 'id="usage"' not in stored
+    assert 'href="#bkmrk-usage"' in stored
+    assert "run  --fast\n    --quiet" in stored

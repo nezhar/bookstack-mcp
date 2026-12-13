@@ -33,7 +33,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from bookstack_mcp.editing._markup import markup
+from bookstack_mcp.editing._markup import markup, same_page
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
 from bookstack_mcp.editing.replace import EditLike
@@ -77,7 +77,8 @@ class Checks:
     identical to it means the write did not land, whatever the fragments say.
 
     ``must_equal`` is for a full replacement: the stored text must be that text, allowing
-    for BookStack's rewrites (whitespace, and for HTML ids, ``/>`` endings and quoting).
+    for BookStack's rewrites (trimmed ends, and for HTML ids, in-page links, quoting and
+    character references).
     """
 
     must_contain: list[str]
@@ -226,7 +227,7 @@ def _equal(stored: str, sent: str, field: SourceField) -> bool:
     indentation, blank lines and hard line breaks carry meaning there.
     """
     if field == "html":
-        return markup(stored) == markup(sent)
+        return same_page(stored, sent)
     return stored.strip() == sent.strip()
 
 
