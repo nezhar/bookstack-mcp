@@ -59,7 +59,7 @@ ToolFn = Callable[..., Awaitable[Any]]
 
 
 class PageLocks:
-    """One `asyncio.Lock` per page id, so this process writes to a page one call at a time.
+    """One `asyncio.Lock` per id, so this process writes to a page (or shelf) one call at a time.
 
     A lock lives only while a call holds or waits for it, so the map stays small.
     """
@@ -87,6 +87,8 @@ class Deps:
     """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
     """Serialises page writes (`tools.page_write.write_page`) within this process."""
+    shelf_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
+    """Serialises shelf updates (`tools.update_item`) within this process, by shelf id."""
 
     @property
     def features(self) -> Features:

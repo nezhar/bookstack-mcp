@@ -4,6 +4,7 @@ proven in tests/integration/test_structure.py."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -11,9 +12,11 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_item import update_item
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer
+from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
 
 STRUCTURE = "structure"
 MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
@@ -303,6 +306,26 @@ async def test_shelf_read_back_failure(
     assert (out["verified"], out["books"], out["name"]) == (None, None, "New")
     [note] = out["notes"]
     assert note.startswith("The shelf was updated, but reading it back to verify failed")
+
+
+async def test_shelf_changes_wait_for_each_other(fake_bookstack: FakeBookStack) -> None:
+    store = ShelfStore(fake_bookstack, [1])
+
+    async def slow(request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(0.05)  # both calls would read the shelf before either writes
+        return fake_bookstack.handler(request)
+
+    transport = httpx2.MockTransport(slow)
+    async with BookStackClient(BASE_URL, "id", "secret", transport=transport) as client:
+        settings = make_settings(toolsets=STRUCTURE)
+        server = build_server(settings, client, system_info(), tools=[update_item])
+        async with Client(server) as mcp:
+            outs = await asyncio.gather(
+                mcp.call_tool("update_item", {"kind": "shelf", "id": 7, "add_books": [2]}),
+                mcp.call_tool("update_item", {"kind": "shelf", "id": 7, "add_books": [3]}),
+            )
+    assert sorted(store.books) == [1, 2, 3]
+    assert [out.structured_content["verified"] for out in outs] == [True, True]
 
 
 # -- the scope -------------------------------------------------------------------------

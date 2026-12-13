@@ -175,6 +175,35 @@ async def _update_shelf(
     remove_books: list[int] | None,
 ) -> UpdatedItem:
     deps.scope.require_shelf(shelf_id, write=True)
+    # One read-modify-write per shelf at a time in this server, so two add_books or
+    # remove_books calls cannot lose each other's change. Other BookStack users can still race.
+    async with deps.shelf_locks(shelf_id):
+        wanted, notes = await _new_book_list(deps, shelf_id, books, add_books, remove_books)
+        if wanted is not None:
+            body["books"] = wanted
+        stored: Mapping[str, Any] = await deps.client.put_json(f"/shelves/{shelf_id}", body)
+        url = deps.links.shelf(str(stored.get("slug", "")))
+        try:
+            reread = await deps.client.get_json(f"/shelves/{shelf_id}")
+        except BookStackError as exc:
+            await deps.scope.refresh_shelf(shelf_id, None)
+            notes.append(
+                f"The shelf was updated, but reading it back to verify failed ({exc}). Browse the "
+                "shelf before retrying."
+            )
+            return _result("shelf", shelf_id, url, body, stored, notes, read_back=False)
+        await deps.scope.refresh_shelf(shelf_id, reread)
+    return _result("shelf", shelf_id, url, body, reread, notes, shelf_books=wanted)
+
+
+async def _new_book_list(
+    deps: Deps,
+    shelf_id: int,
+    books: list[int] | None,
+    add_books: list[int] | None,
+    remove_books: list[int] | None,
+) -> tuple[list[int] | None, list[str]]:
+    """The shelf's new book list (`None`: unchanged) and notes; checks the scope for it."""
     notes: list[str] = []
     current: list[int] | None = None
     if (
@@ -195,8 +224,6 @@ async def _update_shelf(
         if absent := sorted(remove - set(current)):
             notes.append(f"Books {_ids(absent)} were not on the shelf.")
         wanted = [b for b in current if b not in remove] + [b for b in add if b not in current]
-    if wanted is not None:
-        body["books"] = wanted
     if wanted is not None and current is not None and deps.scope.active:
         # A book joining or leaving a scoped shelf changes the scope: each needs write already.
         joining = [b for b in wanted if b not in current]
@@ -207,20 +234,7 @@ async def _update_shelf(
             await deps.scope.refresh()
         for book in joining + leaving:
             await deps.scope.require(book, write=True)
-
-    stored: Mapping[str, Any] = await deps.client.put_json(f"/shelves/{shelf_id}", body)
-    url = deps.links.shelf(str(stored.get("slug", "")))
-    try:
-        reread = await deps.client.get_json(f"/shelves/{shelf_id}")
-    except BookStackError as exc:
-        await deps.scope.refresh_shelf(shelf_id, None)
-        notes.append(
-            f"The shelf was updated, but reading it back to verify failed ({exc}). Browse the "
-            "shelf before retrying."
-        )
-        return _result("shelf", shelf_id, url, body, stored, notes, read_back=False)
-    await deps.scope.refresh_shelf(shelf_id, reread)
-    return _result("shelf", shelf_id, url, body, reread, notes, shelf_books=wanted)
+    return wanted, notes
 
 
 def _result(
