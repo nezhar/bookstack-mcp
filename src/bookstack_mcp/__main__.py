@@ -35,9 +35,10 @@ SYSTEM_RETRY_DELAY_S = 2.0
 SYSTEM_TIMEOUT_S = 4.0
 """Per-attempt timeout at startup, so a hanging BookStack cannot stall the MCP handshake."""
 SYSTEM_DEADLINE_S = 5.0
-"""Wall-clock limit on the whole startup probe. The MCP handshake waits for it, and some MCP
-clients give a server only 10 s to answer; the HTTP timeout alone only bounds the pause
-between reads, so a response that trickles in could otherwise hold up startup forever."""
+"""Wall-clock limit on reading BookStack at startup: the version probe and the scope's shelves
+together. The MCP handshake waits for it, and some MCP clients give a server only 10 s to
+answer; the HTTP timeout alone only bounds the pause between reads, so a response that
+trickles in could otherwise hold up startup forever."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -128,11 +129,21 @@ def fallback_system(settings: Settings) -> SystemInfo:
     )
 
 
-async def startup_system(settings: Settings, client: BookStackClient) -> SystemInfo:
-    """Read `/api/system`, falling back to the oldest supported version with a warning."""
+def startup_deadline() -> float:
+    """The event-loop time by which startup stops waiting for BookStack."""
+    return asyncio.get_running_loop().time() + SYSTEM_DEADLINE_S
+
+
+async def startup_system(
+    settings: Settings, client: BookStackClient, *, deadline: float | None = None
+) -> SystemInfo:
+    """Read `/api/system`, falling back to the oldest supported version with a warning.
+
+    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now.
+    """
     probe = _Probe()
     try:
-        async with asyncio.timeout(SYSTEM_DEADLINE_S):
+        async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
             system = await read_system(
                 client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
             )
@@ -179,30 +190,36 @@ def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, s
     return system, None
 
 
-async def startup_scope(settings: Settings, client: BookStackClient) -> Scope:
+async def startup_scope(
+    settings: Settings, client: BookStackClient, *, deadline: float | None = None
+) -> Scope:
     """The configured scope, with its shelves read once if BookStack answers in time.
 
-    A shelf that is not read here covers no books until a later check reads it.
+    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now; `serve` passes
+    the one the version probe had, so the two together wait at most `SYSTEM_DEADLINE_S`. A
+    shelf that is not read here covers no books until a later check reads it.
     """
     scope = Scope.from_settings(settings, client)
     if scope.shelf_ids:
         try:
-            async with asyncio.timeout(SYSTEM_DEADLINE_S):
+            async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
                 await scope.refresh()
         except TimeoutError:
             logger.warning(
-                f"the shelves in BOOKSTACK_MCP_SCOPE could not be read within "
-                f"{SYSTEM_DEADLINE_S:g} s; they cover no books until a later check reads them"
+                "the shelves in BOOKSTACK_MCP_SCOPE could not be read within the "
+                f"{SYSTEM_DEADLINE_S:g} s startup limit; they cover no books until a later "
+                "check reads them"
             )
     return scope
 
 
 async def serve(settings: Settings) -> None:
+    deadline = startup_deadline()  # one limit for all of startup's reads of BookStack
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
     async with make_client(settings, timeout=timeout, retry=_NO_RETRY) as probe:
-        system = await startup_system(settings, probe)
+        system = await startup_system(settings, probe, deadline=deadline)
     async with make_client(settings) as client:
-        scope = await startup_scope(settings, client)
+        scope = await startup_scope(settings, client, deadline=deadline)
         mcp = build_server(settings, client, system, scope=scope)
         extra: dict[str, object] = {
             "version": system.version,

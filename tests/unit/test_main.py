@@ -356,3 +356,43 @@ async def test_serve_logs_no_scope_when_unset(
 
     [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
     assert not hasattr(start, "scope")
+
+
+async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A silent BookStack holds up the handshake once, not once for the version and once more
+    # for the scope's shelves.
+    monkeypatch.setattr(cli, "SYSTEM_DEADLINE_S", 0.5)
+    ready: list[float] = []
+    build_server = cli.build_server
+
+    def timed_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        ready.append(asyncio.get_running_loop().time())  # startup is done reading BookStack
+        return build_server(*args, **kwargs)
+
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def silent(_request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(30)
+        raise AssertionError("not reached")
+
+    def silent_client(_settings: Settings, **_kwargs: Any) -> BookStackClient:
+        transport = httpx2.MockTransport(silent)
+        return BookStackClient(
+            BASE_URL, "id", "secret", transport=transport, retry=RetryPolicy(max_attempts=1)
+        )
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    monkeypatch.setattr(cli, "make_client", silent_client)
+    monkeypatch.setattr(cli, "build_server", timed_build_server)
+    scoped = settings().model_copy(update={"scope": parse_scope("shelf:3=read")})
+
+    begun = asyncio.get_running_loop().time()
+    await cli.serve(scoped)
+
+    assert ready[0] - begun < 0.8  # 0.5 s in all; a limit for each would take 1 s
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("did not answer /api/system" in message for message in warnings)
+    assert any("BOOKSTACK_MCP_SCOPE could not be read" in message for message in warnings)

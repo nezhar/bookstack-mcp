@@ -112,9 +112,12 @@ async def _never_answer(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     writer.close()
 
 
+@pytest.mark.parametrize("scope", [None, "shelf:3=read"])
 async def test_a_bookstack_that_never_answers_does_not_hold_up_the_handshake(
-    tmp_path: Path,
+    tmp_path: Path, scope: str | None
 ) -> None:
+    # With a shelf in the scope, the server also reads the shelf before it answers; the
+    # version and the shelf share one startup deadline.
     hanging = await asyncio.start_server(_never_answer, "127.0.0.1", 0)
     port = hanging.sockets[0].getsockname()[1]
     env = os.environ | {
@@ -122,6 +125,9 @@ async def test_a_bookstack_that_never_answers_does_not_hold_up_the_handshake(
         "BOOKSTACK_TOKEN_ID": "id",
         "BOOKSTACK_TOKEN_SECRET": "secret",
     }
+    env.pop("BOOKSTACK_MCP_SCOPE", None)
+    if scope is not None:
+        env["BOOKSTACK_MCP_SCOPE"] = scope
     started = time.monotonic()
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -162,3 +168,5 @@ async def test_a_bookstack_that_never_answers_does_not_hold_up_the_handshake(
     assert initialized["result"]["serverInfo"]["name"] == "bookstack-mcp"
     assert elapsed < STARTUP_LIMIT_S, f"initialize was answered after {elapsed:.1f} s"
     assert "did not answer /api/system" in stderr.decode()
+    if scope is not None:
+        assert "the shelves in BOOKSTACK_MCP_SCOPE could not be read" in stderr.decode()
