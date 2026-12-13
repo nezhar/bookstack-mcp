@@ -130,8 +130,8 @@ book's id, name and link.
 | `name` | string (1-255 chars) | yes |  | The book's name. |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the book. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
-| `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
-| `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
+| `tags[].name` | string (1-191 chars) | yes |  | Tag name. |
+| `tags[].value` | string (at most 191 chars) | no | `""` | Tag value; empty for a name-only tag. |
 | `default_template_id` | integer (≥ 1) or null | no | `null` | A template page that new pages in this book start from. |
 
 ## `create_chapter`
@@ -151,8 +151,8 @@ new chapter's id and link.
 | `name` | string (1-255 chars) | yes |  | The chapter's name. |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the chapter. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
-| `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
-| `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
+| `tags[].name` | string (1-191 chars) | yes |  | Tag name. |
+| `tags[].value` | string (at most 191 chars) | no | `""` | Tag value; empty for a name-only tag. |
 | `priority` | integer (≥ 0) or null | no | `null` | Sort position within the book; default: after everything else. |
 | `default_template_id` | integer (≥ 1) or null | no | `null` | A template page that new pages in this chapter start from. |
 
@@ -170,15 +170,15 @@ gallery images by BookStack itself. Returns the new page's id, link and updated_
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `name` | string (1-255 chars) | yes |  | The page name. |
+| `name` | string (1-191 chars) | yes |  | The page name. |
 | `book_id` | integer (≥ 1) or null | no | `null` | Book to create the page in. Give this or chapter_id. |
 | `chapter_id` | integer (≥ 1) or null | no | `null` | Chapter to create the page in. Give this or book_id. |
 | `markdown` | string (non-empty) or null | no | `null` | Page content as markdown (the default format). |
 | `html` | string (non-empty) or null | no | `null` | Page content as HTML, instead of markdown. |
 | `template_page_id` | integer (≥ 1) or null | no | `null` | Page whose stored content to copy when no markdown or html is given. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
-| `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
-| `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
+| `tags[].name` | string (1-191 chars) | yes |  | Tag name. |
+| `tags[].value` | string (at most 191 chars) | no | `""` | Tag value; empty for a name-only tag. |
 | `priority` | integer (≥ 0) or null | no | `null` | Sort position within the book or chapter. |
 | `changelog` | string (1-180 chars) or null | no | `null` | Revision note (BookStack 26.09+). Defaults to 'Created via bookstack-mcp'. |
 
@@ -366,8 +366,8 @@ name, tags, book or book list, and whether they hold every change (verified).
 | `name` | string (1-255 chars) or null | no | `null` | New name. |
 | `description` | string (at most 1900 chars) or null | no | `null` | New plain-text description; replaces the whole description. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |
-| `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
-| `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
+| `tags[].name` | string (1-191 chars) | yes |  | Tag name. |
+| `tags[].value` | string (at most 191 chars) | no | `""` | Tag value; empty for a name-only tag. |
 | `book_id` | integer (≥ 1) or null | no | `null` | Chapters only: move the chapter, with its pages, to this book. |
 | `books` | array of integer (≥ 1) or null | no | `null` | Shelves only: the new list of book ids, in order. Replaces every book on the shelf that the API user can see ([] takes them all off); books it cannot see stay, after these. |
 | `add_books` | array of integer (≥ 1) or null | no | `null` | Shelves only: book ids to add after the shelf's books, in this order. |
@@ -399,8 +399,8 @@ The result lists what changed and whether the re-read page holds it (verified).
 | `markdown` | string (non-empty) or null | no | `null` | New content as markdown; replaces the whole page. |
 | `html` | string (non-empty) or null | no | `null` | New content as HTML; replaces the whole page. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |
-| `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
-| `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
+| `tags[].name` | string (1-191 chars) | yes |  | Tag name. |
+| `tags[].value` | string (at most 191 chars) | no | `""` | Tag value; empty for a name-only tag. |
 | `book_id` | integer (≥ 1) or null | no | `null` | Move the page to this book's top level. |
 | `chapter_id` | integer (≥ 1) or null | no | `null` | Move the page into this chapter. |
 | `priority` | integer (≥ 0) or null | no | `null` | Sort position within the book or chapter. |

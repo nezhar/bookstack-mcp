@@ -5,20 +5,37 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.editing.source import SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 DEFAULT_CHANGELOG = "Created via bookstack-mcp"
+NAME_MAX_CHARS = 191
+"""Longest page name, tag name and tag value BookStack keeps: it stores them in 191-character
+columns and, as its database runs without strict mode, cuts longer text without an error."""
 
 
 class TagInput(BaseModel):
     """A tag to set on the page."""
 
-    name: str = Field(description="Tag name.", min_length=1, max_length=255)
-    value: str = Field(default="", description="Tag value; empty for a name-only tag.")
+    name: str = Field(description="Tag name.", min_length=1, max_length=NAME_MAX_CHARS)
+    value: str = Field(
+        default="",
+        description="Tag value; empty for a name-only tag.",
+        max_length=NAME_MAX_CHARS,
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _kept_by_bookstack(cls, name: str) -> str:
+        # BookStack trims the name and silently drops the tag when that leaves "" or "0".
+        if name.strip() in ("", "0"):
+            raise ValueError(
+                f"tag name {name!r} is blank or 0, so BookStack would drop the tag; give it a name"
+            )
+        return name
 
 
 class CreatedPage(BaseModel):
@@ -37,7 +54,9 @@ class CreatedPage(BaseModel):
 
 @tool(Toolset.CORE, write=True)
 async def create_page(
-    name: Annotated[str, Field(description="The page name.", min_length=1, max_length=255)],
+    name: Annotated[
+        str, Field(description="The page name.", min_length=1, max_length=NAME_MAX_CHARS)
+    ],
     book_id: Annotated[
         int | None,
         Field(description="Book to create the page in. Give this or chapter_id.", ge=1),

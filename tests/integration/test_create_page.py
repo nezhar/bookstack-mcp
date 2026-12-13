@@ -13,7 +13,7 @@ from fastmcp import Client
 from bookstack_mcp.client import BookStackClient, parse_version
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.create_page import create_page
+from bookstack_mcp.tools.create_page import NAME_MAX_CHARS, create_page
 
 from .conftest import BookStackInstance, Credentials, api
 
@@ -158,3 +158,38 @@ async def test_blank_name_returns_bookstack_field_error(
     )
     assert result.is_error
     assert "Field errors: name:" in result.content[0].text
+
+
+def test_bookstack_cuts_long_names_and_drops_blank_tags(
+    admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # Why create_page refuses these: BookStack accepts them and silently stores something else.
+    body = {
+        "book_id": sandbox_book,
+        "name": "n" * 200,
+        "markdown": "x",
+        "tags": [
+            {"name": "t" * 200, "value": "v" * 200},
+            {"name": "   ", "value": "blank"},
+            {"name": "0", "value": "zero"},
+        ],
+    }
+    response = api(admin_client, "POST", "/pages", json=body)
+    assert response.status_code == 200, response.text
+    page = _read(admin_client, response.json()["id"])
+    assert page["name"] == "n" * NAME_MAX_CHARS
+    assert [(t["name"], t["value"]) for t in page["tags"]] == [
+        ("t" * NAME_MAX_CHARS, "v" * NAME_MAX_CHARS)
+    ]
+
+
+async def test_longest_names_are_kept_whole(
+    admin_mcp: Client, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    tags = [{"name": "t" * NAME_MAX_CHARS, "value": "v" * NAME_MAX_CHARS}]
+    created = await _create(
+        admin_mcp, name="n" * NAME_MAX_CHARS, book_id=sandbox_book, markdown="x", tags=tags
+    )
+    page = _read(admin_client, created["page_id"])
+    assert page["name"] == created["name"] == "n" * NAME_MAX_CHARS
+    assert [{"name": t["name"], "value": t["value"]} for t in page["tags"]] == tags

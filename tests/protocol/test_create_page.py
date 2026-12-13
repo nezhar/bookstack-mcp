@@ -226,3 +226,30 @@ async def test_bookstack_errors_are_mapped(
     )
     assert result.is_error
     assert "HTTP 403" in result.content[0].text
+
+
+async def test_names_bookstack_would_cut_or_drop_are_refused(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack stores these in 191-character columns and cuts longer text without an error,
+    # and drops a tag whose trimmed name is empty or "0" (tests/integration proves both).
+    fake_bookstack.add("POST", "/api/pages", _page())
+    server = make_server(tools=[create_page])
+    base = {"name": "Runbook", "book_id": 2, "markdown": "# Hi"}
+    cases = [
+        ({"name": "n" * 192}, "191"),
+        ({"tags": [{"name": "t" * 192}]}, "191"),
+        ({"tags": [{"name": "team", "value": "v" * 192}]}, "191"),
+        ({"tags": [{"name": "   ", "value": "ops"}]}, "blank"),
+        ({"tags": [{"name": "0", "value": "ops"}]}, "blank"),
+    ]
+    for args, message in cases:
+        result = await _call(server, {**base, **args})
+        assert result.is_error, args
+        assert message in result.content[0].text, args
+    assert fake_bookstack.requests == []
+
+    longest = {"name": "n" * 191, "tags": [{"name": "t" * 191, "value": "v" * 191}]}
+    result = await _call(server, {**base, **longest})
+    assert not result.is_error
+    assert _posted(fake_bookstack)["tags"] == longest["tags"]
