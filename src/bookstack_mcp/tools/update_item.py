@@ -101,7 +101,9 @@ async def update_item(
     another book. For a shelf, books REPLACES THE SHELF'S BOOKS with the ids given, in that
     order; only books the API user cannot see stay on the shelf, after them. To add or remove
     a few books, use add_books (added at the end) and remove_books instead, which keep the
-    shelf's other books in their order. The result shows the stored
+    shelf's other books in their order. They read the shelf, then send its whole new list:
+    a change someone else makes to the shelf's books in between is undone. Reading first is
+    a check, not a lock, because BookStack has no conditional update. The result shows the stored
     name, tags, book or book list, and whether they hold every change (verified).
     """
     item_id = id
