@@ -18,7 +18,7 @@ the lifespan context and `CurrentDeps()` injects.
 When BookStack did not tell its version at startup, the server runs with the oldest supported
 one and, given `late_system`, asks again in the background without holding up the handshake.
 An answer replaces the assumed version in `Deps` and in the `VersionGate`, and clients that
-finished the handshake get `notifications/tools/list_changed` when that changes their tools.
+made the handshake get `notifications/tools/list_changed` when that changes their tools.
 """
 
 from __future__ import annotations
@@ -237,20 +237,19 @@ class ToolListAnnouncer(Middleware):
     def start(self) -> None:
         self._listening = True
 
-    async def on_notification(
+    async def on_initialize(
         self,
-        context: MiddlewareContext[mt.Notification[Any, Any]],
-        call_next: CallNext[mt.Notification[Any, Any], Any],
-    ) -> Any:
-        if (
-            self._listening
-            and context.method == "notifications/initialized"
-            and context.fastmcp_context is not None
-        ):
-            # The SDK makes a session for each message; the connection lasts as long as
-            # the client does.
+        context: MiddlewareContext[mt.InitializeRequest],
+        call_next: CallNext[mt.InitializeRequest, mt.InitializeResult | None],
+    ) -> mt.InitializeResult | None:
+        result = await call_next(context)
+        # Noted here rather than at notifications/initialized, which the SDK handles
+        # alongside the client's first tools/list: a switch between the two would miss
+        # the client. The SDK makes a session for each message; the connection lasts as
+        # long as the client does.
+        if self._listening and context.fastmcp_context is not None:
             self._connections.add(context.fastmcp_context.session._connection)
-        return await call_next(context)
+        return result
 
     async def announce(self) -> None:
         for connection in list(self._connections):

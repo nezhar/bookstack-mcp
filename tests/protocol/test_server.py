@@ -13,6 +13,7 @@ from typing import Annotated, Any
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 from mcp_types import EmbeddedResource, TextResourceContents, ToolListChangedNotification
 from pydantic import BaseModel, Field
@@ -601,3 +602,38 @@ async def test_clients_are_kept_only_while_connected_and_the_version_is_awaited(
         late.answer.set()
         await until(lambda: not announcer.listening)
         assert announcer.clients == 0
+
+
+class SwitchDuringHandshake(Middleware):
+    """Lets the version arrive, and the switch finish, while the server is still taking the
+    client's notifications/initialized: the SDK handles that notification alongside the
+    client's first requests."""
+
+    def __init__(self, late: LateVersion, announcer: ToolListAnnouncer) -> None:
+        self.late = late
+        self.announcer = announcer
+
+    async def on_notification(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
+    ) -> Any:
+        if context.method == "notifications/initialized":
+            self.late.answer.set()
+            await until(lambda: not self.announcer.listening)
+        return await call_next(context)
+
+
+async def test_a_switch_during_the_handshake_still_reaches_the_client(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    server.middleware.insert(0, SwitchDuringHandshake(late, announcer))
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        await changes.seen.wait()
+        assert "search_in_book" in await tool_names(mcp)
