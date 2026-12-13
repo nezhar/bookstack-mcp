@@ -454,7 +454,8 @@ def _file_stream(spec: FileSpec) -> IO[bytes] | None:
 
 
 def _file_positions(files: Mapping[str, FileSpec] | None) -> dict[str, int | None]:
-    """Where each file stream starts, so a retry can rewind it; ``None`` if it cannot seek."""
+    """Where each file stream starts, so a retry can rewind it; ``None`` if it cannot seek,
+    including a file-like object with only ``read()``."""
     positions: dict[str, int | None] = {}
     for name, spec in (files or {}).items():
         stream = _file_stream(spec)
@@ -462,7 +463,7 @@ def _file_positions(files: Mapping[str, FileSpec] | None) -> dict[str, int | Non
             continue
         try:
             positions[name] = stream.tell() if stream.seekable() else None
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             positions[name] = None
     return positions
 
@@ -480,7 +481,7 @@ def _rewind_files(
             continue
         try:
             stream.seek(position)
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             return False
     return True
 

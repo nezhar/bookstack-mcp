@@ -383,6 +383,27 @@ async def test_upload_with_unseekable_stream_is_not_retried() -> None:
     assert len(script.requests) == 1
 
 
+class ReadOnlyStream:
+    """A file object with only read(): no seekable(), tell() or seek()."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._data.read(size)
+
+
+async def test_upload_from_a_read_only_object_is_sent_once() -> None:
+    fake = FakeTime()
+    script = Script(status(429, **{"Retry-After": "1"}), OK)
+    stream: Any = ReadOnlyStream(b"data")
+    async with make_client(script, fake) as client:
+        with pytest.raises(BookStackRateLimited):
+            await client.post_multipart("/attachments", {"name": "a"}, {"file": ("a.bin", stream)})
+    assert len(script.requests) == 1
+    assert b"data" in script.requests[0].content
+
+
 async def test_upload_from_bytes_is_retried_on_429() -> None:
     fake = FakeTime()
     script = Script(status(429), OK)
