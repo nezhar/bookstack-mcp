@@ -115,6 +115,29 @@ async def test_after_heading_lands_right_below_the_heading(
     assert "## Setup\n\nRead this first.\n\nInstall." in stored
 
 
+async def test_content_for_a_heading_in_a_list_item_stays_in_the_item(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    markdown = "1. ## Install\n\n   Existing instructions.\n2. ## Usage\n\n   Run it.\n"
+    page = create_page(admin_client, sandbox_book, markdown=markdown)
+
+    for content, position in (("Read this first.", "after_heading"), ("Restart.", "section_end")):
+        result = await append(
+            server, page_id=page["id"], content=content, position=position, section="Install"
+        )
+        assert not result.is_error, result.content
+        assert result.structured_content["verified"] is True
+
+    # BookStack renders one list, the new paragraphs inside the first item.
+    stored = read_page(admin_client, page["id"])["html"]
+    assert stored.count("<ol") == 1
+    items = [
+        " ".join(re.sub(r"<[^>]*>", " ", item).split())
+        for item in re.findall(r"<li\b[^>]*>(.*?)</li>", stored, re.DOTALL)
+    ]
+    assert items == ["Install Read this first. Existing instructions. Restart.", "Usage Run it."]
+
+
 async def test_plain_text_on_an_html_page_arrives_as_a_paragraph(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:

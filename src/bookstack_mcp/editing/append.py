@@ -37,6 +37,8 @@ _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
 _LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+# A line break followed by a line with something on it.
+_BEFORE_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)(?=[^\r\n])")
 # An HTML start tag; quoted attribute values may hold '>'.
 _HTML_START_TAG = re.compile(r"""<([A-Za-z][A-Za-z0-9-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>""")
 _HTML_VOID = frozenset(
@@ -100,6 +102,7 @@ def insert(
     content = prepare_content(content, field)
 
     tail = ""
+    indent = 0
     if section is None:
         at = _back_over_space(text, 0, len(text))
     else:
@@ -110,8 +113,15 @@ def insert(
         section_end = heading.offset + heading.section_length
         if position == "after_heading":
             at = heading_end
+            indent = heading.indent
         else:
             at = _back_over_space(text, heading_end, section_end)
+            # In a list item, the content stays in the item, unless the section runs on
+            # past it (to a line indented less): then it follows that line.
+            if heading.indent and at > heading_end:
+                indent = min(heading.indent, _indent_of_line(text, at))
+            else:
+                indent = heading.indent
             following = next((h for h in outline if h.offset == section_end), None)
             if field == "html" and following is not None:
                 at = _back_over_start_tags(text, heading_end, at)
@@ -125,7 +135,10 @@ def insert(
         # heading's own line break.
         tail = separator
         after = _LINE_BREAK.sub("", after, count=1)
-    return before + (separator if before else "") + content + tail + after
+    inserted = (separator if before else "") + content
+    if indent:
+        inserted = _BEFORE_LINE.sub(lambda m: m.group(0) + " " * indent, inserted)
+    return before + inserted + tail + after
 
 
 def prepare_content(content: str, field: SourceField) -> str:
@@ -170,3 +183,18 @@ def _back_over_space(text: str, start: int, end: int) -> int:
     while end > start and text[end - 1].isspace():
         end -= 1
     return end
+
+
+def _indent_of_line(text: str, at: int) -> int:
+    """The indentation, in columns (a tab to the next multiple of 4), of the line holding
+    the character before ``at``."""
+    start = max(text.rfind("\n", 0, at), text.rfind("\r", 0, at)) + 1
+    columns = 0
+    for char in text[start:at]:
+        if char == " ":
+            columns += 1
+        elif char == "\t":
+            columns += 4 - columns % 4
+        else:
+            break
+    return columns

@@ -175,17 +175,19 @@ def test_after_heading_goes_below_a_setext_underline(underline: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "section"),
+    ("text", "section", "indent"),
     [
-        ("#1 priority\n---\n\nBody text.\n", "#1 priority"),
-        ("Line one\nLine two\n---\n\nBody text.\n", "Line one Line two"),
-        ("- Item heading\n  ---\n\nBody text.\n", "Item heading"),
+        ("#1 priority\n---\n\nBody text.\n", "#1 priority", ""),
+        ("Line one\nLine two\n---\n\nBody text.\n", "Line one Line two", ""),
+        ("- Item heading\n  ---\n\nBody text.\n", "Item heading", "  "),
     ],
 )
-def test_after_heading_goes_below_the_whole_setext_heading(text: str, section: str) -> None:
+def test_after_heading_goes_below_the_whole_setext_heading(
+    text: str, section: str, indent: str
+) -> None:
     out = insert(text, "New para", "markdown", position="after_heading", section=section)
     heading = text[: text.index("\n\nBody")]
-    assert out == f"{heading}\n\nNew para\n\nBody text.\n"
+    assert out == f"{heading}\n\n{indent}New para\n\nBody text.\n"
     assert [h.text for h in build_outline(out, "markdown")] == [section]
 
 
@@ -235,3 +237,62 @@ def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
     assert out.startswith(
         '## Install\n1. Click Save\n<img src="a.png" alt="">\n\nAdded\n## Configure'
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "section", "expected"),
+    [
+        (
+            "- ## Install\n\n  Existing instructions.\n",
+            "Install",
+            "- ## Install\n\n  New instructions.\n\n  Existing instructions.\n",
+        ),
+        (
+            "1. ## Install\n   Existing.\n2. ## Usage\n",
+            "Install",
+            "1. ## Install\n\n   New instructions.\n\n   Existing.\n2. ## Usage\n",
+        ),
+        (
+            "- outer\n  - ### Deep\n    Text.\n",
+            "Deep",
+            "- outer\n  - ### Deep\n\n    New instructions.\n\n    Text.\n",
+        ),
+        ("- Install\n  ---\n", "Install", "- Install\n  ---\n\n  New instructions.\n"),
+        ("-\t## Install\n", "Install", "-\t## Install\n\n    New instructions.\n"),
+    ],
+)
+def test_after_heading_in_a_list_item_stays_in_the_item(
+    text: str, section: str, expected: str
+) -> None:
+    out = insert(text, "New instructions.", "markdown", position="after_heading", section=section)
+    assert out == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "1. ## Install\n   Existing.\n2. ## Usage\n   Run.\n",
+            "1. ## Install\n   Existing.\n\n   New.\n   ```\n   <b>\n   ```\n"
+            "2. ## Usage\n   Run.\n",
+        ),
+        # An empty section: right below the heading, in its item.
+        (
+            "1. ## Install\n2. ## Usage\n",
+            "1. ## Install\n\n   New.\n   ```\n   <b>\n   ```\n2. ## Usage\n",
+        ),
+        # A nested list in the section: the content goes to the heading's item.
+        (
+            "- ## Install\n  - step\n    more\n- ## Usage\n",
+            "- ## Install\n  - step\n    more\n\n  New.\n  ```\n  <b>\n  ```\n- ## Usage\n",
+        ),
+        # The section runs on after the list: the content follows it at the top level.
+        (
+            "- ## Install\n  Existing.\n\nAfter the list.\n# Next\n",
+            "- ## Install\n  Existing.\n\nAfter the list.\n\nNew.\n```\n<b>\n```\n# Next\n",
+        ),
+    ],
+)
+def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str) -> None:
+    out = insert(text, "New.\n```\n<b>\n```", "markdown", position="section_end", section="Install")
+    assert out == expected

@@ -94,6 +94,8 @@ class Heading:
     runs to the next heading of the same or a higher level, or to the end.
     ``heading_length`` covers the heading itself: its line, its lines down to a setext
     underline, or the element up to ``</hN>``, without a line break after it.
+    ``indent`` is the content column of the markdown list item holding the heading (0 at
+    the top level, and in HTML): content indented by it stays in the item.
     """
 
     level: int
@@ -103,6 +105,7 @@ class Heading:
     length: int
     section_length: int
     heading_length: int
+    indent: int = 0
 
 
 def build_outline(text: str, field: SourceField) -> list[Heading]:
@@ -112,12 +115,12 @@ def build_outline(text: str, field: SourceField) -> list[Heading]:
     # still open on a stack, and close those a new heading ends.
     section_ends = [len(text)] * len(raw)
     open_sections: list[int] = []
-    for i, (level, _, _, offset, _) in enumerate(raw):
+    for i, (level, _, _, offset, _, _) in enumerate(raw):
         while open_sections and raw[open_sections[-1]][0] >= level:
             section_ends[open_sections.pop()] = offset
         open_sections.append(i)
     headings: list[Heading] = []
-    for i, (level, title, anchor, offset, end) in enumerate(raw):
+    for i, (level, title, anchor, offset, end, indent) in enumerate(raw):
         next_any = raw[i + 1][3] if i + 1 < len(raw) else len(text)
         headings.append(
             Heading(
@@ -128,6 +131,7 @@ def build_outline(text: str, field: SourceField) -> list[Heading]:
                 next_any - offset,
                 section_ends[i] - offset,
                 end - offset,
+                indent,
             )
         )
     return headings
@@ -191,8 +195,9 @@ def _path_key(path: str) -> str:
     return _PATH_SEP.join(part.strip() for part in path.split(">")).casefold()
 
 
-# (level, text, anchor, offset, end): where the heading starts and where it ends.
-_RawHeading = tuple[int, str, str | None, int, int]
+# (level, text, anchor, offset, end, indent): where the heading starts and where it ends,
+# and the content column of the list item holding it.
+_RawHeading = tuple[int, str, str | None, int, int, int]
 
 
 @dataclass(slots=True)
@@ -280,7 +285,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             if underline := _MD_SETEXT.match(rest):
                 level = 1 if underline.group(1)[0] == "=" else 2
                 title = _heading_text("\n".join(para.lines))
-                found.append((level, title, None, para.offset, here + len(line)))
+                found.append((level, title, None, para.offset, here + len(line), para.column))
                 para = None
                 continue
             columns = _table_columns(rest)
@@ -320,7 +325,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
         elif kind == "atx":
             if heading := _MD_HEADING.match(rest):
                 title = _heading_text(heading.group(2))
-                found.append((len(heading.group(1)), title, None, here, here + len(line)))
+                found.append((len(heading.group(1)), title, None, here, here + len(line), column))
         elif kind == "quote":
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
@@ -454,5 +459,7 @@ def _html_headings(text: str) -> list[_RawHeading]:
         id_match = _HTML_ID.search(match.group(2))
         anchor = next((g for g in id_match.groups() if g is not None), None) if id_match else None
         title = _HTML_COMMENT.sub("", text[match.start(3) : match.end(3)])
-        found.append((int(match.group(1)), plain_text(title), anchor, match.start(), match.end()))
+        found.append(
+            (int(match.group(1)), plain_text(title), anchor, match.start(), match.end(), 0)
+        )
     return found

@@ -74,8 +74,10 @@ wrapped in &lt;p&gt; paragraphs. position "end" appends to the page; "section_en
 the end of the named section, after its subsections and before the next heading of
 the same or a higher level; "after_heading" puts it right below the heading. Name the
 section by its heading text; read_page with format="outline" lists the headings.
-Existing content is never changed. The result has sizes, a diff, where the content
-landed and whether the re-read page holds it (verified); it never contains the page.
+Under a markdown heading inside a list item, the content is indented to stay in the
+item: do not indent it yourself. Existing content is never changed. The result has
+sizes, a diff, where the content landed and whether the re-read page holds it
+(verified); it never contains the page.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
