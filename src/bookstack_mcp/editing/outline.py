@@ -134,12 +134,12 @@ def find_section(outline: Sequence[Heading], name: str) -> Heading:
             return outline[by_path[0]]
         if by_path:
             raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in by_path])
-    partial = [h for h in outline if wanted in h.text.casefold()]
+    partial = [i for i, h in enumerate(outline) if wanted in h.text.casefold()]
     if not partial:
         raise SectionNotFound(name, [h.text for h in outline])
     if len(partial) > 1:
-        raise SectionAmbiguous(name, [h.text for h in partial])
-    return partial[0]
+        raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in partial])
+    return outline[partial[0]]
 
 
 _PATH_SEP = " > "

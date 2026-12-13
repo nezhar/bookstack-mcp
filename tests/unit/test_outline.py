@@ -246,8 +246,18 @@ def test_find_section_unique_substring() -> None:
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")
-    assert err.value.candidates == ["Install on Linux", "Install on macOS"]
-    assert "Install on macOS" in str(err.value)
+    assert err.value.candidates == ["Install > Install on Linux", "Install > Install on macOS"]
+    assert "Install > Install on macOS" in str(err.value)
+
+
+def test_ambiguous_partial_name_lists_paths_that_tell_repeated_headings_apart() -> None:
+    outline = build_outline(API, "markdown")
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "exam")
+    assert err.value.candidates == ["API > GET /books > Example", "API > POST /books > Example"]
+    # Each listed path finds its heading.
+    found = [find_section(outline, path) for path in err.value.candidates]
+    assert [API[h.offset :].split("\n")[1] for h in found] == ["get", "post"]
 
 
 def test_find_section_not_found_lists_headings() -> None:

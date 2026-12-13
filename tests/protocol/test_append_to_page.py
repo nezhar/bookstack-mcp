@@ -163,14 +163,18 @@ async def test_plain_text_on_html_page_becomes_paragraphs(
 
 
 @pytest.mark.parametrize(
-    ("section", "expected"),
+    ("section", "expected", "listed"),
     [
-        ("Missing", "No section matches 'Missing'. Available headings:"),
-        ("U", "matches several headings"),
+        ("Missing", "No section matches 'Missing'. Available headings:", ("Usage", "Upgrade")),
+        ("U", "matches several headings", ("Guide > Usage", "Guide > Upgrade")),
     ],
 )
 async def test_bad_section_lists_headings_and_points_to_the_outline(
-    make_server: MakeServer, fake_bookstack: PageStore, section: str, expected: str
+    make_server: MakeServer,
+    fake_bookstack: PageStore,
+    section: str,
+    expected: str,
+    listed: tuple[str, str],
 ) -> None:
     fake_bookstack.page(7, markdown="# Guide\n\n## Usage\n\n## Upgrade\n")
     result = await call(
@@ -183,7 +187,7 @@ async def test_bad_section_lists_headings_and_points_to_the_outline(
     assert result.is_error
     message = result.content[0].text
     assert expected in message
-    assert "'Usage'" in message and "'Upgrade'" in message
+    assert all(f"'{heading}'" in message for heading in listed)
     assert 'read_page with format="outline"' in message
     assert fake_bookstack.puts == []
 
