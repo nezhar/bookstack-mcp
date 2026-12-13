@@ -82,7 +82,7 @@ class UpdatedPage(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
-@tool(Toolset.CORE, write=True)
+@tool(Toolset.CORE, write=True, idempotent=True)
 async def update_page(
     page_id: Annotated[int, Field(description="The page's id.", ge=1)],
     name: Annotated[
@@ -206,8 +206,8 @@ async def update_page(
                 if not allow_format_change:
                     raise ToolError(
                         f"Page {page_id} is stored as {source.field}; sending {field} would "
-                        f"convert it to a {field} page. Send {source.field} instead, or set "
-                        "allow_format_change=true to convert it.",
+                        f"convert it to {'an' if field == 'html' else 'a'} {field} page. Send "
+                        f"{source.field} instead, or set allow_format_change=true to convert it.",
                         log_level=logging.WARNING,
                     )
                 converted.append(source.field)

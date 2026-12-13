@@ -146,10 +146,22 @@ async def test_html_page_takes_html(make_server: MakeServer, fake_bookstack: Met
 
 
 @pytest.mark.parametrize(
-    ("stored", "args", "sent"),
+    ("stored", "args", "sent", "refusal"),
     [
-        ({"markdown": "# Text"}, {"html": "<p>Text</p>"}, "html"),
-        ({"raw_html": "<p>Text</p>", "editor": "wysiwyg"}, {"markdown": "Text here"}, "markdown"),
+        (
+            {"markdown": "# Text"},
+            {"html": "<p>Text</p>"},
+            "html",
+            "Page 7 is stored as markdown; sending html would convert it to an html page. Send "
+            "markdown instead, or set allow_format_change=true to convert it.",
+        ),
+        (
+            {"raw_html": "<p>Text</p>", "editor": "wysiwyg"},
+            {"markdown": "Text here"},
+            "markdown",
+            "Page 7 is stored as html; sending markdown would convert it to a markdown page. "
+            "Send html instead, or set allow_format_change=true to convert it.",
+        ),
     ],
 )
 async def test_format_change_needs_the_flag(
@@ -158,13 +170,12 @@ async def test_format_change_needs_the_flag(
     stored: dict[str, str],
     args: dict[str, str],
     sent: str,
+    refusal: str,
 ) -> None:
     add_page(fake_bookstack, 7, **stored)
     result = await call(make_server(tools=[update_page]), page_id=7, **args)
     assert result.is_error
-    message = result.content[0].text
-    assert "allow_format_change" in message
-    assert f"sending {sent}" in message
+    assert result.content[0].text == refusal
     assert fake_bookstack.puts == []
 
     result = await call(
@@ -576,6 +587,8 @@ async def test_annotations_and_read_only_mode(make_server: MakeServer) -> None:
     assert listed.annotations is not None
     assert listed.annotations.read_only_hint is False
     assert listed.annotations.destructive_hint is False
+    # Every field is set to the value given, so a repeated call leaves the page as it was.
+    assert listed.annotations.idempotent_hint is True
     assert "deps" not in listed.input_schema["properties"]
     assert "replaces ALL" in listed.input_schema["properties"]["tags"]["description"]
     assert "REPLACES THE WHOLE TAG SET" in " ".join((listed.description or "").split())

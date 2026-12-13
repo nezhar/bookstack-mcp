@@ -460,7 +460,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 ## `update_page`
 
 - Toolset: `core`
-- Kind: write
+- Kind: write, idempotent
 
 Update a page: rename it, replace its whole content, replace its tags, move or reorder it.
 
