@@ -679,6 +679,20 @@ async def test_a_retry_slot_dropped_past_the_budget_is_given_back() -> None:
     assert len(script.requests) == 11
 
 
+async def test_a_used_slot_cannot_be_given_back() -> None:
+    # Both requests went out; giving their slots back afterwards (a cancel that comes too
+    # late) must not free them for the next request, which would then break the minute's cap.
+    fake = FakeTime()
+    bucket = TokenBucket(2, burst=2, clock=fake.clock, sleep=fake.sleep)
+    first, second = await bucket.reserve(), await bucket.reserve()
+    assert first is not None and second is not None
+    bucket.use(first)
+    bucket.use(second)
+    bucket.release(second)
+    bucket.release(first)
+    assert await bucket.acquire() == pytest.approx(60.0)
+
+
 @pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
 async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> None:
     # Requests arrive faster than the rate; a third of the waiting ones are cancelled at
