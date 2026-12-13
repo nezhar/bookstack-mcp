@@ -155,8 +155,14 @@ def compare_pages(stored: str, sent: str) -> tuple[bool, int]:
 
 def uploaded_image(url: str) -> bool:
     """Whether ``url`` is where BookStack serves an image it uploaded: ``/uploads/images/…``
-    under the instance's URL, or under its storage URL when images live elsewhere."""
-    return _URL.fullmatch(url) is not None and "/uploads/images/" in url
+    in the path, under the instance's URL or under its storage URL when images live
+    elsewhere."""
+    if _URL.fullmatch(url) is None:
+        return False
+    try:
+        return "/uploads/images/" in urllib.parse.urlsplit(url).path
+    except ValueError:  # such as a bracketed host that does not close
+        return False
 
 
 @functools.lru_cache(maxsize=4)

@@ -447,6 +447,18 @@ UPLOAD = "http://bs.test/uploads/images/gallery/2026-12/embedded-image-abcdefgh.
         # Only an uploaded image's URL stands in for the data URI.
         ("![a](data:image/png;base64,AA==)", "![a](https://elsewhere.example/a.png)", False),
         ("![a](data:image/png;base64,AA==)", "![a](not-an-upload)", False),
+        (
+            "![a](data:image/png;base64,AA==)",
+            "![a](https://evil.example/x.png?/uploads/images/)",
+            False,
+        ),
+        (
+            "![a](data:image/png;base64,AA==)",
+            "![a](https://cdn.example/s3/uploads/images/a.png)",
+            True,
+        ),
+        # Not a URL that can be split: the host's bracket does not close.
+        ("![a](data:image/png;base64,AA==)", "![a](http://[::1/uploads/images/a.png)", False),
     ],
 )
 def test_full_markdown_replacement_allows_for_extracted_images(
@@ -487,7 +499,15 @@ def test_embedded_image_bookstack_dropped_is_unverified_and_counted(
 def test_html_embedded_image_must_come_back_as_an_upload() -> None:
     sent = '<p><img src="data:image/png;base64,AAAA" alt="a"></p>'
     checks = Checks([], [], must_equal=sent)
-    for src in ("https://elsewhere.example/a.png", "a.png", "data:image/png;base64,AAAA"):
+    for src in (
+        "https://elsewhere.example/a.png",
+        "a.png",
+        "data:image/png;base64,AAAA",
+        # The path must hold /uploads/images/, not the query or the fragment.
+        "https://evil.example/x.png?/uploads/images/",
+        "https://evil.example/x.png?u=/uploads/images/a.png",
+        "https://evil.example/x.png#/uploads/images/a.png",
+    ):
         stored = f'<p id="bkmrk-"><img src="{src}" alt="a"></p>'
         assert verify(stored, "html", checks) == Verification(False, 1)
     assert verify(f'<p id="bkmrk-"><img src="{UPLOAD}" alt="a"></p>', "html", checks).verified
