@@ -162,6 +162,35 @@ async def test_startup_does_not_retry_auth_errors(monkeypatch: pytest.MonkeyPatc
     assert system.version == "v26.05.0"
 
 
+@pytest.mark.parametrize(
+    ("answers", "attempts"),
+    [
+        ([httpx2.Response(401, json={"error": {"message": "No token"}})], 1),
+        ([httpx2.Response(503), httpx2.Response(403)], 2),
+        ([httpx2.ConnectError("refused")] * 3, 3),
+    ],
+    ids=["not retried", "retried once", "all attempts"],
+)
+async def test_startup_warning_counts_the_attempts_made(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answers: list[Any],
+    attempts: int,
+) -> None:
+    monkeypatch.setattr(cli, "SYSTEM_RETRY_DELAY_S", 0)
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async with client_for(handler) as client:
+        await cli.startup_system(settings(), client)
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.__dict__["attempts"] == attempts
+
+
 async def test_startup_retry_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "SYSTEM_RETRY_DELAY_S", 0)
     answers: list[Any] = [httpx2.Response(503), httpx2.Response(200, json=SYSTEM)]

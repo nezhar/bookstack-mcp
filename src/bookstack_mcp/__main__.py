@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from dataclasses import dataclass
 from typing import NoReturn
 
 from bookstack_mcp import __version__
@@ -90,9 +91,23 @@ def make_client(
     )
 
 
-async def read_system(client: BookStackClient, *, attempts: int, delay_s: float) -> SystemInfo:
-    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`."""
+@dataclass
+class _Probe:
+    """Counts the startup probe's attempts, so the warning can say how many were made."""
+
+    attempts: int = 0
+
+
+async def read_system(
+    client: BookStackClient, *, attempts: int, delay_s: float, probe: _Probe | None = None
+) -> SystemInfo:
+    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`.
+
+    `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
+    """
+    probe = probe or _Probe()
     for attempt in range(1, attempts + 1):
+        probe.attempts = attempt
         try:
             return await client.system()
         except _RETRYABLE:
@@ -114,22 +129,25 @@ def fallback_system(settings: Settings) -> SystemInfo:
 
 async def startup_system(settings: Settings, client: BookStackClient) -> SystemInfo:
     """Read `/api/system`, falling back to the oldest supported version with a warning."""
+    probe = _Probe()
     try:
         async with asyncio.timeout(SYSTEM_DEADLINE_S):
             system = await read_system(
-                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S
+                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
             )
     except TimeoutError:
         logger.warning(
             f"BookStack did not answer /api/system within {SYSTEM_DEADLINE_S:g} s; starting "
-            f"anyway and assuming the oldest supported BookStack version {OLDEST_SUPPORTED_VERSION}"
+            "anyway and assuming the oldest supported BookStack version "
+            f"{OLDEST_SUPPORTED_VERSION}",
+            extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
     except BookStackError as exc:
         logger.warning(
             "could not read /api/system; starting anyway and assuming the oldest supported "
             f"BookStack version {OLDEST_SUPPORTED_VERSION}. {exc}",
-            extra={"attempts": SYSTEM_ATTEMPTS},
+            extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
     try:
