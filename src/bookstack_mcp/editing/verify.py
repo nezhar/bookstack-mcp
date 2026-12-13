@@ -145,7 +145,9 @@ def checks_for_edits(
     a blank line before a table) is counted exactly.
 
     When the edits change the page, the stored text must also differ from ``before``,
-    so a write that was ignored never passes, even when every fragment check would.
+    so a write that was ignored never passes, even when every fragment check would. For
+    HTML only BookStack's own rewrites do not count as a change: whitespace, character
+    references that stand for other characters, and escaped versus real tags do.
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_not_contain: list[Removed] = []
@@ -169,7 +171,7 @@ def checks_for_edits(
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
             must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
-    changed = after != before if field == "markdown" else markup(after) != markup(before)
+    changed = after != before if field == "markdown" else not same_page(after, before)
     return Checks(must_contain, must_not_contain, must_change=before if changed else None)
 
 

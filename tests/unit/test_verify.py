@@ -319,6 +319,47 @@ def test_edit_replacing_escaped_text_with_markup_is_checked_on_the_markup() -> N
 
 
 @pytest.mark.parametrize(
+    ("before", "old", "new"),
+    [
+        ('<pre id="bkmrk-x">def f():\n  return 1</pre>', "\n  return", "\n    return"),
+        ('<p id="bkmrk-10">10&nbsp;EUR</p>', "10&nbsp;EUR", "10 EUR"),
+        ('<p id="bkmrk-a">a b</p>', "a b", "a&nbsp;b"),
+        ('<p id="bkmrk-a">a&lt;b&gt;</p>', "a&lt;b&gt;", "a<b></b>"),
+    ],
+)
+def test_whitespace_or_entity_edit_on_an_unchanged_page_is_unverified(
+    before: str, old: str, new: str
+) -> None:
+    edits = [Edit(old, new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert checks.must_change == before
+    assert not verify(before, "html", checks).verified
+    assert verify(after, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("<br/>", "<br>"),
+        ("class='x'", 'class="x"'),
+        ("caf&eacute;", "café"),
+        ('checked="checked"', "checked"),
+        ('href="a%20b"', 'href="a b"'),
+        ("</P>", "</p>"),
+    ],
+)
+def test_edit_that_bookstack_rewrites_back_needs_no_change(old: str, new: str) -> None:
+    before = (
+        '<p id="bkmrk-a">caf&eacute;<br/><input type="checkbox" checked="checked"></p>'
+        "<P class='x'><a href=\"a%20b\">l</a></P>"
+    )
+    edits = [Edit(old, new)]
+    after = apply_edits(before, edits).text
+    assert checks_for_edits(before, after, edits, "html").must_change is None
+
+
+@pytest.mark.parametrize(
     ("sent", "stored"),
     [
         ("<pre>a\n    b</pre>", '<pre id="bkmrk-a-b">a\n b</pre>'),
