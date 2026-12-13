@@ -450,3 +450,64 @@ async def test_result_says_which_format_the_content_is_in(
     )
     out = await call(server, page_id=2)
     assert (out["format"], out["content_format"]) == ("markdown", "html")
+
+
+# Two endpoints with an "Example" each; the first one's sits in a quote, so BookStack's markdown
+# view has only the second. The parents' icons make them read differently in the view.
+API_RAW_HTML = (
+    '<h2><img src="get.png" alt="GET"> /books</h2><p>List books.</p>'
+    "<blockquote><h3>Example</h3><p>books example</p></blockquote>"
+    '<h2><img src="get.png" alt="GET"> /pages</h2><p>List pages.</p>'
+    "<h3>Example</h3><p>pages example</p>"
+)
+API_EXPORT = (
+    "# API\n\n## ![GET](get.png) /books\n\nList books.\n\n> ### Example\n> \n> books example\n\n"
+    "## ![GET](get.png) /pages\n\nList pages.\n\n### Example\n\npages example"
+)
+# A collapsible block: its heading stays one in the view, but the next one does not.
+DETAILS_RAW_HTML = (
+    "<h2>List books</h2><details><summary>Show</summary><h3>Example</h3><p>books example</p>"
+    "</details><h2>List pages</h2><h3>Example</h3><p>pages example</p>"
+)
+DETAILS_EXPORT = (
+    "# Guide\n\n## List books\n\n<details><summary>Show</summary>\n\n### Example\n\n"
+    "books example\n\n</details>## List pages\n\n### Example\n\npages example"
+)
+
+
+@pytest.fixture
+def repeated(fake_bookstack: TextFakeBookStack) -> TextFakeBookStack:
+    for page_id, name, raw_html, export in (
+        (10, "API", API_RAW_HTML, API_EXPORT),
+        (11, "Guide", DETAILS_RAW_HTML, DETAILS_EXPORT),
+    ):
+        fake_bookstack.add(
+            "GET",
+            f"/api/pages/{page_id}",
+            page(page_id, name=name, editor="wysiwyg", raw_html=raw_html),
+        )
+        fake_bookstack.add_text("GET", f"/api/pages/{page_id}/export/markdown", export)
+    return fake_bookstack
+
+
+async def test_repeated_section_is_never_taken_from_another_place(
+    make_server: MakeServer, repeated: TextFakeBookStack
+) -> None:
+    server = make_server(tools=[read_page])
+    books = await call(server, page_id=10, section="/books > Example")
+    pages = await call(server, page_id=10, section="/pages > Example")
+    listed = await call(server, page_id=11, section="List books > Example")
+    last = await call(server, page_id=11, section="List pages > Example")
+    whole = await call(server, page_id=11, section="List books")
+
+    assert books["content"] == "<h3>Example</h3><p>books example</p></blockquote>"
+    assert (books["content_format"], books["notes"]) == ("html", [SECTION_FROM_SOURCE_NOTE])
+    assert "pages example" in pages["content"]
+    assert "books example" not in pages["content"]
+    # The view's section would run on into "List pages": the stored HTML's is used instead.
+    assert listed["content"] == "<h3>Example</h3><p>books example</p></details>"
+    assert listed["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert whole["content_format"] == "html"
+    assert "List pages" not in whole["content"]
+    assert last["content"] == "### Example\n\npages example"
+    assert (last["content_format"], last["notes"]) == ("markdown", [HTML_ANCHOR_NOTE])

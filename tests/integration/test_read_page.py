@@ -231,3 +231,28 @@ async def test_html_sections_when_the_markdown_view_has_other_headings(
     assert "Upgrade." not in note["content"]
     assert upgrades["content"].startswith("## Note on upgrades")
     assert upgrades["notes"] == [HTML_ANCHOR_NOTE]
+
+
+async def test_repeated_html_section_is_never_taken_from_another_place(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The first "Example" sits in a quote, so the markdown view has only the second one, and
+    # the icons make the parent headings read differently there.
+    html = (
+        '<h2><img src="get.png" alt="GET"> /books</h2><p>List books.</p>'
+        "<blockquote><h3>Example</h3><p>books example</p></blockquote>"
+        '<h2><img src="get.png" alt="GET"> /pages</h2><p>List pages.</p>'
+        "<h3>Example</h3><p>pages example</p>"
+    )
+    page = create_page(admin_client, sandbox_book, name="API", html=html)
+    view = await read(mcp, page_id=page["id"])
+    assert "> ### Example" in view["content"]
+
+    books = await read(mcp, page_id=page["id"], section="/books > Example")
+    pages = await read(mcp, page_id=page["id"], section="/pages > Example")
+
+    assert books["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert "books example" in books["content"]
+    assert "pages example" not in books["content"]
+    assert "pages example" in pages["content"]
+    assert "books example" not in pages["content"]

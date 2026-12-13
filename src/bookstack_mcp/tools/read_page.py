@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -42,9 +43,9 @@ EXPORT_TOO_LARGE_NOTE = (
     f"{MAX_EXPORT_BYTES // (1024 * 1024)} MiB: this is the stored HTML source instead."
 )
 SECTION_FROM_SOURCE_NOTE = (
-    "This page is stored as HTML, and in its markdown view this section's heading is no "
-    "heading (it sits in a quote, list, table or raw HTML there): this is the section of the "
-    "stored HTML source instead."
+    "This page is stored as HTML, and its markdown view cannot be matched to this section for "
+    "sure (a heading there is no heading in the view, as in a quote, list, table or raw HTML, "
+    "reads differently, or repeats): this is the section of the stored HTML source instead."
 )
 
 
@@ -313,15 +314,12 @@ def _view_section(
     stored: Sequence[Heading], view: Sequence[Heading], section: str
 ) -> tuple[Heading, Heading | None]:
     """For an HTML page read as its markdown view: the heading ``section`` names, and the
-    view's heading at the same place, or ``None`` when the view has no heading there.
+    view's heading of the same section, or ``None`` when the view cannot be told to hold it.
 
     ``section`` is matched against the stored HTML's headings, as format="outline" lists
-    them ("Install the tool", not the view's "Install **the tool**"). The view can have other
-    headings than the HTML: an empty heading is left out, and one in a quote, list item,
-    table cell or raw HTML is no heading there. So the two outlines are matched in order on
-    their level and text, without markdown markup, and a heading of the HTML without a
-    match has no place in the view. A name found only in the view (as it writes it) is used
-    there; a name found in neither raises ``SectionNotFound`` with the HTML's headings.
+    them ("Install the tool", not the view's "Install **the tool**"). A name found only in
+    the view (as it writes it) is used there; a name found in neither raises
+    ``SectionNotFound`` with the HTML's headings.
     """
     try:
         wanted = find_section(stored, section)
@@ -332,26 +330,86 @@ def _view_section(
             raise SectionNotFound(section, [h.text for h in stored]) from None
         return heading, heading
     index = next(i for i, h in enumerate(stored) if h is wanted)
-    return wanted, _matching_headings(stored, view).get(index)
+    return wanted, _view_heading(stored, view, index)
 
 
 _VIEW_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _VIEW_MARKUP = re.compile(r"[\\*_`~]")
 
+_HeadingKey = tuple[int, str]
 
-def _heading_key(heading: Heading) -> tuple[int, str]:
+
+def _heading_key(heading: Heading) -> _HeadingKey:
     """A heading's level and text, compared without markdown links, emphasis, code marks,
     escapes, case or extra spaces, so an HTML heading and its markdown agree."""
     text = _VIEW_MARKUP.sub("", _VIEW_LINK.sub(r"\1", heading.text))
     return heading.level, " ".join(text.split()).casefold()
 
 
-def _matching_headings(stored: Sequence[Heading], view: Sequence[Heading]) -> dict[int, Heading]:
-    """For each index into ``stored``, the heading of ``view`` it matches, in order."""
-    matcher = SequenceMatcher(
-        None, [_heading_key(h) for h in stored], [_heading_key(h) for h in view], autojunk=False
+def _view_heading(stored: Sequence[Heading], view: Sequence[Heading], index: int) -> Heading | None:
+    """The view's heading for ``stored[index]`` when the view's section under it is surely the
+    same section; else ``None``.
+
+    The view's headings are the stored ones in order, less those it writes as no heading:
+    empty ones, and ones in a quote, list item, table cell or raw HTML. ``_sure_pairs`` pairs
+    the headings that can stand for only one stored heading. The section is the view's when
+    its heading is so paired with ``stored[index]``, and the heading that ends it in the view
+    with the one that ends it in the HTML (an empty heading does not count there, as the view
+    leaves it out), or when both run to the end. Otherwise a missing, repeated or differently
+    written heading could make the view's section another one, or longer.
+    """
+    stored_keys = [_heading_key(h) for h in stored]
+    view_keys = [_heading_key(h) for h in view]
+    sure = _sure_pairs(stored_keys, view_keys)
+    start = next((j for j, i in sure.items() if i == index), None)
+    if start is None:
+        return None
+    level = stored[index].level
+    stored_end = next(
+        (
+            i
+            for i in range(index + 1, len(stored))
+            if stored[i].level <= level and stored_keys[i][1]
+        ),
+        None,
     )
-    return {i + k: view[j + k] for i, j, size in matcher.get_matching_blocks() for k in range(size)}
+    view_end = next((j for j in range(start + 1, len(view)) if view[j].level <= level), None)
+    if stored_end is None or view_end is None:
+        return view[start] if stored_end is None and view_end is None else None
+    return view[start] if sure.get(view_end) == stored_end else None
+
+
+def _sure_pairs(stored: Sequence[_HeadingKey], view: Sequence[_HeadingKey]) -> dict[int, int]:
+    """The view's headings that can stand for one stored heading only: view index to stored
+    index.
+
+    Each view heading is matched, in order, to the earliest stored heading it can be, and then
+    from the end to the latest one. Where both agree, every in-order matching pairs the two.
+    Takes O(n log n) time for n headings.
+    """
+    places: defaultdict[_HeadingKey, list[int]] = defaultdict(list)
+    for i, key in enumerate(stored):
+        places[key].append(i)
+    earliest: list[int | None] = []
+    floor = 0
+    for key in view:
+        spots = places.get(key, [])
+        at = bisect_left(spots, floor)
+        if at < len(spots):
+            floor = spots[at] + 1
+            earliest.append(spots[at])
+        else:
+            earliest.append(None)
+    sure: dict[int, int] = {}
+    ceiling = len(stored) - 1
+    for j in range(len(view) - 1, -1, -1):
+        spots = places.get(view[j], [])
+        at = bisect_right(spots, ceiling) - 1
+        if at >= 0:
+            ceiling = spots[at] - 1
+            if earliest[j] == spots[at]:
+                sure[j] = spots[at]
+    return sure
 
 
 def _outline_out(outline: Sequence[Heading], within: Heading | None) -> list[OutlineHeading]:
