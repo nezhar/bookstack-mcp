@@ -7,9 +7,12 @@ from typing import Any
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.__main__ import fallback_system
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.search import preview_text, search
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, make_settings
 
 PAGE_HIT: dict[str, Any] = {
     "id": 7,
@@ -130,6 +133,22 @@ async def test_scope_on_old_version(make_server: MakeServer, fake_bookstack: Fak
     text = result.content[0].text
     assert "26.09" in text
     assert "without book_id" in text
+    assert fake_bookstack.requests == []
+
+
+async def test_scope_refusal_says_when_the_version_was_assumed(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    # What the server runs with when BookStack did not answer /api/system at startup.
+    settings = make_settings()
+    server = build_server(settings, bookstack_client, fallback_system(settings), tools=[search])
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", "book_id": 2}, raise_on_error=False)
+    assert result.is_error
+    text = result.content[0].text
+    assert "runs v26.05.0" not in text
+    assert "could not tell BookStack's version at startup" in text
+    assert "assumes v26.05.0" in text
     assert fake_bookstack.requests == []
 
 

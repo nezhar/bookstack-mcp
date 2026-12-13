@@ -126,6 +126,7 @@ def fallback_system(settings: Settings) -> SystemInfo:
         instance_id="",
         app_name="BookStack",
         base_url=settings.url,
+        version_assumed=True,
     )
 
 

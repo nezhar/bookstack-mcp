@@ -143,10 +143,16 @@ async def search(
         raise ToolError("Give at most one of book_id and chapter_id, not both.")
     if book_id is not None or chapter_id is not None:
         if not deps.features.scoped_search:
+            version = f"this instance runs {deps.system.version}"
+            if deps.system.version_assumed:
+                version = (
+                    "the server could not tell BookStack's version at startup and assumes "
+                    f"{deps.system.version} until it is restarted"
+                )
             raise ToolError(
-                "Searching inside a book or chapter needs BookStack 26.09 or later; this "
-                f"instance runs {deps.system.version}. Search without book_id and chapter_id "
-                "instead (you can add the book's or chapter's name to the query)."
+                f"Searching inside a book or chapter needs BookStack 26.09 or later; {version}. "
+                "Search without book_id and chapter_id instead (you can add the book's or "
+                "chapter's name to the query)."
             )
         path = f"/search/book/{book_id}" if book_id is not None else f"/search/chapter/{chapter_id}"
     else:
