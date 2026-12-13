@@ -39,7 +39,10 @@ class UpdatedPage(BaseModel):
     """The outcome of update_page. Never contains the page content."""
 
     page_id: int
-    name: str
+    name: str | None = Field(
+        description="The page's name; as sent when the page could not be read back, and null "
+        "when no name was sent then and none was read before the update."
+    )
     url: str = Field(description="The page's permanent link.")
     changed: list[str] = Field(
         description="The fields sent: name, markdown or html, tags, book_id or chapter_id, "
@@ -208,6 +211,9 @@ async def update_page(
         )
         notes += content.notes
         content = content.model_copy(update={"notes": []})
+        if content.written and content.verified is None and name is not None:
+            # Not read back: the name sent is the best guess, not the one read before.
+            content = content.model_copy(update={"name": name})
         if converted:
             notes.append(
                 f"The page {'would be' if dry_run else 'was'} converted from {converted[0]} "
@@ -277,7 +283,8 @@ async def update_page(
             stored = await deps.client.get_json(f"/pages/{page_id}")
         except BookStackError as exc:
             notes.append(reread_failed_note(exc))
-            sent = {"name": meta.get("name", (page or {}).get("name", ""))}
+            # The name sent, else the one read before the write; unknown without either.
+            sent = {"name": meta.get("name", None if page is None else page.get("name"))}
             return _result(page_id, deps, changed, sent, None, None, notes, written=True)
     mismatches = _check_metadata(stored, meta)
     notes += mismatches
@@ -301,10 +308,11 @@ def _result(
 
     `written` defaults to "verified is not None"; pass it when a write was not verified.
     """
+    name: str | None
     if isinstance(source, PageWriteResult):
         name, updated_at, revisions = source.name, source.updated_at, source.revision_count
     else:
-        name = str(source.get("name", ""))
+        name = None if source.get("name") is None else str(source.get("name"))
         updated_at, revisions = source.get("updated_at"), source.get("revision_count")
     meta = meta or {}
     location = None

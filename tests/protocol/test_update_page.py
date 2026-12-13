@@ -295,6 +295,30 @@ async def test_failed_re_read_after_a_content_update_reports_the_write(
     assert len(fake_bookstack.puts) == 1
 
 
+@pytest.mark.parametrize(
+    ("args", "name"),
+    [
+        # The name sent, not the one read before the write.
+        ({"markdown": "New body.", "name": "New name"}, "New name"),
+        ({"markdown": "New body."}, "Page 7"),
+        ({"tags": [], "expected_updated_at": UPDATED}, "Page 7"),
+        # Nothing was read before the write and no name was sent: the name is not known.
+        ({"tags": []}, None),
+        ({"priority": 1}, None),
+    ],
+)
+async def test_failed_re_read_reports_the_name_sent_or_known(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, args: dict[str, Any], name: str | None
+) -> None:
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(make_server(tools=[update_page]), page_id=7, **args)
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["written"], data["verified"]) == (True, None)
+    assert data["name"] == name
+
+
 @pytest.mark.parametrize("args", [{"name": "New name"}, {"markdown": "New body."}])
 async def test_failed_re_read_quotes_bookstack_without_the_hint(
     make_server: MakeServer, fake_bookstack: MetaPageStore, args: dict[str, str]
