@@ -295,6 +295,24 @@ async def test_failed_re_read_after_a_content_update_reports_the_write(
     assert len(fake_bookstack.puts) == 1
 
 
+@pytest.mark.parametrize("args", [{"name": "New name"}, {"markdown": "New body."}])
+async def test_failed_re_read_quotes_bookstack_without_the_hint(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, args: dict[str, str]
+) -> None:
+    # The hint for a 403 says to give the token's role a permission, but the same token
+    # has just written the page: quote only BookStack's status and message.
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(make_server(tools=[update_page]), page_id=7, **args)
+    assert not result.is_error, result.content
+    [note] = [n for n in result.structured_content["notes"] if "reading it back" in n]
+    assert note == (
+        "The page was written, but reading it back to verify failed (HTTP 403: No "
+        "permission). Read the page before retrying: the change is most likely stored, and "
+        "repeating it could apply it twice."
+    )
+
+
 @pytest.mark.parametrize(
     ("move", "location"),
     [

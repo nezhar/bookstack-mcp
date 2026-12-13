@@ -348,6 +348,10 @@ async def test_shelf_read_back_failure(
     assert (out["verified"], out["books"], out["name"]) == (None, None, "New")
     [note] = out["notes"]
     assert note.startswith("The shelf was updated, but reading it back to verify failed")
+    # Only BookStack's status and message: the client's hint would not fit a token that
+    # has just written the shelf.
+    assert "(HTTP 404: Shelf not found.)" in note
+    assert "Hint" not in note
 
 
 async def test_shelf_changes_wait_for_each_other(fake_bookstack: FakeBookStack) -> None:

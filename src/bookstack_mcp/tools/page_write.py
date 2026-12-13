@@ -27,7 +27,7 @@ from bookstack_mcp.editing.errors import PageStale
 from bookstack_mcp.editing.guards import check_shrink, check_stale
 from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.editing.verify import Checks, verify
-from bookstack_mcp.tools._base import Deps
+from bookstack_mcp.tools._base import Deps, quote_error
 
 __all__ = [
     "ChangeContext",
@@ -99,9 +99,9 @@ class PageWriteResult(BaseModel):
 def reread_failed_note(exc: BookStackError) -> str:
     """The note for a write whose re-read failed: it most likely landed, so don't repeat it."""
     return (
-        f"The page was written, but reading it back to verify failed ({exc}). Read the page "
-        "before retrying: the change is most likely stored, and repeating it could apply it "
-        "twice."
+        f"The page was written, but reading it back to verify failed ({quote_error(exc)}). "
+        "Read the page before retrying: the change is most likely stored, and repeating it "
+        "could apply it twice."
     )
 
 

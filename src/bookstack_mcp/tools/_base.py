@@ -41,6 +41,7 @@ __all__ = [
     "Deps",
     "ToolSpec",
     "get_deps",
+    "quote_error",
     "to_tool_error",
     "tool",
     "tool_call",
@@ -142,6 +143,15 @@ def to_tool_error(exc: Exception) -> ToolError | None:
     if isinstance(exc, EditingError | InvalidChunkRequest | ScopeError):
         return ToolError(str(exc), log_level=logging.WARNING)
     return None
+
+
+def quote_error(exc: BookStackError) -> str:
+    """BookStack's status and message, without the client's hint.
+
+    For notes on a write that went through: right after the token wrote the item, a hint
+    such as "give the token's role a permission" would mislead.
+    """
+    return f"HTTP {exc.status}: {exc.message}" if exc.status is not None else exc.message
 
 
 def tool_call(name: str, fn: ToolFn) -> ToolFn:

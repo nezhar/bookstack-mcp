@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools._base import quote_error
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
 from bookstack_mcp.tools.create_page import StoredTag, TagInput
 
@@ -192,8 +193,8 @@ async def _update_shelf(
         except BookStackError as exc:
             await deps.scope.refresh_shelf(shelf_id, None)
             notes.append(
-                f"The shelf was updated, but reading it back to verify failed ({exc}). Browse the "
-                "shelf before retrying."
+                "The shelf was updated, but reading it back to verify failed "
+                f"({quote_error(exc)}). Browse the shelf before retrying."
             )
             return _result("shelf", shelf_id, url, body, stored, notes, read_back=False)
         await deps.scope.refresh_shelf(shelf_id, reread)
