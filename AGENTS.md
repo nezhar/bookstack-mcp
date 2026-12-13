@@ -19,6 +19,7 @@ All code lives under `src/bookstack_mcp/`:
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
 - `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`).
 - `fetch/` is the SSRF-guarded URL fetcher.
+- `resources.py` holds the MCP resources (`bookstack://page/{page_id}`, `bookstack://book/{book_id}`, `bookstack://instance`), `prompts.py` the MCP prompts; `build_server` registers both.
 
 Outside the package: `scripts/gen_tool_docs.py` generates `docs/tools.md`, the tool reference,
 from the server itself.
@@ -150,8 +151,12 @@ async def rename_page(
   `outcome`) and tags the client's request lines with the same `request_id`. Log extra
   context only with field names from `logs.ALLOWED_FIELDS`.
 - Resources and prompts must carry a toolset tag too (`tags={"core"}`), or the toolset
-  allowlist hides them. `build_server` does not register any yet; the first task that adds
-  one extends it.
+  allowlist hides them. A resource reuses the tools' code (the page resource is
+  `read_page.markdown_view`, the book resource `browse.browse_book`), so it applies the same
+  scope checks; `resources.resource_call` maps its errors and logs it like `tool_call`.
+  A prompt names only tools the server lists at render time (`list_tools`), and says what
+  to do instead where a step needs a hidden one (write tools in read-only mode, `list_tags`
+  under a scope, tools from toolsets that are off).
 
 Protocol tests use `tests/protocol/conftest.py`: `make_server(tools=[...], **settings)` builds
 a server with only the given tools around a real `BookStackClient` whose transport is the

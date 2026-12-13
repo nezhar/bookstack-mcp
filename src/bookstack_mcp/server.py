@@ -1,8 +1,9 @@
 """The FastMCP app: tool registration, toolsets, read-only mode, scope and version gating.
 
 `build_server` registers every `ToolSpec` (from `bookstack_mcp.tools`, or the ones passed in)
-through `register_tool`, then hides tools with FastMCP's server-level visibility filters,
-in this order (a later filter wins):
+through `register_tool`, and the resources and prompts (`bookstack_mcp.resources`,
+`bookstack_mcp.prompts`, tagged `core`), then hides tools with FastMCP's server-level
+visibility filters, in this order (a later filter wins):
 
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
@@ -30,6 +31,8 @@ from fastmcp.tools import Tool, ToolResult
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Settings
+from bookstack_mcp.prompts import register_prompts
+from bookstack_mcp.resources import register_resources
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools import Deps, ToolSpec, discover_tools, tool_call
 from bookstack_mcp.tools._base import DEPS_KEY
@@ -100,6 +103,8 @@ def build_server(
     )
     for spec in specs:
         register_tool(mcp, spec)
+    register_resources(mcp)
+    register_prompts(mcp)
 
     mcp.enable(tags={t.value for t in settings.toolsets}, only=True)
     if settings.read_only:

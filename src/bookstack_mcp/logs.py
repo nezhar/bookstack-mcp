@@ -31,6 +31,7 @@ __all__ = [
 ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
         "tool",
+        "resource",
         "request_id",
         "method",
         "path",
