@@ -51,7 +51,7 @@ def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> Non
             '<p><a href="#elsewhere">x</a></p>',
         ),
         (
-            '<p id="bkmrk-"><img src="" alt="a"></p>',
+            '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
             '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
         ),
     ],
@@ -81,6 +81,11 @@ def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> Non
         ),
         ('<p id="bkmrk-"><img src="x.png" alt="b"></p>', '<p><img src="data:x" alt="a"></p>'),
         ('<p id="bkmrk-"><img src="x.png"></p>', '<p><img src="y.png"></p>'),
+        # BookStack empties the source of an image it could not upload.
+        (
+            '<p id="bkmrk-"><img src="" alt="a"></p>',
+            '<p><img src="data:image/png;base64,AA" alt="a"></p>',
+        ),
     ],
 )
 def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:

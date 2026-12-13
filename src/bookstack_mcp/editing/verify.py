@@ -33,7 +33,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from bookstack_mcp.editing._markup import markup, same_page
+from bookstack_mcp.editing._markup import compare_pages, markup, same_page, uploaded_image
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
 from bookstack_mcp.editing.replace import EditLike
@@ -100,10 +100,15 @@ class Checks:
 
 @dataclass(frozen=True, slots=True)
 class Verification:
-    """``verified`` is true when every check passed; ``unverified_count`` counts failures."""
+    """``verified`` is true when every check passed; ``unverified_count`` counts failures.
+
+    ``dropped_images`` counts embedded ``data:image`` images of a full replacement that
+    BookStack stored without a source, because it could not upload them.
+    """
 
     verified: bool
     unverified_count: int
+    dropped_images: int = 0
 
 
 def normalise(text: str, field: SourceField) -> str:
@@ -204,11 +209,13 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
     short = sum(1 for a in checks.must_grow if _grown(stored, a, field) < a.at_least)
-    differs = checks.must_equal is not None and not _equal(stored, checks.must_equal, field)
-    failures = missing + present + short + int(differs)
+    equal, dropped = (
+        (True, 0) if checks.must_equal is None else _equal(stored, checks.must_equal, field)
+    )
+    failures = missing + present + short + int(not equal)
     if failures == 0 and stored == checks.must_change:
         failures = 1  # every other check passed, but the page is as it was
-    return Verification(failures == 0, failures)
+    return Verification(failures == 0, failures, dropped)
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
@@ -247,8 +254,9 @@ def _overlapping(haystack: str, needle: str) -> int:
     return count
 
 
-def _equal(stored: str, sent: str, field: SourceField) -> bool:
-    """Whether the stored text is the text sent, allowing for BookStack's save-time changes.
+def _equal(stored: str, sent: str, field: SourceField) -> tuple[bool, int]:
+    """Whether the stored text is the text sent, allowing for BookStack's save-time changes,
+    and how many embedded images BookStack dropped.
 
     BookStack trims leading and trailing whitespace from every request field (Laravel's
     TrimStrings) and replaces embedded ``data:image`` URIs with the URL of the uploaded image,
@@ -256,21 +264,23 @@ def _equal(stored: str, sent: str, field: SourceField) -> bool:
     is compared exactly inside: indentation, blank lines and hard line breaks carry meaning.
     """
     if field == "html":
-        return same_page(stored, sent)
+        return compare_pages(stored, sent)
     stored, sent = stored.strip(), sent.strip()
     pieces = _around_embedded_images(sent)
     if not stored.startswith(pieces[0]):
-        return False
-    at = len(pieces[0])
+        return False, 0
+    same, dropped, at = True, 0, len(pieces[0])
     for piece in pieces[1:]:
         # The piece after a data URI starts where BookStack stopped reading it, so the URL
         # it put in its place ends there too.
         url = _MD_URL.match(stored, at)
-        at = url.end() if url else at
-        if not stored.startswith(piece, at):
-            return False
-        at += len(piece)
-    return at == len(stored)
+        end = url.end() if url else at
+        dropped += end == at
+        same = same and uploaded_image(stored[at:end])
+        if not stored.startswith(piece, end):
+            return False, dropped
+        at = end + len(piece)
+    return same and at == len(stored), dropped
 
 
 def _around_embedded_images(markdown: str) -> list[str]:

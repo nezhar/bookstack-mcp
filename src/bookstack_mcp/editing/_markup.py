@@ -13,6 +13,7 @@ import html
 import re
 import urllib.parse
 from dataclasses import dataclass
+from typing import TypeGuard
 
 _TOKEN = re.compile(
     r"(?P<comment><!--.*?(?:-->|\Z))"
@@ -72,6 +73,7 @@ _BOOLEAN = frozenset(
 # libxml2 percent-escapes these and drops their leading whitespace.
 _URI = frozenset({"href", "src", "action"})
 _LINK_TARGET = "\x00"
+_URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,20 +124,33 @@ def same_page(stored: str, sent: str) -> bool:
     """Whether BookStack stored ``sent`` as ``stored``, allowing only for its save-time changes.
 
     Ids are left out; a link to an element on the page is compared by the element it points
-    at. An image sent with a ``data:image`` source may come back with any source: BookStack
-    uploads it, or empties the source when it cannot.
+    at. An image sent with a ``data:image`` source must come back with the URL BookStack
+    uploaded it to.
     """
+    return compare_pages(stored, sent)[0]
+
+
+def compare_pages(stored: str, sent: str) -> tuple[bool, int]:
+    """``same_page``, and how many images sent with a ``data:image`` source came back with
+    an empty one: BookStack empties the source when it cannot upload the image."""
     kept, wanted = _page(stored), _page(sent)
     if len(kept) != len(wanted):
-        return False
+        return False, 0
+    same, dropped = True, 0
     for have, want in zip(kept, wanted, strict=True):
-        if isinstance(want, _Start) and want.name == "img" and isinstance(have, _Start):
-            source = dict(want.attributes).get("src", "")
-            if "data:image" in source:
-                have, want = _without_src(have), _without_src(want)
-        if have != want:
-            return False
-    return True
+        if _embedded_image(want) and isinstance(have, _Start):
+            source = dict(have.attributes).get("src", "")
+            dropped += not source
+            same = same and uploaded_image(source)
+            have, want = _without_src(have), _without_src(want)
+        same = same and have == want
+    return same, dropped
+
+
+def uploaded_image(url: str) -> bool:
+    """Whether ``url`` is where BookStack serves an image it uploaded: ``/uploads/images/…``
+    under the instance's URL, or under its storage URL when images live elsewhere."""
+    return _URL.fullmatch(url) is not None and "/uploads/images/" in url
 
 
 @functools.lru_cache(maxsize=4)
@@ -169,6 +184,14 @@ def _link(value: str, targets: dict[str, int]) -> str:
     """Point an in-page link at its target's position, which BookStack keeps."""
     target = targets.get(value.lstrip("#"))
     return value if target is None else f"{_LINK_TARGET}{target}"
+
+
+def _embedded_image(token: _Token) -> TypeGuard[_Start]:
+    return (
+        isinstance(token, _Start)
+        and token.name == "img"
+        and "data:image" in dict(token.attributes).get("src", "")
+    )
 
 
 def _without_src(tag: _Start) -> _Start:

@@ -231,3 +231,29 @@ async def test_replacement_with_an_embedded_image_is_verified(
     source = stored["markdown"] if field == "markdown" else stored["raw_html"]
     assert "data:image" not in source
     assert "/uploads/images/gallery/" in source
+
+
+@pytest.mark.parametrize(
+    ("field", "content"),
+    [
+        # Not an image: BookStack sniffs the data before it uploads it.
+        ("markdown", "# Logo\n\n![dot](data:image/png;base64,aGVsbG8gd29ybGQ=)\n\nDone."),
+        # SVG is not a type BookStack uploads.
+        ("html", '<h1>Logo</h1>\n<p><img src="data:image/svg+xml;base64,PHN2Zy8+" alt="d"></p>'),
+    ],
+)
+async def test_embedded_image_bookstack_drops_is_reported_unverified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, field: str, content: str
+) -> None:
+    page = create_page(admin_client, sandbox_book, **{field: "Old text."})
+
+    result = await update(server, page_id=page["id"], **{field: content})
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is False
+    assert any("dropped 1 embedded image" in note for note in data["notes"])
+    stored = read_page(admin_client, page["id"])
+    source = stored["markdown"] if field == "markdown" else stored["raw_html"]
+    assert "data:image" not in source
+    assert "![dot]()" in source if field == "markdown" else 'src=""' in source

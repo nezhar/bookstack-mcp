@@ -214,6 +214,14 @@ async def write_page(
         else:
             verification = verify(stored.text, stored.field, checks)
             verified, failures = verification.verified, verification.unverified_count
+            if verification.dropped_images:
+                notes.append(
+                    f"BookStack dropped {verification.dropped_images} embedded image(s): it "
+                    "stores an empty source when it cannot upload a data:image (the role lacks "
+                    "image-create-all, the type is not supported, the image is over the upload "
+                    "limit, or the data is not an image). Upload the image separately and link "
+                    "its URL instead."
+                )
         before, after = page.get("revision_count"), stored_page.get("revision_count")
         if isinstance(before, int) and isinstance(after, int) and after > before + 1:
             notes.append(

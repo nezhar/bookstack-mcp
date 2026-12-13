@@ -2,6 +2,7 @@ import pytest
 
 from bookstack_mcp.editing.append import insert
 from bookstack_mcp.editing.replace import Edit, apply_edits
+from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
     Checks,
     Removed,
@@ -413,23 +414,37 @@ def test_full_html_replacement_detects_a_link_to_another_element() -> None:
     assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified
 
 
+UPLOAD = "http://bs.test/uploads/images/gallery/2026-12/embedded-image-abcdefgh.png"
+
+
 @pytest.mark.parametrize(
     ("sent", "stored", "verified"),
     [
         (
             "Logo: ![dot](data:image/png;base64,iVBORw0KGgo=) done",
-            "Logo: ![dot](http://bs.test/uploads/images/gallery/2026-12/embedded-x1.png) done",
+            f"Logo: ![dot]({UPLOAD}) done",
             True,
         ),
-        ("![dot](data:image/png;base64,iVBORw0KGgo=)", "![dot]()", True),
-        ("![dot](data:image/png;base64,iVBORw0KGgo=) a", "![dot](http://x/y.png) b", False),
-        ("![a](data:image/png;base64,AA==) ![b](x.png)", "![a](u.png) ![b](y.png)", False),
-        ("![a](data:image/png;base64,AA==", "![a](http://x/a.png", True),
-        ("![a](data:image/png;base64,AA==", "![a](http://x/a.png more", False),
-        ("![a](data:image/gif;base64,AA==)", "![b](u.gif)", False),
+        (
+            "![dot](data:image/png;base64,iVBORw0KGgo=)",
+            "![dot](/uploads/images/gallery/a.png)",
+            True,
+        ),
+        ("![dot](data:image/png;base64,iVBORw0KGgo=) a", f"![dot]({UPLOAD}) b", False),
+        ("![a](data:image/png;base64,AA==) ![b](x.png)", f"![a]({UPLOAD}) ![b](y.png)", False),
+        ("![a](data:image/png;base64,AA==", f"![a]({UPLOAD}", True),
+        ("![a](data:image/png;base64,AA==", f"![a]({UPLOAD} more", False),
+        ("![a](data:image/gif;base64,AA==)", f"![b]({UPLOAD})", False),
         # BookStack replaces every copy of the data URI, also outside the image.
-        ("![a](data:image/png;base64,AA==) data:image/png;base64,AA==", "![a](u.png) u.png", True),
-        ('\n![a](data:image/png;base64,AA== "t")\n', '![a](u.png "t")', True),
+        (
+            "![a](data:image/png;base64,AA==) data:image/png;base64,AA==",
+            f"![a]({UPLOAD}) {UPLOAD}",
+            True,
+        ),
+        ('\n![a](data:image/png;base64,AA== "t")\n', f'![a]({UPLOAD} "t")', True),
+        # Only an uploaded image's URL stands in for the data URI.
+        ("![a](data:image/png;base64,AA==)", "![a](https://elsewhere.example/a.png)", False),
+        ("![a](data:image/png;base64,AA==)", "![a](not-an-upload)", False),
     ],
 )
 def test_full_markdown_replacement_allows_for_extracted_images(
@@ -446,3 +461,31 @@ def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
     assert verify(after.strip(), "markdown", checks).verified
     # Only the second edit was stored.
     assert not verify("- a\n- b\n\nbar", "markdown", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("field", "sent", "stored"),
+    [
+        (
+            "html",
+            '<p>Logo</p><p><img src="data:image/png;base64,AAAA" alt="a"></p>',
+            '<p id="bkmrk-logo">Logo</p><p id="bkmrk-"><img src="" alt="a"></p>',
+        ),
+        ("markdown", "Logo\n\n![a](data:image/png;base64,AAAA)", "Logo\n\n![a]()"),
+    ],
+)
+def test_embedded_image_bookstack_dropped_is_unverified_and_counted(
+    field: SourceField, sent: str, stored: str
+) -> None:
+    result = verify(stored, field, Checks([], [], must_equal=sent))
+    assert not result.verified
+    assert result.dropped_images == 1
+
+
+def test_html_embedded_image_must_come_back_as_an_upload() -> None:
+    sent = '<p><img src="data:image/png;base64,AAAA" alt="a"></p>'
+    checks = Checks([], [], must_equal=sent)
+    for src in ("https://elsewhere.example/a.png", "a.png", "data:image/png;base64,AAAA"):
+        stored = f'<p id="bkmrk-"><img src="{src}" alt="a"></p>'
+        assert verify(stored, "html", checks) == Verification(False, 1)
+    assert verify(f'<p id="bkmrk-"><img src="{UPLOAD}" alt="a"></p>', "html", checks).verified
