@@ -52,6 +52,7 @@ ALLOWED_FIELDS: frozenset[str] = frozenset(
         "ignored_arguments",
         "allow_delete",
         "attempts",
+        "scope",
     }
 )
 

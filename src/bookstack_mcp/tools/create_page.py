@@ -90,6 +90,12 @@ async def create_page(
     if markdown is not None and html is not None:
         raise ToolError("Give at most one of markdown or html, not both.")
 
+    if deps.scope.active:
+        if book_id is not None:
+            await deps.scope.require(book_id, write=True)
+        else:
+            await deps.scope.chapter(chapter_id or 0, write=True)
+
     notes: list[str] = []
     field: SourceField
     content: str
@@ -99,6 +105,7 @@ async def create_page(
         field, content = "html", html
     elif template_page_id is not None:
         template = await deps.client.get_json(f"/pages/{template_page_id}")
+        await deps.scope.require(template.get("book_id"), via="page")
         source = select_source(template)
         if not source.text:
             raise ToolError(

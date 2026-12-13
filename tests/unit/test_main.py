@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
+from fastmcp import FastMCP
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, RetryPolicy
-from bookstack_mcp.config import Settings
+from bookstack_mcp.config import Settings, parse_scope
 
 BASE_URL = "https://docs.example.com"
 SYSTEM = {
@@ -205,3 +207,91 @@ async def test_startup_warns_about_old_versions(caplog: pytest.LogCaptureFixture
     assert system.version == "v25.12.1"
     [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
     assert "26.05 and 26.09" in warning.getMessage()
+
+
+def scoped_handler(shelf_status: int = 200) -> Handler:
+    """System, books and shelf 3 (two books); shelf 3 answers `shelf_status`."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/system":
+            return httpx2.Response(200, json=SYSTEM)
+        if request.url.path == "/api/shelves/3":
+            if shelf_status != 200:
+                body = {"error": {"code": shelf_status, "message": "Shelf not found."}}
+                return httpx2.Response(shelf_status, json=body)
+            books = [{"id": 1, "name": "Secret plans"}, {"id": 2, "name": "Payroll"}]
+            return httpx2.Response(200, json={"id": 3, "name": "Private", "books": books})
+        return httpx2.Response(200, json={"data": [], "total": 0})
+
+    return handler
+
+
+def test_check_reports_the_scope(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "shelf:3=read,book:12=read")
+    use_handler(monkeypatch, scoped_handler())
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert "Scope: shelf:3=read, book:12=read" in err
+    assert "Scope shelf 3: 2 book(s)" in err
+    tools = next(line for line in err.splitlines() if line.startswith("Tools ("))
+    assert "list_tags" not in tools
+    assert "edit_page" not in tools
+    assert "read_page" in tools
+
+
+def test_check_fails_for_a_shelf_it_cannot_read(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "shelf:3=read,book:12=write")
+    use_handler(monkeypatch, scoped_handler(shelf_status=404))
+    assert run_main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert "Scope shelf 3: could not be read" in err
+    assert "Check failed: shelf 3 in BOOKSTACK_MCP_SCOPE: HTTP 404: Shelf not found." in err
+
+
+def test_check_without_scope_prints_no_scope(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    use_handler(monkeypatch, scoped_handler())
+    assert run_main(["check"]) == 0
+    assert "Scope" not in capsys.readouterr().err
+
+
+async def test_serve_logs_the_scope_as_ids_and_modes_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.DEBUG)
+    scoped = settings().model_copy(update={"scope": parse_scope("shelf:3=write,book:12=read")})
+
+    await cli.serve(scoped)
+
+    [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
+    assert start.scope == ["shelf:3=write", "book:12=read"]  # type: ignore[attr-defined]
+    shelf_reads = [r for r in caplog.records if getattr(r, "shelf_id", None) == 3]
+    assert [r.count for r in shelf_reads] == [2]  # type: ignore[attr-defined]
+    logged = " ".join(str(r.__dict__) for r in caplog.records)
+    assert "Secret plans" not in logged and "Payroll" not in logged and "Private" not in logged
+
+
+async def test_serve_logs_no_scope_when_unset(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+
+    await cli.serve(settings())
+
+    [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
+    assert not hasattr(start, "scope")

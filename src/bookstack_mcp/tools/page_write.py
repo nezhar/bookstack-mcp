@@ -119,7 +119,8 @@ async def write_page(
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
-    1. `GET /pages/{id}`; refuse a stale page when `expected_updated_at` is given.
+    1. `GET /pages/{id}`; refuse a page outside the scope or in a read-only book of it
+       (`Deps.scope`), and a stale page when `expected_updated_at` is given.
     2. `select_source`, `compute`, then the shrink guard unless `allow_shrink`.
     3. With `dry_run`, return the sizes and the diff without writing.
     4. `PUT /pages/{id}` with only the source field (`markdown`, or `html` for `raw_html`
@@ -139,6 +140,7 @@ async def write_page(
     """
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(f"/pages/{page_id}")
+        await deps.scope.require(page.get("book_id"), write=True, via="page")
         try:
             check_stale(str(page.get("updated_at")), expected_updated_at)
         except PageStale as exc:

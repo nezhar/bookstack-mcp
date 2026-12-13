@@ -65,7 +65,7 @@ def _rows(body: Any) -> tuple[list[dict[str, Any]], int]:
     return rows, total if isinstance(total, int) else len(rows)
 
 
-@tool(Toolset.CORE, needs={"tags_api"})
+@tool(Toolset.CORE, needs={"tags_api"}, instance_wide=True)
 async def list_tags(
     name: Annotated[
         str | None,
