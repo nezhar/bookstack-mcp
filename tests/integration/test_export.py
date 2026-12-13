@@ -1,9 +1,9 @@
 """export against a real BookStack: formats, MIME types, chunks, the PDF attachment and the scope.
 
-The scope tests also prove what the check in tools/export.py relies on: BookStack resolves page
+The scope tests also prove what the check in tools/export.py is built for: BookStack resolves page
 includes in rendered exports, the markdown export of a page or chapter keeps them as written, a
-book's markdown export renders the HTML pages at its top level, and text around tags can join
-into a new tag.
+book's markdown export renders the HTML pages at its top level, the page id is PHP's intval of the
+tag's text, and text around tags can join into a new tag.
 """
 
 from __future__ import annotations
@@ -278,7 +278,7 @@ async def test_include_from_outside_is_refused_in_rendered_exports(
         markdown = await out(mcp, kind="page", id=page["id"])
 
     for message in refusals:
-        assert message.startswith(f"Export refused: page {page['id']} includes a page")
+        assert message.startswith(f"Export refused: page {page['id']} may contain a page include")
         assert SECRET not in message
         assert not re.search(rf"\b{books.outside_page}\b", message)
     # The markdown export keeps the tag as written.
@@ -287,29 +287,39 @@ async def test_include_from_outside_is_refused_in_rendered_exports(
     assert str(books.outside_page) in markdown["content"]
 
 
-async def test_includes_inside_the_scope_are_rendered(
+async def test_includes_inside_the_scope_are_refused_too(
     bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
 ) -> None:
     included = create(
         admin_client, "/pages", book_id=books.inside, name="Included", markdown="Shared snippet."
     )
-    nested = create(
-        admin_client, "/pages", book_id=books.inside, name="Nested", markdown=f"Nest {books.tag}"
-    )
     page = create(
         admin_client, "/pages", book_id=books.inside, name="Host",
         markdown=f"Host text.\n\n{{{{@{included['id']}}}}}",
     )  # fmt: skip
-    deep = create(
-        admin_client, "/pages", book_id=books.inside, name="Deep",
-        markdown=f"Deep text.\n\n{{{{@{nested['id']}}}}}",
-    )  # fmt: skip
+    async with _mcp(bookstack) as plain:
+        html = await out(plain, kind="page", id=page["id"], format="html")
     async with _mcp(bookstack, scope=books.scope) as mcp:
-        html = await out(mcp, kind="page", id=page["id"], format="html")
-        message = await error(mcp, kind="page", id=deep["id"], format="plaintext")
+        message = await error(mcp, kind="page", id=page["id"], format="html")
 
     assert "Shared snippet." in html["content"]
-    assert message.startswith(f"Export refused: page {nested['id']} includes a page")
+    assert message.startswith(f"Export refused: page {page['id']} may contain a page include")
+
+
+async def test_page_id_is_read_like_php_intval(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    # "{{@<id * 10>e-1}}" names no page by its digits, yet BookStack reads it as the outside page.
+    tag = f"{{{{@{books.outside_page * 10}e-1}}}}"
+    page = create(
+        admin_client, "/pages", book_id=books.inside, name="Exponent", html=f"<p>{tag}</p>"
+    )
+    assert SECRET in rendered(admin_client, page["id"])
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        message = await error(mcp, kind="page", id=page["id"], format="html")
+    assert message.startswith(f"Export refused: page {page['id']} may contain a page include")
+    assert SECRET not in message
 
 
 async def test_book_markdown_renders_html_pages_at_the_top_level(
@@ -330,7 +340,7 @@ async def test_book_markdown_renders_html_pages_at_the_top_level(
         message = await error(mcp, kind="book", id=books.inside, format="markdown")
         allowed = await out(mcp, kind="chapter", id=chapter["id"], format="markdown")
     assert message.startswith("Export refused: page ")
-    assert "renders the HTML pages at its top level" in message
+    assert "BookStack's markdown export of a book renders its pages" in message
     assert SECRET not in message
     assert "# Deep" in allowed["content"]
 
@@ -353,5 +363,5 @@ async def test_text_that_joins_into_an_include_is_refused(
 
     async with _mcp(bookstack, scope=books.scope) as mcp:
         message = await error(mcp, kind="page", id=host["id"], format="html")
-    assert message.startswith("Export refused: text around a page include ({{@…}}) in page ")
+    assert message.startswith(f"Export refused: page {host['id']} may contain a page include")
     assert SECRET not in message

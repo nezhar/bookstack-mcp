@@ -17,7 +17,7 @@ All code lives under `src/bookstack_mcp/`:
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
-- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), and finds page includes in stored HTML (`includes.py`).
+- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), and tells whether stored page content may hold a page include (`includes.py`).
 - `fetch/` is the SSRF-guarded URL fetcher.
 - `resources.py` holds the MCP resources (`bookstack://page/{page_id}`, `bookstack://book/{book_id}`, `bookstack://instance`), `prompts.py` the MCP prompts; `build_server` registers both.
 
@@ -141,8 +141,9 @@ async def rename_page(
     resolved by BookStack as the API user, pages outside the scope included (up to three
     levels deep). So does a book's markdown export for the HTML pages at the book's top
     level. The stored source (`markdown`, `raw_html`) and the markdown export of a page or
-    chapter keep include tags as written. A tool that must render checks every included page
-    first, as `export` does (`content/includes.py` says how BookStack finds tags).
+    chapter keep include tags as written. A tool that must render refuses pages that may hold an
+    include at all, as `export` does with `content/includes.py`: reading tags the way BookStack
+    does (PHP `intval` ids, libxml2's parse, `<meta charset>`) is too easy to get wrong.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns

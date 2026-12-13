@@ -298,23 +298,62 @@ async def test_item_outside_the_scope_fails_like_a_missing_one(
     assert "/api/books/9" not in [r.url.path for r in library.requests]
 
 
-def includer(raw_html: str, fake: FileFakeBookStack, page_id: int = 1) -> None:
-    fake.add("GET", f"/api/pages/{page_id}", page(page_id, raw_html=raw_html))
+def includer(raw_html: str, fake: FileFakeBookStack, page_id: int = 1, **fields: Any) -> None:
+    fake.add("GET", f"/api/pages/{page_id}", page(page_id, raw_html=raw_html, **fields))
+
+
+MAY_INCLUDE = [
+    pytest.param({"raw_html": f"<p>{{{{@{OUTSIDE}}}}}</p>"}, id="outside"),
+    pytest.param({"raw_html": "<p>{{@2}}</p>"}, id="inside"),
+    # BookStack reads the id with PHP's intval: page 2000, outside, though page 2 is inside.
+    pytest.param({"raw_html": "<p>{{@2e3}}</p>"}, id="exponent"),
+    # libxml2 leaves the stray end tag out of the text: "{{@5}}".
+    pytest.param({"raw_html": "<p>{{@</span>5}}</p>"}, id="split"),
+    pytest.param({"raw_html": "<p>{&#xD800;{@5}}</p>"}, id="dropped-reference"),
+    pytest.param({"raw_html": '<meta charset="utf-7"><p>+AHsAew-@5}}</p>'}, id="utf-7"),
+    pytest.param({"raw_html": "<p>x</p>", "markdown": f"{{{{@{OUTSIDE}}}}}"}, id="markdown"),
+]
 
 
 @pytest.mark.parametrize("fmt", ["html", "plaintext", "pdf"])
-@pytest.mark.parametrize("target", [OUTSIDE, MISSING, 0, 10**20])
-async def test_rendered_export_of_an_include_outside_is_refused(
-    make_server: MakeServer, library: FileFakeBookStack, fmt: str, target: int
+@pytest.mark.parametrize("fields", MAY_INCLUDE)
+async def test_rendered_export_of_a_page_that_may_include_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str, fields: dict[str, Any]
 ) -> None:
-    includer(f"<p>Before</p><p>{{{{@{target}}}}}</p>", library)
+    fields = dict(fields)
+    includer(fields.pop("raw_html"), library, **fields)
+    library.add("GET", "/api/pages/2", page(2))
     server = make_server(tools=[export], scope=SCOPE, **FILES)
+
     message = await error(server, kind="page", id=1, format=fmt)
-    assert message.startswith("Export refused: page 1 includes a page (a {{@…}} tag) that is ")
-    assert "missing or outside this server's scope" in message
-    assert 'Use format "markdown"' in message
-    assert str(target) not in message and SECRET not in message
+
+    assert message.startswith("Export refused: page 1 may contain a page include ({{@…}})")
+    assert 'Use format "markdown" for a page or chapter' in message
+    assert str(OUTSIDE) not in message and SECRET not in message
+    # No included page is read: the content alone decides.
+    assert [r.url.path for r in library.requests] == ["/api/pages/1"]
+
+
+async def test_page_without_stored_content_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    body = page(1)
+    del body["raw_html"]
+    library.add("GET", "/api/pages/1", body)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: BookStack did not return the stored content of ")
     assert exports(library) == []
+
+
+async def test_rendered_export_without_includes_is_allowed(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    includer("<p>See {x} and @5}}.</p>", library)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    result = await call(server, kind="page", id=1, format="html")
+    assert result.structured_content["content"] == "html of /api/pages/1"
+    assert [r.url.path for r in library.requests] == ["/api/pages/1", "/api/pages/1/export/html"]
 
 
 async def test_markdown_export_of_a_page_or_chapter_is_not_checked(
@@ -341,73 +380,6 @@ async def test_without_a_scope_nothing_is_checked(
     assert [r.url.path for r in library.requests] == ["/api/pages/1", "/api/pages/1/export/html"]
 
 
-async def test_includes_inside_the_scope_are_allowed(
-    make_server: MakeServer, library: FileFakeBookStack
-) -> None:
-    includer("<p>{{@2}} and {{@3#bkmrk-a}} and {{@ 2}}</p>", library)
-    library.add("GET", "/api/pages/2", page(2, raw_html="<p>Two</p>"))
-    library.add("GET", "/api/pages/3", page(3, raw_html='<p id="bkmrk-a">Three</p>'))
-    server = make_server(tools=[export], scope=SCOPE, **FILES)
-
-    result = await call(server, kind="page", id=1, format="html")
-
-    assert result.structured_content["content"] == "html of /api/pages/1"
-    assert [r.url.path for r in library.requests] == [
-        "/api/pages/1",
-        "/api/pages/2",
-        "/api/pages/3",
-        "/api/pages/1/export/html",
-    ]
-
-
-def chain(fake: FileFakeBookStack, length: int, end: int) -> None:
-    """Page 1 includes page 2, which includes page 3, ...; the last one includes `end`."""
-    for n in range(1, length + 1):
-        target = n + 1 if n < length else end
-        fake.add("GET", f"/api/pages/{n}", page(n, raw_html=f"<p>{n} {{{{@{target}}}}}</p>"))
-
-
-async def test_includes_are_followed_as_deep_as_bookstack_resolves_them(
-    make_server: MakeServer, library: FileFakeBookStack
-) -> None:
-    server = make_server(tools=[export], scope=SCOPE, **FILES)
-    # The outside page is named in the content of the third pass: BookStack includes it.
-    chain(library, 3, OUTSIDE)
-    message = await error(server, kind="page", id=1, format="html")
-    assert message.startswith("Export refused: page 3 includes a page")
-    # One level deeper the tag stays text, so the outside page is never read.
-    chain(library, 4, OUTSIDE)
-    library.requests.clear()
-    await call(server, kind="page", id=1, format="html")
-    assert [r.url.path for r in library.requests] == [
-        *(f"/api/pages/{n}" for n in range(1, 5)),
-        "/api/pages/1/export/html",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("host", "included"),
-    [
-        # Text before a tag joins with what replaces it: "{{@" + "5" + "}}".
-        ("<p><b>{{@{{@2#s}}}}{{@3}}</b></p>", '<p id="s">5</p>'),
-        # A tag to a missing section leaves "{{" and "@5}}" side by side.
-        ("<p><b>{{{{@2#x}}@5}}{{@3}}</b></p>", "<p>Two</p>"),
-        # Included content that ends in a tag's start joins with the text after its tag.
-        ("<p><b>{{@2#s}}5}}{{@3}}</b></p>", '<p id="s">x{{@</p>'),
-    ],
-)
-async def test_text_that_could_join_into_a_tag_is_refused(
-    make_server: MakeServer, library: FileFakeBookStack, host: str, included: str
-) -> None:
-    includer(host, library)
-    library.add("GET", "/api/pages/2", page(2, raw_html=included))
-    library.add("GET", "/api/pages/3", page(3, raw_html="<p>Three</p>"))
-    server = make_server(tools=[export], scope=SCOPE, **FILES)
-    message = await error(server, kind="page", id=1, format="pdf")
-    assert message.startswith("Export refused: text around a page include ({{@…}}) in page ")
-    assert exports(library) == []
-
-
 async def test_chapter_export_checks_every_page_of_the_chapter(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
@@ -419,51 +391,37 @@ async def test_chapter_export_checks_every_page_of_the_chapter(
 
     message = await error(server, kind="chapter", id=5, format="plaintext")
 
-    assert message.startswith("Export refused: page 11 includes a page")
+    assert message.startswith("Export refused: page 11 may contain a page include")
     [listing] = [r for r in library.requests if r.url.path == "/api/pages"]
     assert listing.url.params["filter[chapter_id]"] == "5"
 
 
 @pytest.mark.parametrize("fmt", ["html", "markdown"])
-async def test_book_export_checks_its_pages(
-    make_server: MakeServer, library: FileFakeBookStack, fmt: str
+@pytest.mark.parametrize(
+    "fields",
+    [
+        # In a chapter the token cannot see: BookStack shows the page at the book's top level.
+        pytest.param({"chapter_id": 77}, id="hidden-chapter"),
+        pytest.param({"chapter_id": 5}, id="chapter"),
+        pytest.param({"chapter_id": 0, "markdown": f"{{{{@{OUTSIDE}}}}}"}, id="markdown-page"),
+    ],
+)
+async def test_book_export_checks_every_page_in_the_book(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str, fields: dict[str, Any]
 ) -> None:
-    rows = [{"id": 20, "book_id": 3, "chapter_id": 0}, {"id": 21, "book_id": 3, "chapter_id": 5}]
+    rows = [{"id": 20, "book_id": 3, "chapter_id": 0}, {"id": 21, "book_id": 3, **fields}]
     library.add("GET", "/api/pages", {"data": rows, "total": 2})
-    library.add("GET", "/api/pages/20", page(20, raw_html=f"<p>{{{{@{OUTSIDE}}}}}</p>"))
-    library.add("GET", "/api/pages/21", page(21, raw_html=f"<p>{{{{@{OUTSIDE}}}}}</p>"))
+    library.add("GET", "/api/pages/20", page(20))
+    tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
+    library.add("GET", "/api/pages/21", page(21, raw_html=tag, **fields))
     server = make_server(tools=[export], scope=SCOPE, **FILES)
 
     message = await error(server, kind="book", id=3, format=fmt)
 
-    assert message.startswith("Export refused: page 20 includes a page")
+    assert message.startswith("Export refused: page 21 may contain a page include")
     [listing] = [r for r in library.requests if r.url.path == "/api/pages"]
     assert listing.url.params["filter[book_id]"] == "3"
-
-
-async def test_book_markdown_checks_only_top_level_pages_without_markdown(
-    make_server: MakeServer, library: FileFakeBookStack
-) -> None:
-    rows = [
-        {"id": 20, "book_id": 3, "chapter_id": 0},
-        {"id": 21, "book_id": 3, "chapter_id": 5},
-        {"id": 22, "book_id": 3, "chapter_id": None},
-    ]
-    tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
-    library.add("GET", "/api/pages", {"data": rows, "total": 3})
-    library.add("GET", "/api/pages/20", page(20, raw_html=tag, markdown=f"{{{{@{OUTSIDE}}}}}"))
-    library.add("GET", "/api/pages/21", page(21, raw_html=tag))
-    library.add("GET", "/api/pages/22", page(22, raw_html="<p>No includes</p>", markdown="0"))
-    server = make_server(tools=[export], scope=SCOPE, **FILES)
-
-    result = await call(server, kind="book", id=3)
-
-    assert result.structured_content["content"] == "markdown of /api/books/3"
-    read = [r.url.path for r in library.requests if r.url.path.startswith("/api/pages/")]
-    assert read == ["/api/pages/20", "/api/pages/22"]
-    # The same pages refuse an export that renders them all.
-    message = await error(server, kind="book", id=3, format="html")
-    assert message.startswith("Export refused: page 20 includes a page")
+    assert exports(library) == []
 
 
 async def test_book_markdown_refusal_suggests_smaller_exports(
@@ -473,7 +431,8 @@ async def test_book_markdown_refusal_suggests_smaller_exports(
     library.add("GET", "/api/pages/20", page(20, raw_html=f"<p>{{{{@{OUTSIDE}}}}}</p>"))
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     message = await error(server, kind="book", id=3, format="markdown")
-    assert "renders the HTML pages at its top level" in message
+    assert "BookStack's markdown export of a book renders its pages" in message
+    assert "chapters and pages in markdown one at a time" in message
 
 
 async def test_too_many_pages_to_check_are_refused_before_reading_them(
@@ -487,5 +446,5 @@ async def test_too_many_pages_to_check_are_refused_before_reading_them(
     message = await error(server, kind="book", id=3, format="pdf")
 
     assert message.startswith("Export refused: while BOOKSTACK_MCP_SCOPE is set")
-    assert f"more than {SCOPE_CHECK_MAX_READS} page reads" in message
+    assert f"covers more than {SCOPE_CHECK_MAX_READS} pages" in message
     assert not [r for r in library.requests if r.url.path.startswith("/api/pages/")]

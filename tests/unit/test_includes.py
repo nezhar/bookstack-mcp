@@ -1,83 +1,91 @@
-"""find_includes: the pages a stored page's HTML can include, and text that could join into a tag.
+"""may_hold_include: a page that BookStack could resolve an include in is never passed.
 
-The cases mirror what BookStack's include parser (26.05 and 26.09) does with them.
+Each case marked "BookStack resolves" was rendered with BookStack's own include parser
+(PageIncludeParser at v26.05.5 and v26.09.2 on libxml2), and an include was resolved.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from bookstack_mcp.content.includes import Includes, find_includes
+from bookstack_mcp.content.includes import may_hold_include
+
+# BookStack resolves an include in each of these.
+RESOLVED = [
+    "<p>{{@5}}</p>",
+    "<p>{{@5#bkmrk-a}}</p>",
+    "<p>{{@ 5}}</p>",
+    # The page id is PHP's intval of the tag's text.
+    "<p>{{@1e3}}</p>",
+    "<p>{{@2e3}}</p>",
+    "<p>{{@1.5e3}}</p>",
+    "<p>{{@1e3#s}}</p>",
+    # Markup libxml2 leaves out of the text it splits.
+    "<p>{{@</span>5}}</p>",
+    "<p>{{@</b >5}}</p>",
+    "<p>{{@</3>5}}</p>",
+    "<p>{{@<!doctype html>5}}</p>",
+    "<p>{</span>{@5}}</p>",
+    "<p>{<!doctype html>{@5}}</p>",
+    "<p>{<html>{@5}}</p>",
+    '<p>{</b x=">{@5}}</p>',
+    '<p>&#123;</b x="&#123;">&#123;@5}}</p>',
+    # References and characters libxml2 drops.
+    "<p>{{@&#xD800;5}}</p>",
+    "<p>{&#xD800;{@5}}</p>",
+    "<p>{&#1;{@5}}</p>",
+    "<p>{&#0;{@5}}</p>",
+    "<p>{&#xFFFE;{@5}}</p>",
+    "<p>{&#x110000;{@5}}</p>",
+    "<p>{&#4294967419;{@5}}</p>",
+    "<p>{\x01{@5}}</p>",
+    # References that decode to a brace.
+    "<p>&#123;&#123;@5}}</p>",
+    "<p>{&#123@5}}</p>",
+    "<p>{&#x0007B;@5}}</p>",
+    "<p>{&#00000000000123;@5}}</p>",
+    # A <meta> that switches the encoding: "+AHsAew-" is "{{" in UTF-7.
+    '<meta charset="utf-7"><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="content-type" content="text/html; ch&#97;rset=utf-7"><p>+AHsAew-@5}}</p>',
+]
+
+
+@pytest.mark.parametrize("content", RESOLVED)
+def test_content_bookstack_resolves_an_include_in_is_flagged(content: str) -> None:
+    assert may_hold_include(content)
 
 
 @pytest.mark.parametrize(
-    ("stored", "ids"),
+    "content",
     [
-        ("<p>No includes here.</p>", set()),
-        ("", set()),
-        ("<p>See {{@12}} and {{@7#bkmrk-setup}}.</p>", {12, 7}),
-        ("<p>{{@ 5}}</p><p>{{@\t6}}</p>", {5, 6}),
-        ("<p>{{@005}}</p>", {5}),
-        # The id is the digits after {{@, whatever follows them.
-        ("<p>{{@5abc}}</p>", {5}),
-        # A tag without }} counts too: text joined to it later may close it.
-        ("<p>{{@5 and later</p>", {5}),
-        # Entities are decoded and control characters dropped before BookStack matches.
-        ("<p>&#123;&#123;@5&#125;&#125;</p>", {5}),
-        ("<p>&#x7b;{&#64;6}}</p>", {6}),
-        ("<p>{{\x01@7}}</p>", {7}),
-        ("<p>{{&#1;@8}}</p>", {8}),
-        # Code blocks and attributes are read too (BookStack resolves tags in code blocks).
-        ("<pre><code>{{@9}}</code></pre>", {9}),
-        ('<p title="{{@10}}">x</p>', {10}),
-        # Not a tag: no digit right after {{@ and one optional whitespace character.
-        ("<p>{{@x}} {{@  5}} {@5}} {{5}}</p>", set()),
-        ("<p>{{@99999999999999999999}}</p>", {99999999999999999999}),
+        "<p>{{ variable }} in a template</p>",
+        "<pre><code>{{</code></pre>",
+        "&lbrace;&lbrace;",
+        "<p>{<b>x</b>{</p>",
+        "<p>{<!-- note -->{</p>",
+        "<p>Charset: UTF-8</p>",
     ],
 )
-def test_page_ids(stored: str, ids: set[int]) -> None:
-    assert find_includes(stored).page_ids == ids
+def test_braces_that_could_meet_and_charsets_are_flagged(content: str) -> None:
+    """Flagged though BookStack might not resolve anything: the rule errs on the safe side."""
+    assert may_hold_include(content)
 
 
 @pytest.mark.parametrize(
-    "stored",
+    "content",
     [
-        "<p>See {{@12}} and {{@7#bkmrk-setup}}.</p>",
-        "<p>{{@5}}</p><p>{{@6}}</p>",
-        "<p>{{@5}}{{@6}}</p>",
-        "<pre><code>function f() {\n  return {a: 1};\n}\n</code></pre>",
-        "<p>Mail me@example.com or {{@5}}.</p><p>x</p>",
-        "<p>{{@5}}</p>",
         "",
+        "<p>Plain text.</p>",
+        "<p>{ {@5}}</p>",
+        "<p>{\ufffd{@5}}</p>",
+        "<p>{&amp;{@5}}</p>",
+        "<p>{ x }</p><p>{ y }</p>",
+        '<pre><code>{"a": {"b": 1}}</code></pre>',
+        "<p>@5}} and {@5}}</p>",
+        "<p>{</p><p>x</p>",
+        "<p>a</p>>{ b",
+        "<p>&#x7b; and &#x7b;</p>",
     ],
 )
-def test_ordinary_text_does_not_join(stored: str) -> None:
-    assert find_includes(stored).joinable is False
-
-
-@pytest.mark.parametrize(
-    "stored",
-    [
-        # Right before a tag: what replaces the tag completes the start.
-        "<p>{{@{{@7#s}}}}</p>",
-        "<p>{{{{@7#s}}@5}}</p>",
-        "<p>{{{@7}}</p>",
-        "<p>{{@ {{@7#s}}5}}</p>",
-        "<p>{{@5{{@7#s}}}}</p>",
-        "<p>&#123;{{@7#s}}</p>",
-        "<p>{\x01{{@7#s}}</p>",
-        # At the end of a run of text: as included content, it joins the text after its tag.
-        '<p id="s">x{{@</p>',
-        '<p id="s">x{</p>',
-        '<p id="s">x{{@5</p>',
-        '<p id="s">x{{@ </p>',
-        "x{{@",
-        "<p>a {</p>",
-    ],
-)
-def test_text_that_could_join_into_a_tag(stored: str) -> None:
-    assert find_includes(stored).joinable is True
-
-
-def test_result_type() -> None:
-    assert find_includes("<p>{{@1}}</p>") == Includes(frozenset({1}), joinable=False)
+def test_content_without_an_include_passes(content: str) -> None:
+    assert not may_hold_include(content)
