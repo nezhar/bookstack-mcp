@@ -67,6 +67,29 @@ class JumpyTime(FakeTime):
         self.now += seconds + (self.overruns.pop(0) if self.overruns else 0.0)
 
 
+class SteppedTime(FakeTime):
+    """Each sleeper wakes once the test moves the clock to its time, or past it as a stalled
+    event loop does; those due wake one after the other, earliest first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sleepers: list[tuple[float, asyncio.Future[None]]] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        woken = asyncio.get_running_loop().create_future()
+        self.sleepers.append((self.now + seconds, woken))
+        await woken
+
+    async def move_to(self, now: float) -> None:
+        self.now = now
+        for sleeper in sorted((s for s in self.sleepers if s[0] <= now), key=lambda s: s[0]):
+            self.sleepers.remove(sleeper)
+            sleeper[1].set_result(None)
+            for _ in range(5):  # let it run on before the next one wakes
+                await asyncio.sleep(0)
+
+
 class Script:
     """Answers with the given responses in order (the last one repeats) and records requests."""
 
@@ -693,6 +716,40 @@ async def test_a_used_slot_cannot_be_given_back() -> None:
     assert await bucket.acquire() == pytest.approx(60.0)
 
 
+async def test_the_minute_counts_from_when_a_late_request_went() -> None:
+    # The second request's sleep resumes 0.1 s late (a stalled event loop), so it goes at
+    # 60.1 s; the third may go 60 s after that, not 60 s after the second's slot.
+    fake = JumpyTime(0.1)
+    bucket = TokenBucket(1, clock=fake.clock, sleep=fake.sleep)
+    sent: list[float] = []
+    for _ in range(3):
+        await bucket.acquire()
+        sent.append(fake.now - 1000)
+    assert sent == [0.0, pytest.approx(60.1), pytest.approx(120.1)]
+
+
+async def test_a_request_queued_behind_a_late_one_checks_the_minute_on_waking() -> None:
+    # Both wait for their slots, at 60 s and 120 s. The first wakes 0.1 s late; the second,
+    # waking on time, must wait until 60 s after the first really went.
+    stepped = SteppedTime()
+    bucket = TokenBucket(1, clock=stepped.clock, sleep=stepped.sleep)
+    sent: list[float] = []
+
+    async def request() -> None:
+        await bucket.acquire()
+        sent.append(stepped.now - 1000)
+
+    await request()
+    queued = [asyncio.create_task(request()) for _ in range(2)]
+    await asyncio.sleep(0)
+    await stepped.move_to(1060.1)
+    await stepped.move_to(1120.0)
+    assert sent == [0.0, pytest.approx(60.1)]
+    await stepped.move_to(1120.1)
+    await asyncio.gather(*queued)
+    assert sent == [0.0, pytest.approx(60.1), pytest.approx(120.1)]
+
+
 @pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
 async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> None:
     # Requests arrive faster than the rate; a third of the waiting ones are cancelled at
@@ -708,11 +765,13 @@ async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> 
     waiting: list[Any] = []
     sent: list[float] = []
     for _ in range(3000):
-        now[0] += rng.expovariate(rpm / 60 * 2)
-        for slot in sorted((s for s in waiting if s.at <= now[0]), key=lambda s: s.at):
+        arrival = now[0] + rng.expovariate(rpm / 60 * 2)
+        for slot in sorted((s for s in waiting if s.at <= arrival), key=lambda s: s.at):
             waiting.remove(slot)
+            now[0] = slot.at  # each request goes when its slot comes
             bucket.use(slot)
             sent.append(slot.at)
+        now[0] = arrival
         waiting.append(await bucket.reserve())
         if rng.random() < 0.3:
             cancelled = rng.choice(waiting)

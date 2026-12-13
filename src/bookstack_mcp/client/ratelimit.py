@@ -3,8 +3,9 @@
 BookStack's own limit defaults to 180 requests per minute per user (``API_REQUESTS_PER_MIN``),
 counted in windows of one minute; the default of 150 leaves headroom for people using the same
 account. ``requests_per_minute`` is a hard cap: no 60 s holds more requests than that, so a
-burst after an idle spell does not add to the minute's requests. A request waits for a token
-rather than failing.
+burst after an idle spell does not add to the minute's requests. The cap counts when requests
+really went, which is later than planned when a sleep resumes late (a stalled event loop). A
+request waits for a token rather than failing.
 """
 
 from __future__ import annotations
@@ -30,9 +31,8 @@ class Reservation:
 
     at: float
     wait: float
-    undo: tuple[float, float, float | None]
-    """The schedule before this slot was added: ``_next``, ``_last``, and the send time the
-    slot pushed out of the minute's record, if any."""
+    undo: tuple[float, float]
+    """The schedule before this slot was added: ``_next`` and ``_last``."""
     released: bool = False
 
 
@@ -45,6 +45,10 @@ class TokenBucket:
     including the requests queued ahead of it, before it starts waiting. A slot that goes
     unused (its waiter was cancelled, or a retry was dropped) is given back: the next request
     takes it if it is still to come, and slots at the end of the queue are removed.
+
+    The minute's record holds when requests really went (``use``), not when their slots were:
+    a sleep that resumes late sends its request late. So a request checks the record again
+    when it wakes, and waits on if a request ahead of it went later than planned.
     """
 
     def __init__(
@@ -61,6 +65,7 @@ class TokenBucket:
             raise ValueError("burst must be at least 1")
         self.rate_per_s = requests_per_minute / 60.0
         self.burst = burst
+        self._quota = requests_per_minute
         self._clock = clock
         self._sleep = sleep
         self._interval = 1 / self.rate_per_s
@@ -71,7 +76,7 @@ class TokenBucket:
         self._last = self._next
         """When the latest reservation goes; later ones never go before it."""
         self._sent: deque[float] = deque(maxlen=requests_per_minute)
-        """When the latest `requests_per_minute` reservations go."""
+        """When the latest `requests_per_minute` requests went, oldest first."""
         self._open: list[Reservation] = []
         """Reservations not yet used, oldest first; only these can be given back."""
 
@@ -85,20 +90,42 @@ class TokenBucket:
                 slot.wait = slot.at - now
                 return slot
         at = max(now, self._last, self._next - (self.burst - 1) * self._interval)
-        if len(self._sent) == self._sent.maxlen:  # the minute's quota: wait for its oldest
-            at = max(at, self._sent[0] + WINDOW_S)
+        ahead = self._minute_ahead()
+        if ahead is not None:  # the minute's quota: wait until a minute after that request
+            at = max(at, ahead + WINDOW_S)
         wait = at - now
         if wait < _NEGLIGIBLE_S:  # rounding in the schedule, not a wait
             wait = 0.0
         if max_wait is not None and wait > max_wait:
             return None
-        pushed_out = self._sent[0] if len(self._sent) == self._sent.maxlen else None
-        slot = Reservation(at, wait, (self._next, self._last, pushed_out))
+        slot = Reservation(at, wait, (self._next, self._last))
         self._next = max(self._next, at) + self._interval
         self._last = at
-        self._sent.append(at)
         self._open.append(slot)
         return slot
+
+    def _minute_ahead(self) -> float | None:
+        """When the request ``requests_per_minute`` places ahead of a new one went, or is to go,
+        counting the requests that went and then the slots still open; ``None`` while there
+        are fewer."""
+        if len(self._open) >= self._quota:
+            return self._open[-self._quota].at
+        back = self._quota - len(self._open)
+        return self._sent[-back] if len(self._sent) >= back else None
+
+    def _hold(self, slot: Reservation) -> float:
+        """How much longer ``slot`` must wait for the minute's quota, by when the requests
+        before it really went: more than planned if one of them went late. Moves the slot on
+        by that much."""
+        if len(self._sent) < self._quota:
+            return 0.0
+        free_at = self._sent[0] + WINDOW_S
+        late = free_at - max(self._clock(), slot.at)
+        if late < _NEGLIGIBLE_S:
+            return 0.0
+        slot.at = free_at
+        slot.wait += late
+        return late
 
     async def reserve(self, max_wait: float | None = None) -> Reservation | None:
         """Wait for a slot and return it; the caller then calls ``use`` or ``release``.
@@ -110,17 +137,21 @@ class TokenBucket:
         slot = self._book(max_wait)
         if slot is None:
             return None
-        if slot.wait:
-            try:
+        try:
+            if slot.wait:
                 await self._sleep(slot.wait)
-            except BaseException:
-                self.release(slot)
-                raise
+            while late := self._hold(slot):  # a request ahead went later than planned
+                await self._sleep(late)
+        except BaseException:
+            self.release(slot)
+            raise
         return slot
 
     def use(self, slot: Reservation) -> None:
-        """The request went out in ``slot``: it, and every older slot, can no longer be given
-        back."""
+        """The request goes out in ``slot`` now: the minute's record counts it from now (or
+        from its slot, on a clock behind it), and it, and every older slot, can no longer be
+        given back."""
+        self._sent.append(max(self._clock(), slot.at))
         for index, open_slot in enumerate(self._open):
             if open_slot is slot:
                 del self._open[: index + 1]
@@ -132,11 +163,7 @@ class TokenBucket:
             return
         slot.released = True
         while self._open and self._open[-1].released:  # undo the end of the schedule
-            last = self._open.pop()
-            self._next, self._last, pushed_out = last.undo
-            self._sent.pop()
-            if pushed_out is not None:
-                self._sent.appendleft(pushed_out)
+            self._next, self._last = self._open.pop().undo
 
     async def acquire(self, max_wait: float | None = None) -> float | None:
         """Take one token, waiting for it if the bucket is empty. Returns the seconds waited.
