@@ -27,6 +27,7 @@ from bookstack_mcp import __version__
 from bookstack_mcp.client.errors import (
     BookStackError,
     BookStackResponseTooLarge,
+    BookStackServerError,
     BookStackUnavailable,
     error_for_status,
 )
@@ -249,6 +250,7 @@ class BookStackClient:
         files: Mapping[str, FileSpec] | None = None,
         max_bytes: int | None = None,
         timeout: float | None = None,
+        resend_slow: bool = True,
     ) -> RawResponse:
         """Send a request and return the response, or raise a ``BookStackError``.
 
@@ -261,7 +263,9 @@ class BookStackClient:
         keeps the full timeout, since it may be stored). Logs one line per attempt
         and one per retry. With ``max_bytes`` the body is streamed and the read stops with
         ``BookStackResponseTooLarge`` past the limit. ``timeout`` replaces the client's timeout
-        for this request.
+        for this request. With ``resend_slow=False`` a request that timed out after it was sent,
+        or got a 504 from a proxy, is not sent again: BookStack may still be working on it, as
+        on a large export.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
@@ -289,6 +293,8 @@ class BookStackClient:
                     timeout=attempt_timeout,
                 )
             except BookStackError as error:
+                if not resend_slow and _slow(error):
+                    raise
                 delay = self._retry.delay(method, error, attempt, spent_s())
                 if delay is None or not _rewind_files(files, file_positions):
                     raise
@@ -362,7 +368,8 @@ class BookStackClient:
             ) from None
         except httpx2.TimeoutException as exc:
             raise BookStackUnavailable(
-                f"BookStack did not answer {method} {api_path} in time ({type(exc).__name__})."
+                f"BookStack did not answer {method} {api_path} in time ({type(exc).__name__}).",
+                timed_out=not isinstance(exc, httpx2.ConnectTimeout | httpx2.PoolTimeout),
             ) from None
         except httpx2.TransportError as exc:
             raise BookStackUnavailable(
@@ -410,14 +417,24 @@ class BookStackClient:
 
     # Exports and binary data.
 
-    async def get_text(self, path: str, max_bytes: int, *, timeout: float | None = None) -> str:
+    async def get_text(
+        self,
+        path: str,
+        max_bytes: int,
+        *,
+        timeout: float | None = None,
+        resend_slow: bool = True,
+    ) -> str:
         """A text response, such as a markdown, plain-text or HTML export, read up to
         ``max_bytes``. Decoded with the response's charset, or as UTF-8 when Python has no
         character set of that name or cannot decode the text with it. ``timeout`` replaces the
-        client's timeout for this request."""
+        client's timeout for this request; ``resend_slow=False`` sends it only once when it
+        times out or gets a 504."""
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
-        raw = await self._request("GET", path, max_bytes=max_bytes, timeout=timeout)
+        raw = await self._request(
+            "GET", path, max_bytes=max_bytes, timeout=timeout, resend_slow=resend_slow
+        )
         try:
             codec = codecs.lookup(raw.charset).name
             if codec not in NOT_CHARSETS:
@@ -426,14 +443,25 @@ class BookStackClient:
             pass
         return raw.content.decode("utf-8", errors="replace")
 
-    async def get_bytes(self, path: str, max_bytes: int, *, timeout: float | None = None) -> bytes:
+    async def get_bytes(
+        self,
+        path: str,
+        max_bytes: int,
+        *,
+        timeout: float | None = None,
+        resend_slow: bool = True,
+    ) -> bytes:
         """A binary response, such as a PDF export, read up to ``max_bytes``.
 
-        ``timeout`` replaces the client's timeout for this request.
+        ``timeout`` replaces the client's timeout for this request; ``resend_slow=False`` sends it
+        only once when it times out or gets a 504.
         """
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
-        return (await self._request("GET", path, max_bytes=max_bytes, timeout=timeout)).content
+        raw = await self._request(
+            "GET", path, max_bytes=max_bytes, timeout=timeout, resend_slow=resend_slow
+        )
+        return raw.content
 
     # Lists.
 
@@ -490,6 +518,14 @@ def _file_positions(files: Mapping[str, FileSpec] | None) -> dict[str, int | Non
         except (AttributeError, OSError, ValueError):
             positions[name] = None
     return positions
+
+
+def _slow(error: BookStackError) -> bool:
+    """A request BookStack may still be working on: it timed out after it was sent, or a proxy
+    gave up waiting (504)."""
+    if isinstance(error, BookStackUnavailable):
+        return error.timed_out
+    return isinstance(error, BookStackServerError) and error.status == 504
 
 
 def _rewind_files(

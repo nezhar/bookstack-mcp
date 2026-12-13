@@ -691,3 +691,28 @@ async def test_description_changed_during_the_export_throws_it_away(
     assert message.startswith("Export refused: pages in this book changed while BookStack made")
     relisted = [r.url.params for r in library.requests if r.url.path == "/api/chapters"]
     assert [p.get("filter[book_id]") for p in relisted] == ["3", "3"]
+
+
+# -- slow exports ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["timeout", "504"])
+async def test_slow_export_is_requested_once(
+    make_server: MakeServer, library: FileFakeBookStack, answer: str
+) -> None:
+    def slow(request: httpx2.Request) -> bytes:
+        if answer == "timeout":
+            raise httpx2.ReadTimeout("slow", request=request)
+        return b""
+
+    if answer == "timeout":
+        library.add_file("/api/pages/1/export/pdf", slow)
+    else:
+        library.files.pop(("GET", "/api/pages/1/export/pdf"))
+        library.add("GET", "/api/pages/1/export/pdf", {"error": {"message": "Gateway"}}, 504)
+    server = make_server(tools=[export], **FILES)
+
+    message = await error(server, kind="page", id=1, format="pdf")
+
+    assert "BookStack took too long to make this export, so it was not asked again" in message
+    assert [r.url.path for r in library.requests].count("/api/pages/1/export/pdf") == 1

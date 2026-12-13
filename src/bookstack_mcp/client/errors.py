@@ -142,11 +142,24 @@ class BookStackServerError(BookStackError):
 
 
 class BookStackUnavailable(BookStackError):
-    """The server could not be reached, or did not answer in time."""
+    """The server could not be reached, or did not answer in time. ``timed_out`` is set when the
+    request went out and the answer took too long, so BookStack may still be working on it."""
 
     default_hint = (
         "Check BOOKSTACK_URL, the network and TLS settings, and that BookStack is running."
     )
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        status: int | None = None,
+        code: int | None = None,
+        hint: str | None = None,
+    ) -> None:
+        self.timed_out = timed_out
+        super().__init__(message, status=status, code=code, hint=hint)
 
 
 class BookStackResponseTooLarge(BookStackError):

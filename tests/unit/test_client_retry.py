@@ -699,3 +699,49 @@ async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> 
         tokens -= 1
         assert tokens >= -1e-6
         last = at
+
+
+# -- requests BookStack may still be working on ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx2.ReadTimeout("slow"), httpx2.WriteTimeout("slow"), status(504)],
+    ids=["read-timeout", "write-timeout", "504"],
+)
+async def test_slow_export_is_sent_once(answer: httpx2.Response | Exception) -> None:
+    # A PDF that takes longer than the timeout to render, or a proxy that gives up first.
+    fake = FakeTime()
+    script = Script(answer)
+    async with make_client(script, fake) as client:
+        with pytest.raises((BookStackUnavailable, BookStackServerError)) as raised:
+            await client.get_bytes("/pages/1/export/pdf", 1000, timeout=120, resend_slow=False)
+        with pytest.raises((BookStackUnavailable, BookStackServerError)):
+            await client.get_text("/pages/1/export/html", 1000, timeout=120, resend_slow=False)
+    assert len(script.requests) == 2
+    assert fake.sleeps == []
+    if isinstance(raised.value, BookStackUnavailable):
+        assert raised.value.timed_out
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [httpx2.ConnectError("refused"), httpx2.ConnectTimeout("slow"), status(503), status(502)],
+    ids=["connect-error", "connect-timeout", "503", "502"],
+)
+async def test_export_not_yet_started_is_still_retried(answer: httpx2.Response | Exception) -> None:
+    fake = FakeTime()
+    script = Script(answer, httpx2.Response(200, content=b"%PDF"))
+    async with make_client(script, fake) as client:
+        pdf = await client.get_bytes("/pages/1/export/pdf", 1000, timeout=120, resend_slow=False)
+    assert pdf == b"%PDF"
+    assert len(script.requests) == 2
+
+
+async def test_connect_timeout_is_not_marked_as_timed_out() -> None:
+    fake = FakeTime()
+    script = Script(httpx2.ConnectTimeout("slow"))
+    async with make_client(script, fake) as client:
+        with pytest.raises(BookStackUnavailable) as raised:
+            await client.get_json("/pages/1")
+    assert raised.value.timed_out is False

@@ -29,6 +29,8 @@ from bookstack_mcp.client.errors import (
     BookStackForbidden,
     BookStackNotFound,
     BookStackResponseTooLarge,
+    BookStackServerError,
+    BookStackUnavailable,
 )
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
@@ -57,6 +59,10 @@ SCOPE_CHECK_MAX_READS = 200
 SCOPE_CHECK_MAX_IMAGES = 200
 """Most images the scope check looks up for one HTML or PDF export."""
 
+SLOW_EXPORT_HINT = (
+    "BookStack took too long to make this export, so it was not asked again. Export a smaller "
+    'part, or use format "markdown", which is the quickest to make.'
+)
 EXPORT_PERMISSION_HINT = (
     'Give the API token\'s role the "Export content" permission (content-export); every export '
     "needs it."
@@ -224,12 +230,23 @@ async def _download(
     timeout = max(deps.settings.timeout_seconds, EXPORT_TIMEOUT_S)
     limit = deps.settings.max_binary_bytes if format == "pdf" else MAX_TEXT_BYTES
     try:
+        # Not sent again after a timeout or a 504: BookStack may still be rendering it.
         if format == "pdf":
-            return await deps.client.get_bytes(path, limit, timeout=timeout)
-        return await deps.client.get_text(path, max_bytes=limit, timeout=timeout)
+            return await deps.client.get_bytes(path, limit, timeout=timeout, resend_slow=False)
+        return await deps.client.get_text(path, max_bytes=limit, timeout=timeout, resend_slow=False)
     except BookStackForbidden as exc:
         raise BookStackForbidden(
             exc.message, status=exc.status, code=exc.code, hint=EXPORT_PERMISSION_HINT
+        ) from None
+    except BookStackUnavailable as exc:
+        if not exc.timed_out:
+            raise
+        raise BookStackUnavailable(exc.message, timed_out=True, hint=SLOW_EXPORT_HINT) from None
+    except BookStackServerError as exc:
+        if exc.status != 504:
+            raise
+        raise BookStackServerError(
+            exc.message, status=exc.status, code=exc.code, hint=SLOW_EXPORT_HINT
         ) from None
     except BookStackResponseTooLarge:
         raise ToolError(_too_large(kind, format, limit, url)) from None
