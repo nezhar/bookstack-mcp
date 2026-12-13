@@ -1,3 +1,6 @@
+import html
+import textwrap
+
 import pytest
 
 from bookstack_mcp.editing.errors import PageStale, ShrinkRefused
@@ -48,6 +51,49 @@ def test_format_change_that_loses_the_text_is_refused() -> None:
         check_shrink(_HTML, "## Setup", before_field="html", after_field="markdown")
     assert (err.value.chars_before, err.value.chars_after) == (35, 8)
     assert "text would shrink from 35 to 8 characters" in str(err.value)
+
+
+_XML = "<config>\n" + "".join(f'  <entry key="k{i}">{i}</entry>\n' for i in range(20)) + "</config>"
+_TAGS = [f'<tag{i} name="n{i}">' for i in range(20)]
+_URLS = [f"https://example.com/docs/page-{i}" for i in range(20)]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "page_html"),
+    [
+        (
+            f"## Config\n\n```xml\n{_XML}\n```",
+            f"<h2>Config</h2><pre><code>{html.escape(_XML)}</code></pre>",
+        ),
+        (
+            f"## Config\n\n~~~\n{_XML}\n~~~",
+            f"<h2>Config</h2><pre><code>{html.escape(_XML)}</code></pre>",
+        ),
+        (
+            "## Config\n\n" + textwrap.indent(_XML, "    "),
+            f"<h2>Config</h2><pre><code>{html.escape(_XML)}</code></pre>",
+        ),
+        (
+            "- Config:\n\n  ```\n" + textwrap.indent(_XML, "  ") + "\n  ```",
+            f"<ul><li><p>Config:</p><pre><code>{html.escape(_XML)}</code></pre></li></ul>",
+        ),
+        (
+            " ".join(f"`{tag}`" for tag in _TAGS) + " and ``a ` <b>``",
+            "<p>"
+            + " ".join(f"<code>{html.escape(tag)}</code>" for tag in _TAGS)
+            + " and <code>a ` &lt;b&gt;</code></p>",
+        ),
+        (" ".join(f"<{url}>" for url in _URLS), " ".join(f'<a href="{u}">{u}</a>' for u in _URLS)),
+    ],
+)
+def test_format_change_counts_markdown_code_and_autolinks_as_text(
+    markdown: str, page_html: str
+) -> None:
+    check_shrink(page_html, markdown, before_field="html", after_field="markdown")
+    check_shrink(markdown, page_html, before_field="markdown", after_field="html")
+    # Converting to HTML without the code or the links loses most of the text.
+    with pytest.raises(ShrinkRefused):
+        check_shrink(markdown, "<h2>Config</h2>", before_field="markdown", after_field="html")
 
 
 def test_stale_compares_strings_exactly() -> None:
