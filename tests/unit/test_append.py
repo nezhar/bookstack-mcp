@@ -92,6 +92,28 @@ def test_section_end_html() -> None:
     assert "<p>two</p>\n<p>x</p>\n<h2>Usage</h2>" in out
 
 
+@pytest.mark.parametrize(
+    ("wrapper", "close"),
+    [("<div>", "</div>"), ('<section class="x">\n  <div id="b">\n', "</div></section>")],
+)
+def test_section_end_html_stays_out_of_the_next_sections_wrapper(wrapper: str, close: str) -> None:
+    html = f"<div><h2>A</h2><p>a</p></div>\n{wrapper}<h2>B</h2><p>b</p>{close}"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == f"<div><h2>A</h2><p>a</p></div>\n<p>x</p>\n{wrapper}<h2>B</h2><p>b</p>{close}"
+
+
+def test_section_end_html_keeps_a_void_element_before_the_next_heading() -> None:
+    html = "<h2>A</h2><p>a</p><hr>\n<h2>B</h2>"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == "<h2>A</h2><p>a</p><hr>\n<p>x</p>\n<h2>B</h2>"
+
+
+def test_section_end_html_of_an_empty_section_in_a_wrapper() -> None:
+    html = "<h2>A</h2><div><h2>B</h2></div>"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == "<h2>A</h2>\n<p>x</p><div><h2>B</h2></div>"
+
+
 def test_plain_text_is_wrapped_for_html_page() -> None:
     out = insert("<p>a</p>", "Tom & Jerry <3\n\n  second\n  line  \n\n\n", "html")
     assert out == "<p>a</p>\n<p>Tom &amp; Jerry &lt;3</p>\n<p>second\n  line</p>"

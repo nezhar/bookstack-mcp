@@ -43,6 +43,26 @@ _MD_ATX = re.compile(r" {0,3}#")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*\r?\n[ \t]*\r?\n")
 _LINE_BREAK = re.compile(r"^\r?\n")
+# An HTML start tag; quoted attribute values may hold '>'.
+_HTML_START_TAG = re.compile(r"""<([A-Za-z][A-Za-z0-9-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>""")
+_HTML_VOID = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 
 
 def insert(
@@ -94,6 +114,8 @@ def insert(
             at = heading_end
         else:
             at = _back_over_space(text, heading_end, heading.offset + heading.section_length)
+            if field == "html" and heading.offset + heading.section_length < len(text):
+                at = _back_over_start_tags(text, heading_end, at)
     before, after = text[:at], text[at:]
     tail = ""
     if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
@@ -146,6 +168,20 @@ def _line_end(text: str, start: int) -> int:
     newline = text.find("\n", start)
     end = len(text) if newline == -1 else newline
     return end - 1 if end > start and text[end - 1] == "\r" else end
+
+
+def _back_over_start_tags(text: str, start: int, end: int) -> int:
+    """Step back from ``end`` over the start tags (and whitespace) that open the next section.
+
+    ``<div><h2>B</h2>`` wraps section B: content for the section before it goes before the
+    ``<div>``, not inside it. Void elements such as ``<hr>`` wrap nothing and stay before.
+    """
+    while True:
+        lt = text.rfind("<", start, end)
+        tag = _HTML_START_TAG.fullmatch(text, lt, end) if lt != -1 else None
+        if tag is None or tag.group(1).lower() in _HTML_VOID or text[end - 2 : end] == "/>":
+            return end
+        end = _back_over_space(text, start, lt)
 
 
 def _back_over_space(text: str, start: int, end: int) -> int:
