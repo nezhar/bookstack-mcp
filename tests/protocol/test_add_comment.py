@@ -1,0 +1,341 @@
+"""add_comment through MCP: the requests it sends, its refusals, visibility and the scope.
+
+BookStack is faked; what its API does with comments is proven in
+tests/integration/test_comments.py.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx2
+import pytest
+from fastmcp import Client
+
+from bookstack_mcp.tools.add_comment import add_comment
+
+from .conftest import FakeBookStack, MakeServer
+
+PAGE_HTML = (
+    '<h2 id="bkmrk-setup">Setup</h2>'
+    '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+    '<p id="bkmrk-more">Retention&nbsp; period\n  of 6 months</p>'
+)
+INTRO_REF = "bkmrk-intro:2128300845090979:21-30"
+MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
+SECRET = "Outside salary table"  # noqa: S105 - text of a page outside the scope
+
+
+def thread(comment_id: int, local_id: int, parent: int | None, *replies: Any, **extra: Any) -> Any:
+    body = {"id": comment_id, "local_id": local_id, "parent_id": parent, "html": "<p>x</p>"}
+    body.update(extra)
+    return {"comment": body, "depth": 0, "children": list(replies)}
+
+
+def page(page_id: int = 5, book_id: int = 2, **fields: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "id": page_id,
+        "name": "Guide",
+        "book_id": book_id,
+        "html": PAGE_HTML,
+        "raw_html": PAGE_HTML,
+        "comments": {
+            "active": [thread(10, 1, None, thread(11, 2, 1)), thread(12, 3, None)],
+            "archived": [thread(13, 4, None, archived=True)],
+        },
+    }
+    body.update(fields)
+    return body
+
+
+def created(request: httpx2.Request) -> dict[str, Any]:
+    """What BookStack answers to POST /api/comments: the stored comment."""
+    sent = json.loads(request.content)
+    return {
+        "id": 50,
+        "commentable_id": sent["page_id"],
+        "commentable_type": "page",
+        "local_id": 5,
+        "parent_id": sent.get("reply_to"),
+        "content_ref": sent.get("content_ref", ""),
+        "archived": False,
+        "created_by": 1,
+    }
+
+
+@pytest.fixture
+def bookstack(fake_bookstack: FakeBookStack) -> FakeBookStack:
+    fake_bookstack.add("GET", "/api/pages/5", page())
+    fake_bookstack.add("POST", "/api/comments", created)
+    return fake_bookstack
+
+
+def writes(fake: FakeBookStack) -> list[tuple[str, str, Any]]:
+    return [
+        (r.method, r.url.path, json.loads(r.content))
+        for r in fake.requests
+        if r.method in ("POST", "PUT", "DELETE")
+    ]
+
+
+async def call(server: Any, **args: Any) -> Any:
+    async with Client(server) as mcp:
+        return await mcp.call_tool("add_comment", args, raise_on_error=False)
+
+
+def server(make_server: MakeServer, **settings: Any) -> Any:
+    return make_server(tools=[add_comment], toolsets="collab", **settings)
+
+
+async def error(srv: Any, **args: Any) -> str:
+    result = await call(srv, **args)
+    assert result.is_error, result.structured_content
+    return str(result.content[0].text)
+
+
+# -- commenting ------------------------------------------------------------------------
+
+
+async def test_comment_is_sent_as_escaped_paragraphs(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    result = await call(server(make_server), page_id=5, text="Is <b>this</b> & that right?\nYes")
+
+    assert not result.is_error, result.content
+    assert writes(bookstack) == [
+        (
+            "POST",
+            "/api/comments",
+            {
+                "page_id": 5,
+                "html": "<p>Is &lt;b&gt;this&lt;/b&gt; &amp; that right?</p><p>Yes</p>",
+            },
+        )
+    ]
+    assert result.structured_content == {
+        "page_id": 5,
+        "id": 50,
+        "local_id": 5,
+        "parent_id": None,
+        "archived": False,
+        "quote": None,
+        "url": "https://docs.example.com/link/5#comment5",
+        "written": True,
+        "notes": [],
+    }
+
+
+async def test_reply_uses_the_local_id(make_server: MakeServer, bookstack: FakeBookStack) -> None:
+    result = await call(server(make_server), page_id=5, text="Agreed.", reply_to=2)
+    assert writes(bookstack)[0][2] == {"page_id": 5, "html": "<p>Agreed.</p>", "reply_to": 2}
+    assert result.structured_content["parent_id"] == 2
+
+
+async def test_reply_to_an_unknown_comment_is_refused(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    message = await error(server(make_server), page_id=5, text="Agreed.", reply_to=10)
+    assert message.startswith("Page 5 has no comment #10. reply_to takes a comment's local_id")
+    assert writes(bookstack) == []
+
+
+async def test_quote_anchors_the_comment(make_server: MakeServer, bookstack: FakeBookStack) -> None:
+    result = await call(server(make_server), page_id=5, text="Reword?", quote="the intro")
+    assert writes(bookstack)[0][2]["content_ref"] == INTRO_REF
+    assert result.structured_content["quote"] == "the intro"
+
+    await call(server(make_server), page_id=5, text="Odd", quote="Retention period of")
+    ref = writes(bookstack)[1][2]["content_ref"]
+    assert ref.startswith("bkmrk-more:1352662167040077:")
+
+
+@pytest.mark.parametrize(
+    ("quote", "message"),
+    [
+        ("not on the page", "The quote does not appear in the page."),
+        ("e", "The quote appears"),
+        ("SetupHello", "The quote is not inside one paragraph"),
+    ],
+)
+async def test_quotes_that_cannot_anchor_are_refused(
+    make_server: MakeServer, bookstack: FakeBookStack, quote: str, message: str
+) -> None:
+    assert (await error(server(make_server), page_id=5, text="x", quote=quote)).startswith(message)
+    assert writes(bookstack) == []
+
+
+async def test_a_dropped_anchor_is_reported(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    bookstack.add("POST", "/api/comments", lambda r: {**created(r), "content_ref": ""})
+    result = await call(server(make_server), page_id=5, text="x", quote="the intro")
+    assert result.structured_content["quote"] is None
+    assert result.structured_content["notes"] == [
+        "BookStack did not store the anchor: the comment was added without a quote."
+    ]
+
+
+async def test_a_dropped_reply_is_reported(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    bookstack.add("POST", "/api/comments", lambda r: {**created(r), "parent_id": None})
+    result = await call(server(make_server), page_id=5, text="x", reply_to=2)
+    assert result.structured_content["parent_id"] is None
+    assert result.structured_content["notes"] == [
+        "BookStack stored the comment as a new thread, not as a reply to #2."
+    ]
+
+
+async def test_permission_errors_are_mapped(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    denied = {"error": {"code": 403, "message": "You do not have permission to do that."}}
+    bookstack.add("POST", "/api/comments", denied, status=403)
+    message = await error(server(make_server), page_id=5, text="x")
+    assert message.startswith("BookStack error (HTTP 403): You do not have permission")
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({}, "Give text to comment"),
+        ({"text": " \n "}, "text is empty"),
+        ({"text": "x", "archived": True}, "archived needs archive_comment_id"),
+        ({"archive_comment_id": 10}, "Give archived with archive_comment_id"),
+        ({"archive_comment_id": 10, "archived": True, "text": "x"}, "archive_comment_id archives"),
+        ({"archive_comment_id": 10, "archived": True, "quote": "x"}, "archive_comment_id archives"),
+    ],
+)
+async def test_argument_mistakes_are_refused_before_any_request(
+    make_server: MakeServer, bookstack: FakeBookStack, args: dict[str, Any], message: str
+) -> None:
+    assert (await error(server(make_server), page_id=5, **args)).startswith(message)
+    assert bookstack.requests == []
+
+
+# -- archiving -------------------------------------------------------------------------
+
+
+async def test_archive_and_unarchive_a_thread(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    bookstack.add("PUT", "/api/comments/10", {"id": 10, "local_id": 1, "archived": True})
+    bookstack.add("PUT", "/api/comments/13", {"id": 13, "local_id": 4, "archived": False})
+    archived = await call(server(make_server), page_id=5, archive_comment_id=10, archived=True)
+    restored = await call(server(make_server), page_id=5, archive_comment_id=13, archived=False)
+
+    assert writes(bookstack) == [
+        ("PUT", "/api/comments/10", {"archived": True}),
+        ("PUT", "/api/comments/13", {"archived": False}),
+    ]
+    assert archived.structured_content["archived"] is True
+    assert archived.structured_content["written"] is True
+    assert archived.structured_content["url"] == "https://docs.example.com/link/5#comment1"
+    assert restored.structured_content["archived"] is False
+
+
+async def test_archiving_a_thread_in_that_state_writes_nothing(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    result = await call(server(make_server), page_id=5, archive_comment_id=13, archived=True)
+    assert writes(bookstack) == []
+    assert result.structured_content["written"] is False
+    assert result.structured_content["notes"] == ["The thread already was archived."]
+
+
+async def test_replies_and_unknown_comments_cannot_be_archived(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    reply = await error(server(make_server), page_id=5, archive_comment_id=11, archived=True)
+    unknown = await error(server(make_server), page_id=5, archive_comment_id=2, archived=True)
+    assert reply == (
+        "Comment 11 is a reply; only the first comment of a thread can be archived or "
+        "unarchived. Its thread starts with comment 10."
+    )
+    assert unknown.startswith("Page 5 has no comment with id 2")
+    assert writes(bookstack) == []
+
+
+# -- visibility ------------------------------------------------------------------------
+
+
+async def names(srv: Any) -> set[str]:
+    async with Client(srv) as mcp:
+        return {t.name for t in await mcp.list_tools()}
+
+
+async def test_hidden_in_read_only_mode_and_without_collab(make_server: MakeServer) -> None:
+    assert "add_comment" in await names(server(make_server))
+    assert "add_comment" not in await names(server(make_server, read_only=True))
+    assert "add_comment" not in await names(make_server(tools=[add_comment]))
+
+
+async def test_hidden_when_no_scope_entry_allows_writing(make_server: MakeServer) -> None:
+    assert "add_comment" not in await names(server(make_server, scope="book:1=read"))
+    assert "add_comment" in await names(server(make_server, scope="book:1=read,book:2=write"))
+
+
+# -- scope -----------------------------------------------------------------------------
+
+SCOPE = "book:1=read,book:2=write"
+
+
+async def test_read_only_book_refuses_before_writing(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    bookstack.add("GET", "/api/pages/6", page(6, book_id=1))
+    srv = server(make_server, scope=SCOPE)
+    messages = [
+        await error(srv, page_id=6, text="x"),
+        await error(srv, page_id=6, text="x", quote="the intro"),
+        await error(srv, page_id=6, archive_comment_id=10, archived=True),
+    ]
+    for message in messages:
+        assert message.startswith("Book 1 is read-only for this server")
+    assert writes(bookstack) == []
+
+
+async def test_page_outside_the_scope_looks_missing(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    bookstack.add("GET", "/api/pages/90", page(90, book_id=9))
+    bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
+    srv = server(make_server, scope=SCOPE)
+    missing = await error(srv, page_id=99, text="x")
+    assert await error(srv, page_id=90, text="x") == missing
+    assert await error(srv, page_id=90, archive_comment_id=10, archived=True) == missing
+    assert writes(bookstack) == []
+
+
+async def test_quotes_never_match_includes_outside_the_scope(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    # Page 5 includes page 90 (outside the scope): its rendered html holds page 90's text.
+    stored = (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+        '<p id="bkmrk-inc">{{@90}}</p><p id="bkmrk-end">The end.</p>'
+    )
+    rendered = (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+        f'<p id="bkmrk-secret">{SECRET}</p><p id="bkmrk-end">The end.</p>'
+    )
+    bookstack.add("GET", "/api/pages/5", page(html=rendered, raw_html=stored))
+    srv = server(make_server, scope=SCOPE)
+
+    secret = await error(srv, page_id=5, text="x", quote=SECRET)
+    assert secret == await error(srv, page_id=5, text="x", quote="Not on any page at all")
+    for quote in ("salary", "e"):  # neither ambiguity nor a match counts included text
+        assert SECRET not in await error(srv, page_id=5, text="x", quote=quote)
+    below = await error(srv, page_id=5, text="x", quote="The end.")
+    assert below.startswith("The quote is not above the page's first page include")
+    assert writes(bookstack) == []
+
+    result = await call(srv, page_id=5, text="x", quote="the intro")
+    assert writes(bookstack)[0][2]["content_ref"] == INTRO_REF
+    assert result.structured_content["quote"] == "the intro"
+
+    # Without a scope the page view's text, includes and all, is what a quote matches.
+    unscoped = await call(server(make_server), page_id=5, text="x", quote=SECRET)
+    assert writes(bookstack)[1][2]["content_ref"].startswith("bkmrk-secret:")
+    assert unscoped.structured_content["quote"] == SECRET

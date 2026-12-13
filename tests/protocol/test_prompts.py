@@ -1,19 +1,18 @@
 """The prompts through MCP: listing, arguments, and the steps they render for a configuration.
 
-A prompt may only name tools the server lists. `add_comment` and `list_comments` below are test
-doubles for the collab toolset's tools, registered through the same `@tool` decorator.
+A prompt may only name tools the server lists. `add_plain_comment` below is a test double for an
+`add_comment` without `quote`, registered through the same `@tool` decorator.
 """
 
 from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Any
 
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import McpError
-from pydantic import Field
 
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.prompts import months_before
@@ -22,29 +21,12 @@ from bookstack_mcp.tools import ToolSpec, discover_tools, tool
 from .conftest import MakeServer
 
 
-@tool(Toolset.COLLAB)
-async def list_comments(page_id: int) -> str:
-    """List a page's comments."""
-    return ""
-
-
-@tool(Toolset.COLLAB, write=True)
-async def add_comment(
-    page_id: int,
-    text: str,
-    quote: Annotated[str | None, Field(description="Passage to anchor to.")] = None,
-) -> str:
-    """Comment on a page."""
-    return ""
-
-
 @tool(Toolset.COLLAB, write=True, name="add_comment")
 async def add_plain_comment(page_id: int, text: str) -> str:
     """Comment on a page, without anchoring."""
     return ""
 
 
-COLLAB = [list_comments, add_comment]
 NAMES = {"draft-page", "review-page", "summarize-book", "find-stale-pages"}
 ARGUMENTS = {
     "draft-page": {"topic": "Backups", "book_id": "3"},
@@ -52,11 +34,11 @@ ARGUMENTS = {
     "summarize-book": {"book_id": "3"},
     "find-stale-pages": {"months": "6", "book_id": "3"},
 }
-TOOL_NAMES = {spec.name for spec in [*discover_tools(), *COLLAB]}
+TOOL_NAMES = {spec.name for spec in discover_tools()}
 
 
 def everything() -> list[ToolSpec]:
-    return [*discover_tools(), *COLLAB]
+    return discover_tools()
 
 
 async def render(server: Any, name: str, **args: str) -> str:
@@ -208,7 +190,8 @@ async def test_review_page_without_quote_on_add_comment_quotes_in_the_text(
     make_server: MakeServer,
 ) -> None:
     server = make_server(
-        tools=[*discover_tools(), list_comments, add_plain_comment], toolsets="core,collab"
+        tools=[*(t for t in discover_tools() if t.name != "add_comment"), add_plain_comment],
+        toolsets="core,collab",
     )
     text = await render(server, "review-page", page_id="12")
     assert "with add_comment on page 12" in text

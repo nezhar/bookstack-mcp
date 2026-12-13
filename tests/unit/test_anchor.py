@@ -1,0 +1,414 @@
+"""Comment anchors: cyrb53, the hash normalisation, HTML text spans, finding and resolving refs."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from bookstack_mcp.content.anchor import (
+    MAX_REF_LENGTH,
+    TITLE_ID,
+    AnchorError,
+    PageText,
+    anchor_text,
+    cyrb53,
+    find_anchor,
+    hash_text,
+    resolve,
+    utf16_len,
+)
+
+STORED_REF = re.compile(r"^bkmrk-(.*?):\d+:(\d*-\d*)?$")
+"""The pattern BookStack's `CommentRepo::create` stores refs for."""
+
+
+# -- cyrb53 and the normalisation ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Computed with BookStack's cyrb53 (resources/js/services/util.ts) in Node 22.
+        ("", "3338908027751811"),
+        ("Hello world", "3494146707865688"),
+        ("Café crème brûlée", "3674747906351994"),
+        ("Emoji 😀 test", "6537772987787460"),
+        ("Retentionperiodof 6 months", "1352662167040077"),
+    ],
+)
+def test_cyrb53_matches_bookstack(text: str, expected: str) -> None:
+    assert cyrb53(text) == expected
+
+
+def test_hash_deletes_whitespace_runs_before_hashing() -> None:
+    assert hash_text("Retention  period\n  of 6 months") == "1352662167040077"
+    assert hash_text("Retention  period\n  of 6 months") == cyrb53("Retentionperiodof 6 months")
+
+
+@pytest.mark.parametrize(
+    ("text", "normalised"),
+    [
+        ("a b", "a b"),  # a single whitespace character stays
+        ("a  b", "ab"),
+        ("a\u00a0\u00a0b", "ab"),  # no-break space is whitespace to JavaScript
+        ("a\ufeff\ufeffb", "ab"),  # and so is the byte order mark
+        ("a\x1c\x1cb", "a\x1c\x1cb"),  # Python's \s matches these, JavaScript's does not
+        ("a\x85\x85b", "a\x85\x85b"),
+    ],
+)
+def test_hash_uses_javascript_whitespace(text: str, normalised: str) -> None:
+    assert hash_text(text) == cyrb53(normalised)
+
+
+def test_utf16_len_counts_code_units() -> None:
+    assert utf16_len("") == 0
+    assert utf16_len("café") == 4
+    assert utf16_len("😀") == 2
+    assert utf16_len("a\U00020000b") == 4
+
+
+# -- parsing ---------------------------------------------------------------------------
+
+
+def spans(page: PageText) -> dict[str, str]:
+    return {e.id: page.element_text(e) for e in page.elements}
+
+
+def test_parse_starts_with_the_page_title() -> None:
+    page = PageText.parse('<p id="bkmrk-a">Body</p>', title="Café & <Page>")
+    assert page.text == "Café & <Page>\nBody"
+    assert page.elements[0].id == TITLE_ID
+    assert spans(page) == {TITLE_ID: "Café & <Page>", "bkmrk-a": "Body"}
+    assert page.content_start == len("Café & <Page>\n")
+
+
+def test_parse_collects_text_content_like_a_browser() -> None:
+    html = (
+        '<p id="a">Fish &amp; chips<br>&lt;b&gt;<!-- note --><template>hidden</template></p>'
+        '<pre id="b">\nfirst\nsecond</pre>'
+        '<p id="c">before<div id="d">inside</div>after</p>'
+        '<ul id="e"><li id="f">one<li id="g">two</ul>'
+        '<h1 id="h">One<h2 id="i">Two</h2></h1>'
+        '<p id="j">x\r\ny\rz<img id="k" src="x.png"></p>'
+    )
+    assert spans(PageText.parse(html)) == {
+        TITLE_ID: "",
+        "a": "Fish & chips<b>",
+        "b": "first\nsecond",  # the newline right after <pre> is dropped
+        "c": "before",  # a <div> closes the open <p>
+        "d": "inside",
+        "e": "onetwo",
+        "f": "one",  # an <li> closes the open <li>
+        "g": "two",
+        "h": "One",  # a heading closes an open heading
+        "i": "Two",
+        "j": "x\ny\nz",
+        "k": "",
+    }
+
+
+def test_parse_keeps_script_text_and_ignores_stray_end_tags() -> None:
+    page = PageText.parse('<p id="a">A<script>var x = "</p>";</script></span>B</p>')
+    assert spans(page)["a"] == 'Avar x = "</p>";B'
+
+
+def test_by_id_finds_the_first_element_with_an_id() -> None:
+    page = PageText.parse('<p id="bkmrk-x">first</p><p id="bkmrk-x">second</p>')
+    found = page.by_id("bkmrk-x")
+    assert found is not None
+    assert page.element_text(found) == "first"
+    assert page.by_id("bkmrk-none") is None
+
+
+# -- finding anchors -------------------------------------------------------------------
+
+# Refs that BookStack's page view makes for these selections: computed with the code of
+# resources/js/components/pointer.ts and resources/js/services/dom.ts (v26.05.5 and v26.09.2
+# agree) in jsdom, on the page view's markup (pages/parts/page-display.blade.php).
+BROWSER_REFS = [
+    (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>',
+        "this is the",
+        "bkmrk-intro:2128300845090979:13-24",
+    ),
+    (
+        '<p id="bkmrk-a">Some <strong>bold <em>and</em> text</strong> here.</p>',
+        "bold and text",
+        "bkmrk-a:8719585497159432:5-18",
+    ),
+    (
+        '<p id="bkmrk-e">Emoji 😀 test and café crème</p>',
+        "test and café",
+        "bkmrk-e:3008917372189702:9-22",
+    ),
+    (
+        '<p id="bkmrk-n">Retention&nbsp; period\n  of 6 months</p>',
+        "of 6",
+        "bkmrk-n:1352662167040077:20-24",
+    ),
+    (
+        '<ul id="bkmrk-l">\n<li>First item</li>\n<li>Second item</li>\n</ul>',
+        "Second",
+        "bkmrk-l:6699496062112414:12-18",
+    ),
+    (
+        '<ul id="bkmrk-l">\n<li id="bkmrk-l1">First item</li>\n'
+        '<li id="bkmrk-l2">Second item</li>\n</ul>',
+        "Second it",
+        "bkmrk-l2:5573592966772476:0-9",
+    ),
+    (
+        '<table id="bkmrk-t"><tbody><tr><td>A1</td><td>Cell B1 text</td></tr></tbody></table>',
+        "B1 text",
+        "bkmrk-t:7386792389911320:7-14",
+    ),
+    (
+        '<pre id="bkmrk-code">\n\nline one\nline two</pre>',
+        "line two",
+        "bkmrk-code:7629841439716578:10-18",
+    ),
+    (
+        '<pre id="bkmrk-code"><code class="language-py">\nx = 1\ny = 2</code></pre>',
+        "y = 2",
+        "bkmrk-code:6534406992853026:7-12",
+    ),
+    (
+        '<p id="bkmrk-p">before<div id="bkmrk-d">inside div</div>after</p><p id="bkmrk-q">tail</p>',
+        "inside",
+        "bkmrk-d:2768223633526256:0-6",
+    ),
+    (
+        '<p id="bkmrk-p">before text<div id="bkmrk-d">inside div</div>after</p>',
+        "before t",
+        "bkmrk-p:2179817545053256:0-8",
+    ),
+    (
+        '<h2 id="bkmrk-h">Heading two</h2><p id="bkmrk-p">Para</p>',
+        "ing tw",
+        "bkmrk-h:4843617975158813:4-10",
+    ),
+    (
+        '<p id="bkmrk-b">line a<br>line b</p>',
+        "line b",
+        "bkmrk-b:8921381807348886:6-12",
+    ),
+    (
+        '<p id="bkmrk-x">Fish &amp; chips &lt;b&gt; tag &#169; 2026</p>',
+        "& chips <b>",
+        "bkmrk-x:1346164822443175:5-16",
+    ),
+    (
+        '<blockquote id="bkmrk-bq"><p>Quoted para one</p><p>Quoted two</p></blockquote>',
+        "para one",
+        "bkmrk-bq:927972785554257:7-15",
+    ),
+    (
+        '<div id="bkmrk-wrap"><p id="bkmrk-1">End one.</p><p id="bkmrk-2">Start two</p></div>',
+        "one.Start",
+        "bkmrk-wrap:2133854437258618:4-13",
+    ),
+    (
+        '<details id="bkmrk-det"><summary>Sum</summary><p>Hidden body text</p></details>',
+        "body",
+        "bkmrk-det:2469309901916669:10-14",
+    ),
+    (
+        '<p id="bkmrk-c">one\r\ntwo\rthree</p>',
+        "three",
+        "bkmrk-c:8344091189696291:8-13",
+    ),
+    (
+        '<ul id="bkmrk-u"><li id="bkmrk-i1">alpha<li id="bkmrk-i2">beta</ul>',
+        "beta",
+        "bkmrk-i2:1695867074782562:0-4",
+    ),
+    (
+        '<p id="bkmrk-cjk">漢字\U0001f600あ target \U00020000 end</p>',
+        "target \U00020000 e",
+        "bkmrk-cjk:5536892990189993:6-17",
+    ),
+    (
+        '<div id="bkmrk-outer"><p id="bkmrk-inner">The inner text</p> and outer</div>',
+        "inner text",
+        "bkmrk-inner:5205921257471630:4-14",
+    ),
+    (
+        '<h1 id="bkmrk-h1">One<h2 id="bkmrk-h2">Two</h2></h1>',
+        "Two",
+        "bkmrk-h2:4447529558494899:0-3",
+    ),
+    (
+        '<p id="bkmrk-t">A<template>hidden</template>B</p>',
+        "AB",
+        "bkmrk-t:5111820762625256:0-2",
+    ),
+]
+
+
+@pytest.mark.parametrize(("html", "quote", "expected"), BROWSER_REFS)
+def test_find_anchor_matches_the_page_view(html: str, quote: str, expected: str) -> None:
+    anchor = find_anchor(PageText.parse(html, title="Page"), quote)
+    assert anchor.content_ref == expected
+    assert STORED_REF.match(anchor.content_ref)
+    assert anchor.element_id == expected.split(":")[0]
+
+
+def test_find_anchor_in_the_page_title() -> None:
+    page = PageText.parse('<p id="bkmrk-x">Body</p>', title="My Café & <Page>")
+    anchor = find_anchor(page, "Café & <Pa")
+    assert anchor.content_ref == "bkmrk-page-title:5073732794685481:3-13"
+
+
+def test_whitespace_in_the_quote_matches_any_whitespace() -> None:
+    page = PageText.parse('<p id="bkmrk-n">Keep: Retention&nbsp; period\n  of 6 months.</p>')
+    anchor = find_anchor(page, "  Retention period of 6 ")
+    # The page view's ref for selecting that text, no-break space included.
+    assert anchor.content_ref == "bkmrk-n:3306554785534821:6-30"
+    assert anchor.text == "Retention\u00a0 period\n  of 6"
+
+
+def test_quote_must_be_on_the_page() -> None:
+    page = PageText.parse('<p id="bkmrk-a">Hello world</p>')
+    with pytest.raises(AnchorError, match="does not appear"):
+        find_anchor(page, "Goodbye")
+    with pytest.raises(AnchorError, match="does not appear"):
+        find_anchor(page, "Hello  World")  # case matters
+    with pytest.raises(AnchorError, match="empty"):
+        find_anchor(page, " \u00a0\n")
+
+
+def test_quote_must_appear_once() -> None:
+    page = PageText.parse('<p id="bkmrk-a">to be or not to be</p><p id="bkmrk-b">aaa</p>')
+    with pytest.raises(AnchorError, match="appears 2 times"):
+        find_anchor(page, "to be")
+    with pytest.raises(AnchorError, match="appears 2 times"):
+        find_anchor(page, "aa")  # overlapping matches count
+    assert find_anchor(page, "or not to be").content_ref.startswith("bkmrk-a:")
+
+
+def test_quote_needs_an_element_a_ref_can_lead_to() -> None:
+    page = PageText.parse(
+        '<div>No id here</div><p id="custom">Custom id</p><p id="bkmrk-a:b">Colon id</p>'
+        '<p id="bkmrk-dup">First</p><p id="bkmrk-dup">Shadowed</p>'
+        '<hr id="bkmrk-v"><p id="bkmrk-v">Behind a rule</p>'
+    )
+    for quote in ("No id", "Custom", "Colon", "Shadowed", "Behind"):
+        with pytest.raises(AnchorError, match="not inside one paragraph"):
+            find_anchor(page, quote)
+
+
+def test_shadowed_element_falls_back_to_its_anchorable_parent() -> None:
+    page = PageText.parse(
+        '<p id="bkmrk-p">x</p><div id="bkmrk-wrap"><p id="bkmrk-p">The text</p></div>'
+    )
+    anchor = find_anchor(page, "The text")
+    assert anchor.element_id == "bkmrk-wrap"
+    assert anchor.content_ref.endswith(":0-8")
+
+
+def test_refs_longer_than_bookstack_stores_are_refused() -> None:
+    long_id = "bkmrk-" + "x" * MAX_REF_LENGTH
+    page = PageText.parse(f'<p id="{long_id}">Some text</p>')
+    with pytest.raises(AnchorError, match="too long"):
+        find_anchor(page, "Some text")
+
+
+def test_limit_refuses_quotes_past_it() -> None:
+    html = '<p id="bkmrk-a">Above</p><p id="bkmrk-b">Tag {{@5}} here</p><p id="bkmrk-c">Below</p>'
+    page = anchor_text({"name": "P", "html": "", "raw_html": html}, scoped=True)
+    assert find_anchor(page, "Above").element_id == "bkmrk-a"
+    for quote in ("Tag", "{{@5}}", "Below"):
+        with pytest.raises(AnchorError, match="first page include"):
+            find_anchor(page, quote)
+
+
+# -- which text, with and without a scope ----------------------------------------------
+
+SECRET = "Outside secret"  # noqa: S105 - text of an included page outside the scope
+
+
+def included_page() -> dict[str, str]:
+    """A page whose rendered html holds an included page's text."""
+    return {
+        "name": "Host",
+        "raw_html": (
+            '<p id="bkmrk-a">Own text</p><p id="bkmrk-b">{{@90}}</p><p id="bkmrk-c">More</p>'
+        ),
+        "html": f'<p id="bkmrk-a">Own text</p><p id="bkmrk-x">{SECRET}</p><p id="bkmrk-c">More</p>',
+    }
+
+
+def test_without_a_scope_the_rendered_html_is_used() -> None:
+    page = anchor_text(included_page(), scoped=False)
+    assert SECRET in page.text
+    assert page.limit is None
+    assert find_anchor(page, SECRET).element_id == "bkmrk-x"
+
+
+def test_with_a_scope_includes_are_never_read() -> None:
+    page = anchor_text(included_page(), scoped=True)
+    assert SECRET not in page.text
+    assert "{{@90}}" in page.text
+    with pytest.raises(AnchorError, match="does not appear"):
+        find_anchor(page, SECRET)
+    assert find_anchor(page, "Own text").element_id == "bkmrk-a"
+
+
+def test_with_a_scope_a_page_without_includes_uses_the_rendered_html() -> None:
+    page = {
+        "name": "P",
+        "raw_html": '<p id="bkmrk-a">Text</p>',
+        "html": '<p id="bkmrk-a">Shown</p>',
+    }
+    text = anchor_text(page, scoped=True)
+    assert "Shown" in text.text
+    assert text.limit is None
+
+
+def test_with_a_scope_a_page_without_stored_html_has_only_its_title() -> None:
+    text = anchor_text({"name": "Title", "html": f"<p id='bkmrk-a'>{SECRET}</p>"}, scoped=True)
+    assert text.text == "Title\n"
+    assert find_anchor(text, "Title").element_id == TITLE_ID
+
+
+# -- resolving refs --------------------------------------------------------------------
+
+
+def test_resolve_returns_the_anchored_text() -> None:
+    page = PageText.parse('<p id="bkmrk-e">Emoji 😀 test and café crème</p>', title="Page")
+    assert resolve(page, "bkmrk-e:3008917372189702:9-22").quote == "test and café"
+    whole = resolve(page, "bkmrk-e:3008917372189702:")
+    assert (whole.status, whole.quote) == ("resolved", "Emoji 😀 test and café crème")
+
+
+def test_resolve_round_trips_find_anchor() -> None:
+    page = PageText.parse(
+        '<p id="bkmrk-n">Keep: Retention&nbsp; period\n  of 6 months.</p>', title="Page"
+    )
+    anchor = find_anchor(page, "Retention period of 6")
+    resolved = resolve(page, anchor.content_ref)
+    assert (resolved.status, resolved.quote) == ("resolved", "Retention period of 6")
+
+
+def test_resolve_reports_missing_and_outdated_anchors() -> None:
+    page = PageText.parse('<p id="bkmrk-a">Hello world</p>')
+    assert resolve(page, "bkmrk-gone:3494146707865688:0-5").status == "missing"
+    outdated = resolve(page, "bkmrk-a:1:0-5")
+    assert (outdated.status, outdated.quote) == ("outdated", None)
+
+
+@pytest.mark.parametrize("spec", ["", "3-", "-5", "5-3", "0-99", "2-2", "x-y", "1-2-3"])
+def test_resolve_without_a_usable_range_quotes_the_element(spec: str) -> None:
+    page = PageText.parse('<p id="bkmrk-a">Hello   world</p>')
+    ref = f"bkmrk-a:{hash_text('Hello   world')}:{spec}"
+    assert resolve(page, ref).quote == "Hello world"
+
+
+def test_resolve_cuts_long_quotes() -> None:
+    text = "word " * 300
+    page = PageText.parse(f'<p id="bkmrk-a">{text}</p>')
+    quote = resolve(page, f"bkmrk-a:{hash_text(text)}:").quote
+    assert quote is not None
+    assert len(quote) == 500
+    assert quote.endswith("…")
