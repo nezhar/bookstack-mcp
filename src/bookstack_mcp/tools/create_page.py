@@ -5,20 +5,87 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.editing.source import SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 DEFAULT_CHANGELOG = "Created via bookstack-mcp"
+NAME_MAX_CHARS = 191
+"""Longest page name, tag name and tag value BookStack keeps once it has trimmed them (see
+`BOOKSTACK_TRIMMED`): it stores them in 191-character columns and, as its database runs
+without strict mode, cuts longer text without an error."""
+BOOKSTACK_TRIMMED = (
+    "\x00\x09\x0a\x0b\x0c\x0d\x20\x85\xa0\xad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180e"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b\u200c\u200d"
+    "\u200e\u200f\u2028\u2029\u202f\u205f\u2060\u2061\u2062\u2063\u2064\u2065\u206a\u206b"
+    "\u206c\u206d\u206e\u206f\u2800\u3000\u3164\ufeff\uffa0\U0001d159\U0001d173\U0001d174"
+    "\U0001d175\U0001d176\U0001d177\U0001d178\U0001d179\U0001d17a\U000e0020"
+)
+"""The characters BookStack trims from both ends of every string it receives, before it checks
+or stores it: its TrimStrings middleware calls Laravel 12's `Str::trim`, which strips what
+PCRE's Unicode `\\s`, `Str::INVISIBLE_CHARACTERS` and PHP's `trim` remove. The control
+characters U+001C to U+001F, which Python's `str.strip` also removes, are kept."""
+ROOM_HINT = "not counting whitespace or invisible characters at either end"
+
+
+def bookstack_trim(text: str) -> str:
+    """`text` as BookStack keeps it: without `BOOKSTACK_TRIMMED` characters at either end."""
+    return text.strip(BOOKSTACK_TRIMMED)
+
+
+def _fits(what: str, text: str) -> str:
+    """`text`, after checking that BookStack keeps all of it once trimmed."""
+    kept = len(bookstack_trim(text))
+    if kept > NAME_MAX_CHARS:
+        raise ValueError(
+            f"the {what} has {kept} characters once BookStack trims its ends; BookStack keeps "
+            f"only the first {NAME_MAX_CHARS} and cuts the rest without an error"
+        )
+    return text
+
+
+def _page_name_fits(name: str) -> str:
+    return _fits("page name", name)
 
 
 class TagInput(BaseModel):
     """A tag to set on the page."""
 
-    name: str = Field(description="Tag name.", min_length=1, max_length=255)
-    value: str = Field(default="", description="Tag value; empty for a name-only tag.")
+    name: str = Field(
+        description=f"Tag name, at most {NAME_MAX_CHARS} characters ({ROOM_HINT}).", min_length=1
+    )
+    value: str = Field(
+        default="",
+        description=(
+            f"Tag value, at most {NAME_MAX_CHARS} characters ({ROOM_HINT}); empty for a "
+            "name-only tag."
+        ),
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _kept_by_bookstack(cls, name: str) -> str:
+        # BookStack drops a tag whose trimmed name is "" or "0" without an error.
+        if bookstack_trim(name) in ("", "0"):
+            raise ValueError(
+                f"tag name {name!r} is blank or 0 once BookStack trims its ends, so BookStack "
+                "would drop the tag; give it a name"
+            )
+        return _fits("tag name", name)
+
+    @field_validator("value")
+    @classmethod
+    def _value_fits(cls, value: str) -> str:
+        return _fits("tag value", value)
+
+
+class StoredTag(BaseModel):
+    """A tag as stored; the limits of `TagInput` apply to tags sent, not to tags read back."""
+
+    name: str
+    value: str
 
 
 class CreatedPage(BaseModel):
@@ -37,7 +104,14 @@ class CreatedPage(BaseModel):
 
 @tool(Toolset.CORE, write=True)
 async def create_page(
-    name: Annotated[str, Field(description="The page name.", min_length=1, max_length=255)],
+    name: Annotated[
+        str,
+        Field(
+            description=f"The page name, at most {NAME_MAX_CHARS} characters ({ROOM_HINT}).",
+            min_length=1,
+        ),
+        AfterValidator(_page_name_fits),
+    ],
     book_id: Annotated[
         int | None,
         Field(description="Book to create the page in. Give this or chapter_id.", ge=1),

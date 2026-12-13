@@ -41,7 +41,8 @@ class RecentChanges(BaseModel):
 def parse_since(since: str | None, now: datetime | None = None) -> datetime:
     """`since` as an aware UTC datetime. Dates mean midnight UTC; naive times are UTC.
 
-    Without `since`, seven days before `now`.
+    Without `since`, seven days before `now`. A time whose offset puts it before year 1 or
+    after year 9999 in UTC becomes the earliest or latest UTC time there is.
     """
     if since is None:
         return (now or datetime.now(UTC)) - timedelta(days=DEFAULT_DAYS)
@@ -54,7 +55,17 @@ def parse_since(since: str | None, now: datetime | None = None) -> datetime:
         ) from None
     if moment.tzinfo is None:
         return moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
+    try:
+        return moment.astimezone(UTC)
+    except OverflowError:
+        ahead = (moment.utcoffset() or timedelta(0)) > timedelta(0)
+        return (datetime.min if ahead else datetime.max).replace(tzinfo=UTC)
+
+
+def _sql_time(moment: datetime) -> str:
+    """`moment` as BookStack's filters compare it: `YYYY-MM-DD HH:MM:SS`, year in four digits
+    (MySQL reads a one- or two-digit year as 19xx or 20xx)."""
+    return moment.replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
 
 
 def _optional_id(value: object) -> int | None:
@@ -85,7 +96,7 @@ async def recent_changes(
     """
     cutoff = parse_since(since)
     filters: dict[str, ParamValue] = {
-        "updated_at:gte": cutoff.strftime("%Y-%m-%d %H:%M:%S"),
+        "updated_at:gte": _sql_time(cutoff),
         "draft": False,
         "book_id": book_id,
     }
@@ -112,7 +123,7 @@ async def recent_changes(
         if isinstance(row.get("id"), int)
     ]
     return RecentChanges(
-        since=cutoff.isoformat().replace("+00:00", "Z"),
+        since=cutoff.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         pages=pages,
         total=result.total,
         offset=offset,

@@ -4,11 +4,22 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastmcp import Client
 
+import bookstack_mcp.tools.recent_changes as recent_changes_module
 from bookstack_mcp.tools.recent_changes import recent_changes
 
 from .conftest import BASE_URL, FakeBookStack, MakeServer
+
+
+class UnpaddedYear(datetime):
+    """A datetime whose strftime writes %Y without zero padding, as glibc does for Python
+    before 3.14, so a test that uses it fails on any Python when the year loses its padding."""
+
+    def strftime(self, format: str) -> str:
+        return super().strftime(format.replace("%Y", str(self.year)))
+
 
 PAGE = {
     "id": 9,
@@ -71,6 +82,34 @@ async def test_defaults_to_seven_days(
     sent = datetime.strptime(params["filter[updated_at:gte]"], "%Y-%m-%d %H:%M:%S")
     expected = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=7)
     assert abs(sent - expected) < timedelta(minutes=1)
+
+
+async def test_early_and_late_since_are_sent_whole(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MySQL reads a year of one or two digits as 19xx or 20xx, so years are padded to four;
+    # a time with an offset past year 1 or 9999 is clamped instead of failing.
+    parse_since = recent_changes_module.parse_since
+
+    def unpadded(since: str | None, now: datetime | None = None) -> datetime:
+        moment = parse_since(since, now)
+        return UnpaddedYear.combine(moment.date(), moment.timetz())
+
+    monkeypatch.setattr(recent_changes_module, "parse_since", unpadded)
+    fake_bookstack.add("GET", "/api/pages", {"data": [], "total": 0})
+    cases = [
+        ("0999-05-06", "0999-05-06 00:00:00", "0999-05-06T00:00:00Z"),
+        ("0001-01-01T00:00:00+05:00", "0001-01-01 00:00:00", "0001-01-01T00:00:00Z"),
+        ("9999-12-31T23:00:00-05:00", "9999-12-31 23:59:59", "9999-12-31T23:59:59Z"),
+    ]
+    async with Client(make_server(tools=[recent_changes])) as mcp:
+        for since, sent, reported in cases:
+            fake_bookstack.requests.clear()
+            result = await mcp.call_tool("recent_changes", {"since": since})
+            params = dict(fake_bookstack.requests[0].url.params)
+            assert params["filter[updated_at:gte]"] == sent, since
+            assert result.structured_content is not None
+            assert result.structured_content["since"] == reported, since
 
 
 async def test_bad_since_is_a_tool_error(

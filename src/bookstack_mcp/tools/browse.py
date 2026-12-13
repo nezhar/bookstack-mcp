@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Coroutine
 from typing import Annotated, Any, Literal
 
 from fastmcp.exceptions import ToolError
@@ -82,6 +83,18 @@ class BrowseResult(BaseModel):
     """Things worth telling the user."""
 
 
+async def _both[A, B](first: Coroutine[Any, Any, A], second: Coroutine[Any, Any, B]) -> tuple[A, B]:
+    """Run two requests at once. When one fails, cancel the other and raise the first
+    failure itself (not an `ExceptionGroup`), so the tool's error mapping still applies."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            one = group.create_task(first)
+            two = group.create_task(second)
+    except BaseExceptionGroup as failed:
+        raise failed.exceptions[0] from None
+    return one.result(), two.result()
+
+
 def escape_like(term: str) -> str:
     """Escape `term` for a SQL LIKE pattern: backslash, `%` and `_` get a backslash."""
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -156,13 +169,13 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
     if deps.scope.active:
         # BookStack cannot filter a list by a set of ids: read the lists and keep the scope.
         readable = await deps.scope.readable_books()
-        (shelves, shelf_notes), (books, book_notes) = await asyncio.gather(
+        (shelves, shelf_notes), (books, book_notes) = await _both(
             _scoped_list(deps, "/shelves", deps.scope.shelf_ids, offset, count, filters),
             _scoped_list(deps, "/books", readable, offset, count, filters),
         )
         notes = shelf_notes + book_notes
     else:
-        shelves, books = await asyncio.gather(
+        shelves, books = await _both(
             deps.client.list_page(
                 "/shelves", count=count, offset=offset, sort="name", filters=filters
             ),

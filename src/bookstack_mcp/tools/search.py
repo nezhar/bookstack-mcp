@@ -9,7 +9,6 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from bookstack_mcp.client import BookStackNotFound
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -59,11 +58,6 @@ class SearchResults(BaseModel):
     has_more: bool
     results: list[SearchResult]
     notes: list[str] = Field(default_factory=list, description="Things worth telling the user.")
-
-
-def _no_results(page: int) -> SearchResults:
-    """What BookStack answers for a search in a book or chapter that does not exist."""
-    return SearchResults(total=0, page=page, count=0, has_more=False, results=[])
 
 
 def preview_text(preview_html: Any) -> str:
@@ -126,16 +120,20 @@ async def search(
 
     Query syntax:
     - Plain words match any of them (OR), best matches first; they cannot be excluded.
+      A word containing any of , ! ? : ; ( ) < > ` ' « » (such as don't or key:value)
+      counts as an exact phrase instead, so it must appear.
     - "exact phrase" must appear in the name or content; -"phrase" excludes it.
     - Tags: [name] or [name=value], with operators =, !=, <, >, <=, >= and like
       (% is the wildcard), e.g. [status=draft] or [reviewlike2026%]. No spaces around
-      the operator: BookStack keeps them as part of the name and value, and the tag
-      then matches nothing. -[status=draft] excludes.
+      the operator: BookStack keeps them as part of the name and value, so the tag may
+      not match what was meant. -[status=draft] excludes.
     - Filters in braces: {type:page|chapter}, {in_name:term}, {in_body:term},
       {created_by:me}, {updated_by:me}, {owned_by:me}, {created_after:2026-10-01},
       {updated_before:2026-01-01}, {is_template}, {is_restricted}, {viewed_by_me},
       {not_viewed_by_me}, {sort_by:last_commented}; -{filter} negates one.
     - Phrases, tags and filters must all match.
+    - BookStack uses at most 10 words, 4 phrases, 8 tags and 10 filters of a query and
+      silently ignores the rest.
     - BookStack silently drops an unknown {filter}, so the query then matches more than
       intended. The shelf type is bookshelf, not shelf.
 
@@ -145,30 +143,41 @@ async def search(
         raise ToolError("Give at most one of book_id and chapter_id, not both.")
     if book_id is not None or chapter_id is not None:
         if not deps.features.scoped_search:
+            version = f"this instance runs {deps.system.version}"
+            if deps.system.version_assumed:
+                version = (
+                    "the server could not tell BookStack's version at startup and assumes "
+                    f"{deps.system.version} until it is restarted"
+                )
             raise ToolError(
-                "Searching inside a book or chapter needs BookStack 26.09 or later; this "
-                f"instance runs {deps.system.version}. Search without book_id and chapter_id "
-                "instead (you can add the book's or chapter's name to the query)."
+                f"Searching inside a book or chapter needs BookStack 26.09 or later; {version}. "
+                "Search without book_id and chapter_id instead (you can add the book's or "
+                "chapter's name to the query)."
             )
         path = f"/search/book/{book_id}" if book_id is not None else f"/search/chapter/{chapter_id}"
     else:
         path = "/search"
 
+    chapter_checked = False
     if deps.scope.active:
         # Inside a book or chapter in the scope, every result is in the scope: BookStack's
         # own paging and total apply. Outside it, the answer is that of a missing one.
         if book_id is not None:
-            if not await deps.scope.can_read(book_id):
-                return _no_results(page)
+            await deps.scope.require(book_id)
         elif chapter_id is not None:
-            try:
-                await deps.scope.chapter(chapter_id)
-            except BookStackNotFound:
-                return _no_results(page)
+            await deps.scope.chapter(chapter_id)
+            chapter_checked = True
         else:
             return await _scoped_search(deps, query, page, count)
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
     items, total = _hits(body)
+    if total == 0:
+        # BookStack does not look the book or chapter up: one that is missing or hidden from
+        # the API user gives no results. Reading it fails for those, as for any other read.
+        if book_id is not None:
+            await deps.client.get_json(f"/books/{book_id}")
+        elif chapter_id is not None and not chapter_checked:
+            await deps.client.get_json(f"/chapters/{chapter_id}")
     if deps.scope.active:
         # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
         readable = await deps.scope.readable_books()

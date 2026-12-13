@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,9 +18,12 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.search import search
 
-from .conftest import BookStackInstance, Credentials, api
+from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _expect, api
 
 pytestmark = pytest.mark.integration
+
+ADMIN_PASSWORD = "password"  # noqa: S105 - the test instance's default admin password
+MISSING = 999_999_999
 
 
 @asynccontextmanager
@@ -97,13 +101,35 @@ async def test_tag_filter_finds_the_tagged_page(
 async def test_like_tag_operator_needs_no_spaces(
     bookstack: BookStackInstance, corpus: Corpus
 ) -> None:
-    # The description's example: BookStack keeps spaces around the operator as part of the
-    # tag name and value, so only the spaceless form matches.
+    # The description's advice: BookStack keeps spaces around the operator as part of the
+    # tag name and value, so the spaced form may not match.
     async with _mcp(bookstack, bookstack.admin) as mcp:
         spaceless = await _search(mcp, query=f"{corpus.word} [statuslikedra%]")
         spaced = await _search(mcp, query=f"{corpus.word} [status like dra%]")
+        # A space only before the operator stays at the end of the name, which MySQL's
+        # PAD SPACE comparison ignores: this one still matches.
+        trailing = await _search(mcp, query=f"{corpus.word} [status =draft]")
     assert [r["id"] for r in spaceless["results"]] == [corpus.draft_id]
     assert spaced["results"] == []
+    assert [r["id"] for r in trailing["results"]] == [corpus.draft_id]
+
+
+async def test_punctuated_word_must_appear(bookstack: BookStackInstance, corpus: Corpus) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        either = await _search(mcp, query=f"{corpus.word} nosuchword")
+        punctuated = await _search(mcp, query=f"{corpus.word} no:such")
+    assert {corpus.draft_id, corpus.plain_id} <= {r["id"] for r in either["results"]}
+    assert punctuated["results"] == []
+
+
+async def test_phrases_past_the_fourth_are_ignored(
+    bookstack: BookStackInstance, corpus: Corpus
+) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        three = await _search(mcp, query=f'"{corpus.word}" "draft" "nosuchphrase"')
+        five = await _search(mcp, query=f'"{corpus.word}" "draft" "page" "The" "nosuchphrase"')
+    assert three["results"] == []
+    assert [r["id"] for r in five["results"]] == [corpus.draft_id]
 
 
 async def test_type_filter_and_word(bookstack: BookStackInstance, corpus: Corpus) -> None:
@@ -147,3 +173,107 @@ async def test_viewer_gets_results(bookstack: BookStackInstance, corpus: Corpus)
     async with _mcp(bookstack, bookstack.viewer) as mcp:
         data = await _search(mcp, query=corpus.word)
     assert {corpus.draft_id, corpus.plain_id} <= {r["id"] for r in data["results"]}
+
+
+async def _error(mcp: Client[Any], **args: Any) -> str:
+    result = await mcp.call_tool("search", args, raise_on_error=False)
+    assert result.is_error, args
+    return str(result.content[0].text)  # type: ignore[union-attr]
+
+
+@contextmanager
+def _web_session(bookstack: BookStackInstance) -> Iterator[httpx2.Client]:
+    """BookStack's web UI, logged in as the admin, to open the links the tools return."""
+    with httpx2.Client(base_url=bookstack.base_url, follow_redirects=True, timeout=30.0) as web:
+        form = web.get("/login")
+        token = re.search(r'name="_token"\s+value="([^"]+)"', form.text)
+        assert token is not None, form.text[:500]
+        fields = {"_token": token.group(1), "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        landed = web.post("/login", data=fields)
+        assert landed.status_code == 200, landed.text[:500]
+        assert landed.url.path != "/login", "the admin could not log in"
+        yield web
+
+
+async def test_hit_url_opens_the_page(bookstack: BookStackInstance, corpus: Corpus) -> None:
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        data = await _search(mcp, query=f"{corpus.word} {{type:page}} [status=draft]")
+    [hit] = data["results"]
+    assert hit["url"].startswith(f"{bookstack.base_url}/")
+    with _web_session(bookstack) as web:
+        page = web.get(hit["url"])
+    assert page.status_code == 200
+    assert str(page.url) == hit["url"]
+    assert f"Draft {corpus.word}" in page.text
+
+
+async def test_chapter_scope(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, corpus: Corpus
+) -> None:
+    chapter = _expect(
+        api(
+            admin_client,
+            "POST",
+            "/chapters",
+            json={"book_id": corpus.book_id, "name": f"Chapter {corpus.word}"},
+        ),
+        200,
+    )
+    page = {"chapter_id": chapter["id"], "name": f"Chaptered {corpus.word}", "markdown": "x"}
+    inside = _expect(api(admin_client, "POST", "/pages", json=page), 200)["id"]
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        if not corpus.scoped_search:
+            message = await _error(mcp, query=corpus.word, chapter_id=chapter["id"])
+            assert "26.09" in message
+            return
+        data = await _search(mcp, query=corpus.word, chapter_id=chapter["id"])
+    # A chapter holds pages only: the book's other pages and the chapter itself stay out.
+    assert [(r["type"], r["id"]) for r in data["results"]] == [("page", inside)]
+    assert (data["total"], data["has_more"]) == (1, False)
+    assert data["results"][0]["chapter"]["id"] == chapter["id"]
+
+
+async def test_missing_or_hidden_book_or_chapter_fails(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, corpus: Corpus
+) -> None:
+    if not corpus.scoped_search:
+        pytest.skip("searching inside a book or chapter needs BookStack 26.09")
+    hidden = _expect(
+        api(admin_client, "POST", "/books", json={"name": f"it-{uuid.uuid4().hex}"}), 200
+    )["id"]
+    try:
+        _create_page(admin_client, hidden, f"Hidden {corpus.word}", markdown=corpus.word)
+        # Nobody but admins may see the book.
+        denied = dict.fromkeys(("inheriting", "view", "create", "update", "delete"), False)
+        restricted = api(
+            admin_client,
+            "PUT",
+            f"/content-permissions/book/{hidden}",
+            json={"fallback_permissions": denied},
+        )
+        assert restricted.status_code == 200, restricted.text
+
+        # BookStack itself does not look the book or chapter up: it finds nothing.
+        with bookstack.client(bookstack.viewer) as viewer:
+            for path in (f"/search/book/{MISSING}", f"/search/chapter/{MISSING}"):
+                raw = _expect(api(viewer, "GET", path, params={"query": corpus.word}), 200)
+                assert (raw["data"], raw["total"]) == ([], 0)
+            raw = _expect(
+                api(viewer, "GET", f"/search/book/{hidden}", params={"query": corpus.word}), 200
+            )
+            assert raw["total"] == 0
+
+        async with _mcp(bookstack, bookstack.viewer) as mcp:
+            missing_book = await _error(mcp, query=corpus.word, book_id=MISSING)
+            missing_chapter = await _error(mcp, query=corpus.word, chapter_id=MISSING)
+            hidden_book = await _error(mcp, query=corpus.word, book_id=hidden)
+            none_found = await _search(mcp, query=f"nothing{corpus.word}", book_id=corpus.book_id)
+        async with _mcp(bookstack, bookstack.admin) as mcp:
+            found = await _search(mcp, query=corpus.word, book_id=hidden)
+    finally:
+        api(admin_client, "DELETE", f"/books/{hidden}")
+
+    assert missing_book.startswith("BookStack error (HTTP 404): ")
+    assert hidden_book == missing_book == missing_chapter
+    assert (none_found["results"], none_found["total"]) == ([], 0)
+    assert found["total"] == 1

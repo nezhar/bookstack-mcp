@@ -34,3 +34,17 @@ def test_default_is_seven_days_ago() -> None:
 def test_rejects_other_text(text: str) -> None:
     with pytest.raises(ToolError, match="ISO"):
         parse_since(text, NOW)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Before year 1 or after 9999 in UTC: the earliest and latest moments there are.
+        ("0001-01-01T00:00:00+05:00", datetime.min.replace(tzinfo=UTC)),
+        ("0001-01-01T03:00+05:00", datetime.min.replace(tzinfo=UTC)),
+        ("9999-12-31T23:00:00-05:00", datetime.max.replace(tzinfo=UTC)),
+        ("0001-01-01T00:00:00-05:00", datetime(1, 1, 1, 5, tzinfo=UTC)),
+    ],
+)
+def test_times_past_the_calendar_edges_are_clamped(text: str, expected: datetime) -> None:
+    assert parse_since(text, NOW) == expected

@@ -13,7 +13,7 @@ from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
-from bookstack_mcp.tools.create_page import TagInput
+from bookstack_mcp.tools.create_page import StoredTag, TagInput
 
 ItemKind = Literal["book", "chapter", "shelf"]
 BookId = Annotated[int, Field(ge=1)]
@@ -41,7 +41,7 @@ class UpdatedItem(BaseModel):
         description="The shelf's books in order after the update, as the API user sees them; "
         "null for books and chapters, or when the shelf could not be read back."
     )
-    tags: list[TagInput] | None = Field(
+    tags: list[StoredTag] | None = Field(
         description="The item's tags after the update; null when tags were not sent."
     )
     verified: bool | None = Field(
@@ -265,7 +265,7 @@ def _result(
     tags = None
     if "tags" in body:
         tags = [
-            TagInput(name=str(t.get("name", "")), value=str(t.get("value") or ""))
+            StoredTag(name=str(t.get("name", "")), value=str(t.get("value") or ""))
             for t in stored.get("tags") or []
             if isinstance(t, Mapping) and str(t.get("name", "")).strip()
         ]

@@ -452,6 +452,11 @@ def mask_html_comments(text: str) -> str:
     return _HTML_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
+def strip_html_comments(fragment: str) -> str:
+    """``fragment`` without its HTML comments."""
+    return _HTML_COMMENT.sub("", fragment)
+
+
 def _heading_text(source: str) -> str:
     """Markdown heading text: tags stripped and entities decoded, except inside code spans."""
     spans: list[str] = []
@@ -471,7 +476,7 @@ def _html_headings(text: str) -> list[_RawHeading]:
     for match in _HTML_HEADING.finditer(masked):
         id_match = _HTML_ID.search(match.group(2))
         anchor = next((g for g in id_match.groups() if g is not None), None) if id_match else None
-        title = _HTML_COMMENT.sub("", text[match.start(3) : match.end(3)])
+        title = strip_html_comments(text[match.start(3) : match.end(3)])
         found.append(
             (int(match.group(1)), plain_text(title), anchor, match.start(), match.end(), ())
         )

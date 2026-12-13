@@ -25,6 +25,7 @@ The assistant acts as a BookStack user, so it sees and changes exactly what that
 1. **Create a role** for the assistant (Settings, Roles, Create New Role) with:
    - "Access system API" (`access-api`), which every API call needs.
    - "Change page editor" (`editor-change`), so pages the assistant writes as markdown open in the markdown editor.
+   - "Export content" (`content-export`), so `read_page` and the page resource show HTML pages as markdown. Without it, they return their stored HTML.
    - View permissions on the shelves, books, chapters and pages it may read.
    - Create and update permissions only where it may write. Leave them out entirely for a read-only assistant, and leave delete permissions out.
 
