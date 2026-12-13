@@ -7,6 +7,7 @@ stores is proven by tests/integration/test_append_to_page.py.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -211,6 +212,23 @@ async def test_section_on_a_page_without_headings_points_to_the_end(
         "the content at the end of the page."
     )
     assert fake_bookstack.puts == []
+
+
+async def test_section_refusals_are_logged_as_warnings(
+    make_server: MakeServer, fake_bookstack: PageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    fake_bookstack.page(7, markdown="# Guide\n\n## Usage\n\n## Upgrade\n")
+    fake_bookstack.page(8, markdown="Just text.")
+    server = make_server(tools=[append_to_page])
+    for page_id, section in ((7, "Missing"), (7, "U"), (8, "Usage")):
+        result = await call(
+            server, page_id=page_id, content="x", position="section_end", section=section
+        )
+        assert result.is_error
+    errors = [r for r in caplog.records if "Error calling tool" in r.getMessage()]
+    assert len(errors) == 3
+    assert {r.levelno for r in errors} == {logging.WARNING}
 
 
 @pytest.mark.parametrize(

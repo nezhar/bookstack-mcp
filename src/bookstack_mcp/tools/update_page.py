@@ -190,7 +190,8 @@ async def update_page(
                     raise ToolError(
                         f"Page {page_id} is stored as {source.field}; sending {field} would "
                         f"convert it to a {field} page. Send {source.field} instead, or set "
-                        "allow_format_change=true to convert it."
+                        "allow_format_change=true to convert it.",
+                        log_level=logging.WARNING,
                     )
                 converted.append(source.field)
             return PageChange(content_text, Checks([], [], must_equal=content_text), field=field)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 
@@ -212,6 +213,24 @@ async def test_stale_page_is_refused(
     assert result.is_error
     assert LATER in result.content[0].text and UPDATED in result.content[0].text
     assert fake_bookstack.puts == []
+
+
+async def test_refusals_are_logged_as_warnings(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    add_page(fake_bookstack, 7, markdown="old text", updated_at=LATER)
+    server = make_server(tools=[update_page])
+    for args in (
+        {"html": "<p>old text</p>"},
+        {"markdown": "new text", "expected_updated_at": UPDATED},
+        {"name": "X", "expected_updated_at": UPDATED},
+    ):
+        result = await call(server, page_id=7, **args)
+        assert result.is_error
+    errors = [r for r in caplog.records if "Error calling tool" in r.getMessage()]
+    assert len(errors) == 3
+    assert {r.levelno for r in errors} == {logging.WARNING}
 
 
 async def test_parallel_renames_with_the_same_read_refuse_the_second() -> None:

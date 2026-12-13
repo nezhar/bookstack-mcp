@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 
 from fastmcp.exceptions import ToolError
@@ -120,7 +121,9 @@ async def append_to_page(
             )
         except (SectionNotFound, SectionAmbiguous) as exc:
             no_headings = isinstance(exc, SectionNotFound) and not exc.available
-            raise ToolError(f"{exc} {END_HINT if no_headings else OUTLINE_HINT}") from exc
+            raise ToolError(
+                f"{exc} {END_HINT if no_headings else OUTLINE_HINT}", log_level=logging.WARNING
+            ) from exc
         landed = _landing_context(source.text, text)
         checks = checks_for_insert(content, source.field, before=source.text)
         return PageChange(text, checks, [landed])
