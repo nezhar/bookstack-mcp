@@ -17,9 +17,11 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.search import search
 
-from .conftest import BookStackInstance, Credentials, api
+from .conftest import BookStackInstance, Credentials, _expect, api
 
 pytestmark = pytest.mark.integration
+
+MISSING = 999_999_999
 
 
 @asynccontextmanager
@@ -147,3 +149,55 @@ async def test_viewer_gets_results(bookstack: BookStackInstance, corpus: Corpus)
     async with _mcp(bookstack, bookstack.viewer) as mcp:
         data = await _search(mcp, query=corpus.word)
     assert {corpus.draft_id, corpus.plain_id} <= {r["id"] for r in data["results"]}
+
+
+async def _error(mcp: Client[Any], **args: Any) -> str:
+    result = await mcp.call_tool("search", args, raise_on_error=False)
+    assert result.is_error, args
+    return str(result.content[0].text)  # type: ignore[union-attr]
+
+
+async def test_missing_or_hidden_book_or_chapter_fails(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, corpus: Corpus
+) -> None:
+    if not corpus.scoped_search:
+        pytest.skip("searching inside a book or chapter needs BookStack 26.09")
+    hidden = _expect(
+        api(admin_client, "POST", "/books", json={"name": f"it-{uuid.uuid4().hex}"}), 200
+    )["id"]
+    try:
+        _create_page(admin_client, hidden, f"Hidden {corpus.word}", markdown=corpus.word)
+        # Nobody but admins may see the book.
+        denied = dict.fromkeys(("inheriting", "view", "create", "update", "delete"), False)
+        restricted = api(
+            admin_client,
+            "PUT",
+            f"/content-permissions/book/{hidden}",
+            json={"fallback_permissions": denied},
+        )
+        assert restricted.status_code == 200, restricted.text
+
+        # BookStack itself does not look the book or chapter up: it finds nothing.
+        with bookstack.client(bookstack.viewer) as viewer:
+            for path in (f"/search/book/{MISSING}", f"/search/chapter/{MISSING}"):
+                raw = _expect(api(viewer, "GET", path, params={"query": corpus.word}), 200)
+                assert (raw["data"], raw["total"]) == ([], 0)
+            raw = _expect(
+                api(viewer, "GET", f"/search/book/{hidden}", params={"query": corpus.word}), 200
+            )
+            assert raw["total"] == 0
+
+        async with _mcp(bookstack, bookstack.viewer) as mcp:
+            missing_book = await _error(mcp, query=corpus.word, book_id=MISSING)
+            missing_chapter = await _error(mcp, query=corpus.word, chapter_id=MISSING)
+            hidden_book = await _error(mcp, query=corpus.word, book_id=hidden)
+            none_found = await _search(mcp, query=f"nothing{corpus.word}", book_id=corpus.book_id)
+        async with _mcp(bookstack, bookstack.admin) as mcp:
+            found = await _search(mcp, query=corpus.word, book_id=hidden)
+    finally:
+        api(admin_client, "DELETE", f"/books/{hidden}")
+
+    assert missing_book.startswith("BookStack error (HTTP 404): ")
+    assert hidden_book == missing_book == missing_chapter
+    assert (none_found["results"], none_found["total"]) == ([], 0)
+    assert found["total"] == 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastmcp import Client
 
 from bookstack_mcp.tools.search import preview_text, search
@@ -90,6 +91,7 @@ async def test_book_scope(make_server: MakeServer, fake_bookstack: FakeBookStack
 
 async def test_chapter_scope(make_server: MakeServer, fake_bookstack: FakeBookStack) -> None:
     fake_bookstack.add("GET", "/api/search/chapter/4", {"data": [], "total": 0})
+    fake_bookstack.add("GET", "/api/chapters/4", {"id": 4, "name": "Releases", "book_id": 2})
     async with Client(make_server(tools=[search])) as mcp:
         result = await mcp.call_tool("search", {"query": "x", "chapter_id": 4})
     assert fake_bookstack.requests[0].url.path == "/api/search/chapter/4"
@@ -134,19 +136,48 @@ async def test_input_limits(make_server: MakeServer, fake_bookstack: FakeBookSta
     assert fake_bookstack.requests == []
 
 
-async def test_bookstack_error_is_mapped(
-    make_server: MakeServer, fake_bookstack: FakeBookStack
+MISSING = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+NO_HITS = {"data": [], "total": 0}
+
+
+@pytest.mark.parametrize("kind", ["book", "chapter"])
+async def test_missing_or_hidden_book_or_chapter_fails(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, kind: str
 ) -> None:
-    fake_bookstack.add(
-        "GET",
-        "/api/search/book/99",
-        {"error": {"code": 404, "message": "Book not found"}},
-        status=404,
-    )
+    # BookStack answers a search in a book or chapter it cannot find with no results, so
+    # the tool asks for the book or chapter itself, which BookStack answers with a 404.
+    fake_bookstack.add("GET", f"/api/search/{kind}/99", NO_HITS)
+    fake_bookstack.add("GET", f"/api/{kind}s/99", MISSING, status=404)
     async with Client(make_server(tools=[search])) as mcp:
-        result = await mcp.call_tool("search", {"query": "x", "book_id": 99}, raise_on_error=False)
+        result = await mcp.call_tool(
+            "search", {"query": "x", f"{kind}_id": 99}, raise_on_error=False
+        )
     assert result.is_error
-    assert "Book not found" in result.content[0].text
+    text = result.content[0].text
+    assert text.startswith("BookStack error (HTTP 404): The requested resource could not be found.")
+    assert [r.url.path for r in fake_bookstack.requests] == [
+        f"/api/search/{kind}/99",
+        f"/api/{kind}s/99",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["book", "chapter"])
+async def test_no_hits_in_an_existing_book_or_chapter(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, kind: str
+) -> None:
+    fake_bookstack.add("GET", f"/api/search/{kind}/4", NO_HITS)
+    fake_bookstack.add("GET", f"/api/{kind}s/4", {"id": 4, "name": "Releases", "book_id": 2})
+    async with Client(make_server(tools=[search])) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", f"{kind}_id": 4})
+    assert result.structured_content is not None
+    assert (result.structured_content["results"], result.structured_content["total"]) == ([], 0)
+
+
+async def test_hits_need_no_lookup(make_server: MakeServer, fake_bookstack: FakeBookStack) -> None:
+    fake_bookstack.add("GET", "/api/search/book/2", {"data": [PAGE_HIT], "total": 1})
+    async with Client(make_server(tools=[search])) as mcp:
+        await mcp.call_tool("search", {"query": "x", "book_id": 2, "page": 3})
+    assert [r.url.path for r in fake_bookstack.requests] == ["/api/search/book/2"]
 
 
 def test_preview_keeps_highlighted_words_whole() -> None:

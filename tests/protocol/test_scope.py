@@ -483,14 +483,36 @@ async def test_search_in_a_chapter_inside_uses_bookstack_paging(
     assert dict(request.url.params) == {"query": "x", "page": "50", "count": "20"}
 
 
-@pytest.mark.parametrize("chapter_id", [91, 99])
-async def test_search_in_a_chapter_outside_or_missing_is_empty(
-    make_server: MakeServer, library: FakeBookStack, chapter_id: int
+async def test_search_in_a_book_or_chapter_outside_fails_like_a_missing_one(
+    make_server: MakeServer, library: FakeBookStack
 ) -> None:
+    # Without a scope, BookStack finds nothing in a missing book or chapter and the tool
+    # then reads it, which fails. Outside the scope the answer is the same.
+    library.add("GET", "/api/search/book/99", {"data": [], "total": 0})
+    library.add("GET", "/api/search/chapter/99", {"data": [], "total": 0})
+    plain = make_server(tools=[search])
+    missing = {
+        kind: await error(plain, "search", query="x", **{kind: 99})
+        for kind in ("book_id", "chapter_id")
+    }
+    library.requests.clear()
+
     server = make_server(tools=[search], scope=SCOPE)
-    out = await call(server, "search", query="x", chapter_id=chapter_id)
-    assert (out["results"], out["total"], out["has_more"]) == ([], 0, False)
+    for kind, outside in (("book_id", 9), ("chapter_id", 91), ("chapter_id", 99)):
+        assert await error(server, "search", query="x", **{kind: outside}) == missing[kind]
+    assert missing["book_id"] == missing["chapter_id"]
+    assert missing["book_id"].startswith("BookStack error (HTTP 404): ")
     assert not [r for r in library.requests if r.url.path.startswith("/api/search")]
+    assert "/api/books/9" not in sent(library, "GET")
+
+
+async def test_search_in_a_missing_book_inside_fails(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/search/book/1", {"data": [], "total": 0})
+    library.add("GET", "/api/books/1", MISSING_BOOK, status=404)
+    message = await error(make_server(tools=[search], scope=SCOPE), "search", query="x", book_id=1)
+    assert message.startswith("BookStack error (HTTP 404): The requested resource could not")
 
 
 async def test_search_second_page_of_the_scope(
@@ -529,15 +551,6 @@ async def test_search_judges_each_kind_of_hit(
     ]
     assert (out["total"], out["has_more"]) == (4, False)
     assert SECRET not in str(out)
-
-
-async def test_search_in_a_book_outside_is_empty(
-    make_server: MakeServer, library: FakeBookStack
-) -> None:
-    server = make_server(tools=[search], scope=SCOPE)
-    out = await call(server, "search", query="x", book_id=9)
-    assert (out["results"], out["total"], out["has_more"]) == ([], 0, False)
-    assert not [r for r in library.requests if r.url.path.startswith("/api/search")]
 
 
 # -- writes ----------------------------------------------------------------------------

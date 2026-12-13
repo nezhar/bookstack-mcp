@@ -9,7 +9,6 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from bookstack_mcp.client import BookStackNotFound
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -59,11 +58,6 @@ class SearchResults(BaseModel):
     has_more: bool
     results: list[SearchResult]
     notes: list[str] = Field(default_factory=list, description="Things worth telling the user.")
-
-
-def _no_results(page: int) -> SearchResults:
-    """What BookStack answers for a search in a book or chapter that does not exist."""
-    return SearchResults(total=0, page=page, count=0, has_more=False, results=[])
 
 
 def preview_text(preview_html: Any) -> str:
@@ -154,21 +148,26 @@ async def search(
     else:
         path = "/search"
 
+    chapter_checked = False
     if deps.scope.active:
         # Inside a book or chapter in the scope, every result is in the scope: BookStack's
         # own paging and total apply. Outside it, the answer is that of a missing one.
         if book_id is not None:
-            if not await deps.scope.can_read(book_id):
-                return _no_results(page)
+            await deps.scope.require(book_id)
         elif chapter_id is not None:
-            try:
-                await deps.scope.chapter(chapter_id)
-            except BookStackNotFound:
-                return _no_results(page)
+            await deps.scope.chapter(chapter_id)
+            chapter_checked = True
         else:
             return await _scoped_search(deps, query, page, count)
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
     items, total = _hits(body)
+    if total == 0:
+        # BookStack does not look the book or chapter up: one that is missing or hidden from
+        # the API user gives no results. Reading it fails for those, as for any other read.
+        if book_id is not None:
+            await deps.client.get_json(f"/books/{book_id}")
+        elif chapter_id is not None and not chapter_checked:
+            await deps.client.get_json(f"/chapters/{chapter_id}")
     if deps.scope.active:
         # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
         readable = await deps.scope.readable_books()

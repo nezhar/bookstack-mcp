@@ -218,20 +218,21 @@ async def test_search_in_a_book_or_chapter(
         pytest.skip("searching inside a book or chapter needs BookStack 26.09")
     second = {"query": library.word, "book_id": library.write_book, "page": 2, "count": 1}
     async with _mcp(bookstack, None) as plain:
-        missing = await call(plain, "search", query=library.word, book_id=MISSING)
-        missing_chapter = await call(plain, "search", query=library.word, chapter_id=MISSING)
+        missing = await error(plain, "search", query=library.word, book_id=MISSING)
+        missing_chapter = await error(plain, "search", query=library.word, chapter_id=MISSING)
         plain_second = await call(plain, "search", **second)
     async with _mcp(bookstack, library.scope) as mcp:
-        outside = await call(mcp, "search", query=library.word, book_id=library.outside_book)
-        outside_chapter = await call(
+        outside = await error(mcp, "search", query=library.word, book_id=library.outside_book)
+        outside_chapter = await error(
             mcp, "search", query=library.word, chapter_id=library.outside_chapter
         )
         inside = await call(mcp, "search", query=library.word, book_id=library.write_book)
         inside_second = await call(mcp, "search", **second)
+    # A book or chapter outside the scope fails exactly like a missing one.
     assert outside == missing
-    assert (outside["results"], outside["total"]) == ([], 0)
     assert outside_chapter == missing_chapter
-    assert outside_chapter["results"] == []
+    assert missing.startswith("BookStack error (HTTP 404): ")
+    assert SECRET not in outside + outside_chapter
     # Inside the scope, BookStack's own paging and total apply.
     assert inside_second == plain_second
     assert (inside_second["count"], inside_second["total"]) == (1, 2)
