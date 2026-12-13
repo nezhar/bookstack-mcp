@@ -543,6 +543,63 @@ def test_asking_again_gives_up_after_a_minute(caplog: pytest.LogCaptureFixture) 
     assert "keeping the assumed version v26.05.0" in warning
 
 
+def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, float, list[float]]:
+    """`late_system` against a BookStack that refuses connections for `until_s` seconds,
+    then answers `answer`: what it returns, when, and when it sent its requests."""
+    requests: list[float] = []
+
+    async def ask() -> tuple[Any, float, list[float]]:
+        loop = asyncio.get_running_loop()
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            requests.append(loop.time())
+            if loop.time() < until_s:
+                raise httpx2.ConnectError("connection refused", request=request)
+            return answer
+
+        async with BookStackClient(
+            BASE_URL,
+            "id",
+            "secret",
+            transport=httpx2.MockTransport(handler),
+            retry=RetryPolicy(random=lambda: 0.0),
+            clock=loop.time,
+        ) as client:
+            system = await cli.late_system(settings(), client)
+        return system, loop.time(), requests
+
+    return on_virtual_time(ask)
+
+
+def test_asking_again_waits_out_an_outage_within_the_minute() -> None:
+    # A BookStack that comes up half a minute after the server, as one still starting does.
+    system, answered, _ = ask_during_an_outage(30, httpx2.Response(200, json=SYSTEM))
+    assert system is not None
+    assert system.version == "v26.09.2"
+    assert 30 <= answered < 35
+
+
+def test_asking_again_gives_up_on_an_outage_after_a_minute(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    system, gave_up, requests = ask_during_an_outage(3600, httpx2.Response(200, json=SYSTEM))
+    assert system is None
+    assert gave_up == pytest.approx(cli.LATE_SYSTEM_DEADLINE_S)
+    assert len(requests) > 10
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "within 60 s after startup either" in warning.getMessage()
+    assert "connect" in warning.getMessage().lower()  # the outage it kept meeting
+    assert warning.__dict__["attempts"] > 3
+
+
+def test_asking_again_stops_at_an_answer_asking_again_would_not_change() -> None:
+    no_token = httpx2.Response(401, json={"error": {"message": "No token"}})
+    system, stopped, requests = ask_during_an_outage(10, no_token)
+    assert system is None
+    assert len([at for at in requests if at >= 10]) == 1  # the refusal is not asked again
+    assert stopped == requests[-1]
+
+
 async def test_asking_again_keeps_the_assumed_version_for_an_answer_that_is_not_one(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

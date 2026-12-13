@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import itertools
 import logging
 import sys
 from dataclasses import dataclass
@@ -42,7 +43,8 @@ answer; the HTTP timeout alone only bounds the pause between reads, so a respons
 trickles in could otherwise hold up startup forever."""
 LATE_SYSTEM_DEADLINE_S = 60.0
 """How long the running server keeps asking for BookStack's version when startup could not
-read it in time. It works with the assumed version meanwhile; the handshake does not wait."""
+read it in time, through an outage too (a BookStack still starting, say). It works with the
+assumed version meanwhile; the handshake does not wait."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -104,22 +106,26 @@ class _Probe:
     attempts: int = 0
     settled: bool = False
     """BookStack answered with a version or an error that asking again would not change."""
+    error: BookStackError | None = None
+    """The latest outage or server error, which asking again could get past."""
 
 
 async def read_system(
-    client: BookStackClient, *, attempts: int, delay_s: float, probe: _Probe | None = None
+    client: BookStackClient, *, attempts: int | None, delay_s: float, probe: _Probe | None = None
 ) -> SystemInfo:
-    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`.
+    """`/api/system`, retrying outages and server errors `delay_s` apart, `attempts` times in
+    all, or with `attempts=None` until a deadline cancels it. Raises the last `BookStackError`.
 
     `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
     """
     probe = probe or _Probe()
-    for attempt in range(1, attempts + 1):
+    for attempt in itertools.count(1):
         probe.attempts = attempt
         try:
             system = await client.system()
-        except _RETRYABLE:
-            if attempt == attempts:
+        except _RETRYABLE as exc:
+            probe.error = exc
+            if attempts is not None and attempt >= attempts:
                 raise
             await asyncio.sleep(delay_s)
         except BookStackError:
@@ -197,20 +203,22 @@ async def late_system(settings: Settings, client: BookStackClient) -> SystemInfo
     """`/api/system` once the server runs, when startup could not read it in time.
 
     Uses the server's client, so the requests count against its rate limit and get its full
-    timeout and retries, and gives up after `LATE_SYSTEM_DEADLINE_S`. Returns None, with a
-    warning, when BookStack still tells no usable version.
+    timeout and retries. Asks again after outages and server errors until
+    `LATE_SYSTEM_DEADLINE_S` has passed; any other answer ends it at once. Returns None, with
+    a warning, when BookStack still tells no usable version.
     """
     probe = _Probe()
     try:
         async with asyncio.timeout(LATE_SYSTEM_DEADLINE_S):
             system = await read_system(
-                client, attempts=SYSTEM_ATTEMPTS, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
+                client, attempts=None, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
             )
     except TimeoutError:
+        last = f". {probe.error}" if probe.error is not None else ""
         logger.warning(
             f"BookStack did not answer /api/system within {LATE_SYSTEM_DEADLINE_S:g} s after "
             f"startup either; keeping the assumed version {OLDEST_SUPPORTED_VERSION} until "
-            "the server restarts",
+            f"the server restarts{last}",
             extra={"attempts": probe.attempts},
         )
         return None
