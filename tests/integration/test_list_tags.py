@@ -73,3 +73,31 @@ async def test_lists_names_and_values(
         ("final", 1),
     ]
     assert values["total"] == 2
+
+
+async def test_name_contains_matches_wildcards_literally(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # "_" and "%" are LIKE wildcards: unescaped, "<prefix>_" would also match the decoy
+    # "<prefix>xa", and "<prefix>%" every tag name starting with the prefix.
+    prefix = f"it{uuid.uuid4().hex[:8]}"
+    tags = [{"name": f"{prefix}{suffix}", "value": ""} for suffix in ("_a", "xa", "%b", "yb")]
+    response = api(
+        admin_client,
+        "POST",
+        "/pages",
+        json={"book_id": sandbox_book, "name": "Wildcards", "markdown": "x", "tags": tags},
+    )
+    assert response.status_code == 200, response.text
+
+    async with Client(server) as mcp:
+        underscore = await mcp.call_tool("list_tags", {"name_contains": f"{prefix}_"})
+        percent = await mcp.call_tool("list_tags", {"name_contains": f"{prefix}%"})
+        everything = await mcp.call_tool("list_tags", {"name_contains": prefix})
+
+    assert underscore.structured_content is not None
+    assert [row["name"] for row in underscore.structured_content["names"]] == [f"{prefix}_a"]
+    assert percent.structured_content is not None
+    assert [row["name"] for row in percent.structured_content["names"]] == [f"{prefix}%b"]
+    assert everything.structured_content is not None
+    assert everything.structured_content["total"] == 4
