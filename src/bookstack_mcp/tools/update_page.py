@@ -17,7 +17,13 @@ from bookstack_mcp.editing.guards import check_stale
 from bookstack_mcp.editing.source import PageSource, SourceField
 from bookstack_mcp.editing.verify import Checks
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.create_page import StoredTag, TagInput
+from bookstack_mcp.tools.create_page import (
+    NAME_LIMIT,
+    StoredTag,
+    TagInput,
+    bookstack_trim,
+    name_limit,
+)
 from bookstack_mcp.tools.page_write import (
     PageChange,
     PageWriteResult,
@@ -80,7 +86,9 @@ class UpdatedPage(BaseModel):
 async def update_page(
     page_id: Annotated[int, Field(description="The page's id.", ge=1)],
     name: Annotated[
-        str | None, Field(description="New page name.", min_length=1, max_length=255)
+        str | None,
+        Field(description=f"New page name, {NAME_LIMIT}.", min_length=1),
+        name_limit("page name"),
     ] = None,
     markdown: Annotated[
         str | None,
@@ -366,7 +374,7 @@ def _result(
 def _check_metadata(page: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
     """Compare the re-read page with the metadata sent; one note per mismatch."""
     problems: list[str] = []
-    if "name" in meta and str(page.get("name", "")).strip() != meta["name"].strip():
+    if "name" in meta and bookstack_trim(str(page.get("name", ""))) != bookstack_trim(meta["name"]):
         problems.append(f"name: sent {meta['name']!r}, but the page is named {page.get('name')!r}.")
     if "tags" in meta and _tag_set(page.get("tags") or []) != _tag_set(meta["tags"]):
         problems.append("tags: the stored tags differ from the tags sent.")

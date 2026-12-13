@@ -89,6 +89,21 @@ async def test_rename_only_sends_name_and_changelog(
     assert data["url"] == "https://docs.example.com/link/7"
 
 
+@pytest.mark.parametrize("markdown", [None, "New body."])
+async def test_name_is_compared_as_bookstack_trims_it(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, markdown: str | None
+) -> None:
+    # BookStack strips whitespace and invisible characters such as U+FEFF from both ends.
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.ignore_meta = True
+    fake_bookstack.pages[7]["name"] = "New name"
+    args = {} if markdown is None else {"markdown": markdown}
+    result = await call(make_server(tools=[update_page]), page_id=7, name=" New name\ufeff", **args)
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["notes"]) == (True, [])
+
+
 async def test_markdown_replacement_with_metadata_in_one_put(
     make_server: MakeServer, fake_bookstack: MetaPageStore
 ) -> None:
@@ -520,6 +535,9 @@ async def test_changelog_is_not_sent_before_26_09(
         {"book_id": 1, "chapter_id": 2},
         {"name": ""},
         {"name": "x" * 256},
+        # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error.
+        {"name": "x" * 192},
+        {"name": "\u200b" + "x" * 192 + " "},
     ],
 )
 async def test_invalid_input_is_refused_before_any_request(

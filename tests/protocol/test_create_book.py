@@ -102,6 +102,24 @@ async def test_create_book_sends_only_the_name(
     assert _posted(fake_bookstack) == {"name": "H"}
 
 
+async def test_name_is_limited_to_what_bookstack_keeps(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error
+    # (tests/integration/test_structure.py proves it).
+    server = make_server(tools=[create_book], toolsets=STRUCTURE)
+    for name in ("n" * 192, "\u200b" + "n" * 192 + " "):
+        result = await _call(server, "create_book", {"name": name})
+        assert result.is_error
+        assert "191" in result.content[0].text
+    assert fake_bookstack.requests == []
+
+    fake_bookstack.add("POST", "/api/books", _book())
+    result = await _call(server, "create_book", {"name": " " + "n" * 191 + "\u3000"})
+    assert not result.is_error, result.content
+    assert _posted(fake_bookstack)["name"] == " " + "n" * 191 + "\u3000"
+
+
 async def test_template_not_kept_is_noted(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:

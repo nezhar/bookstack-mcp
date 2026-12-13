@@ -14,6 +14,7 @@ from fastmcp import Client, FastMCP
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
+from bookstack_mcp.tools.create_page import NAME_MAX_CHARS
 from bookstack_mcp.tools.update_page import update_page
 
 from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
@@ -119,6 +120,26 @@ async def test_rename(server: FastMCP[Any], admin_client: httpx2.Client, sandbox
     assert stored["name"] == "Renamed page"
     assert stored["markdown"] == "Body text."
     assert result.structured_content["updated_at"] == stored["updated_at"]
+
+
+async def test_rename_is_limited_to_what_bookstack_keeps(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="Body text.")
+    # Why: BookStack accepts a name of up to 255 characters and stores the first 191.
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": "p" * 200}), 200)
+    assert read_page(admin_client, page["id"])["name"] == "p" * NAME_MAX_CHARS
+
+    longest = "n" * NAME_MAX_CHARS
+    result = await update(server, page_id=page["id"], name=" " + longest + "\ufeff")
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    assert read_page(admin_client, page["id"])["name"] == longest
+
+    result = await update(server, page_id=page["id"], name=longest + "x")
+    assert result.is_error
+    assert f"only the first {NAME_MAX_CHARS}" in result.content[0].text
+    assert read_page(admin_client, page["id"])["name"] == longest
 
 
 async def test_replace_markdown_content(

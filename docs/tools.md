@@ -157,7 +157,7 @@ book's id, name and link.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `name` | string (1-255 chars) | yes |  | The book's name. |
+| `name` | string (non-empty) | yes |  | The book's name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the book. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -178,7 +178,7 @@ new chapter's id and link.
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `book_id` | integer (≥ 1) | yes |  | The book to create the chapter in. |
-| `name` | string (1-255 chars) | yes |  | The chapter's name. |
+| `name` | string (non-empty) | yes |  | The chapter's name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the chapter. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -447,7 +447,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 | --- | --- | --- | --- | --- |
 | `kind` | one of `"book"`, `"chapter"`, `"shelf"` | yes |  | What to update: book, chapter or shelf. |
 | `id` | integer (≥ 1) | yes |  | The book's, chapter's or shelf's id. |
-| `name` | string (1-255 chars) or null | no | `null` | New name. |
+| `name` | string (non-empty) or null | no | `null` | New name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | New plain-text description; replaces the whole description. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -479,7 +479,7 @@ The result lists what changed and whether the re-read page holds it (verified).
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `page_id` | integer (≥ 1) | yes |  | The page's id. |
-| `name` | string (1-255 chars) or null | no | `null` | New page name. |
+| `name` | string (non-empty) or null | no | `null` | New page name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `markdown` | string (non-empty) or null | no | `null` | New content as markdown; replaces the whole page. |
 | `html` | string (non-empty) or null | no | `null` | New content as HTML; replaces the whole page. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |

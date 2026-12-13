@@ -141,6 +141,10 @@ async def test_argument_errors(make_server: MakeServer, fake_bookstack: FakeBook
             "Books 2 are in both add_books and remove_books",
         ),
         ({"kind": "book", "id": 2, "name": "   "}, "name must not be blank"),
+        # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error.
+        ({"kind": "book", "id": 2, "name": "n" * 192}, "191"),
+        ({"kind": "chapter", "id": 8, "name": "\u200b" + "n" * 192}, "191"),
+        ({"kind": "shelf", "id": 7, "name": "n" * 255}, "191"),
     ]
     for args, message in cases:
         assert message in await _error(server, **args)
@@ -148,6 +152,15 @@ async def test_argument_errors(make_server: MakeServer, fake_bookstack: FakeBook
 
 
 # -- books and chapters ----------------------------------------------------------------
+
+
+async def test_name_is_compared_as_bookstack_trims_it(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack strips whitespace and invisible characters such as U+200B from both ends.
+    fake_bookstack.add("PUT", "/api/books/2", _book(name="Operations", slug="operations"))
+    out = await _ok(_server(make_server), kind="book", id=2, name="\u3000Operations\u200b")
+    assert (out["verified"], out["notes"]) == (True, [])
 
 
 async def test_update_book(make_server: MakeServer, fake_bookstack: FakeBookStack) -> None:
