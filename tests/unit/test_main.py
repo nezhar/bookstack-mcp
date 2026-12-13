@@ -510,9 +510,11 @@ def test_asking_again_gives_up_after_a_minute(caplog: pytest.LogCaptureFixture) 
     assert "keeping the assumed version v26.05.0" in warning
 
 
-def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, float, list[float]]:
-    """`late_system` against a BookStack that refuses connections for `until_s` seconds,
-    then answers `answer`: what it returns, when, and when it sent its requests."""
+def ask_late(
+    respond: Callable[[float, httpx2.Request], httpx2.Response],
+) -> tuple[Any, float, list[float]]:
+    """`late_system` against a BookStack that answers a request `respond(at, request)`, `at`
+    seconds after it began asking: what it returns, when, and when it sent its requests."""
     requests: list[float] = []
 
     async def ask() -> tuple[Any, float, list[float]]:
@@ -520,9 +522,7 @@ def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, 
 
         def handler(request: httpx2.Request) -> httpx2.Response:
             requests.append(loop.time())
-            if loop.time() < until_s:
-                raise httpx2.ConnectError("connection refused", request=request)
-            return answer
+            return respond(loop.time(), request)
 
         async with BookStackClient(
             BASE_URL,
@@ -536,6 +536,18 @@ def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, 
         return system, loop.time(), requests
 
     return on_virtual_time(ask)
+
+
+def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, float, list[float]]:
+    """`ask_late` while BookStack refuses connections for `until_s` seconds, then answers
+    `answer`."""
+
+    def respond(at: float, request: httpx2.Request) -> httpx2.Response:
+        if at < until_s:
+            raise httpx2.ConnectError("connection refused", request=request)
+        return answer
+
+    return ask_late(respond)
 
 
 def test_asking_again_waits_out_an_outage_within_the_minute() -> None:
@@ -565,6 +577,23 @@ def test_asking_again_stops_at_an_answer_asking_again_would_not_change() -> None
     assert system is None
     assert len([at for at in requests if at >= 10]) == 1  # the refusal is not asked again
     assert stopped == requests[-1]
+
+
+def test_asking_again_waits_as_long_as_the_rate_limit_asks() -> None:
+    # Longer than the client's own retry waits, so it hands the 429 straight back.
+    slow_down = httpx2.Response(
+        429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "50"}
+    )
+
+    def respond(at: float, _request: httpx2.Request) -> httpx2.Response:
+        return slow_down if at < 1 else httpx2.Response(200, json=SYSTEM)
+
+    system, answered, requests = ask_late(respond)
+    assert system is not None
+    assert system.version == "v26.09.2"
+    assert len(requests) == 2
+    assert requests[1] >= 50
+    assert answered == requests[1]
 
 
 async def test_asking_again_keeps_the_assumed_version_for_an_answer_that_is_not_one(

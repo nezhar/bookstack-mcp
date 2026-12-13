@@ -116,6 +116,9 @@ async def read_system(
     """`/api/system`, retrying outages and server errors `delay_s` apart, `attempts` times in
     all, or with `attempts=None` until a deadline cancels it. Raises the last `BookStackError`.
 
+    After a 429 it waits at least as long as `Retry-After` asks, which the client's own retry
+    gives up on when that is longer than its budget.
+
     `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
     """
     probe = probe or _Probe()
@@ -127,7 +130,10 @@ async def read_system(
             probe.error = exc
             if attempts is not None and attempt >= attempts:
                 raise
-            await asyncio.sleep(delay_s)
+            wait = delay_s
+            if isinstance(exc, BookStackRateLimited):
+                wait = max(delay_s, exc.retry_after_s or 0)
+            await asyncio.sleep(wait)
         except BookStackError:
             probe.settled = True
             raise
