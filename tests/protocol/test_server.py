@@ -7,6 +7,7 @@ The tools below are test doubles registered through the same `@tool` decorator a
 from __future__ import annotations
 
 import asyncio
+import gc
 from typing import Annotated, Any
 
 import pytest
@@ -21,7 +22,7 @@ from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
-from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, build_server
+from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, ToolListAnnouncer, build_server
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 
 from .conftest import FakeBookStack, MakeServer, make_settings, system_info
@@ -542,3 +543,61 @@ async def test_a_version_that_cannot_be_read_later_changes_nothing(
         assert (await mcp.call_tool("bookstack_version", {})).data == "v26.05.0"
         assert "search_in_book" not in await tool_names(mcp)
     assert changes.count == 0
+
+
+class EndingVersion(LateVersion):
+    """Answers, gives up (None) or fails once the test says so."""
+
+    def __init__(self, ending: str) -> None:
+        super().__init__()
+        self.ending = ending
+
+    async def __call__(self) -> SystemInfo | None:
+        await self.answer.wait()
+        if self.ending == "fails":
+            raise RuntimeError("the probe broke")
+        return None if self.ending == "gives up" else system_info(self.version)
+
+
+def announcer_of(server: Any) -> ToolListAnnouncer | None:
+    return next((m for m in server.middleware if isinstance(m, ToolListAnnouncer)), None)
+
+
+async def until(condition: Any) -> None:
+    while not condition():
+        await asyncio.sleep(0.01)
+
+
+async def test_a_server_not_waiting_for_its_version_keeps_no_clients(
+    bookstack_client: BookStackClient,
+) -> None:
+    settings = make_settings()
+    read_at_startup = build_server(
+        settings, bookstack_client, system_info(), tools=ALL, late_system=LateVersion()
+    )
+    not_asking_again = build_server(
+        settings, bookstack_client, fallback_system(settings), tools=ALL
+    )
+    assert announcer_of(read_at_startup) is None
+    assert announcer_of(not_asking_again) is None
+
+
+@pytest.mark.parametrize("ending", ["answers", "gives up", "fails"])
+async def test_clients_are_kept_only_while_connected_and_the_version_is_awaited(
+    bookstack_client: BookStackClient, ending: str
+) -> None:
+    late = EndingVersion(ending)
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with asyncio.timeout(5), Client(server, mode="legacy"):
+        for _ in range(20):
+            async with Client(server, mode="legacy") as passing:
+                await passing.list_tools()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert announcer.listening
+        assert announcer.clients == 1  # the one still connected
+        late.answer.set()
+        await until(lambda: not announcer.listening)
+        assert announcer.clients == 0

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
@@ -34,7 +35,7 @@ from fastmcp import FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms import Visibility
 from fastmcp.tools import Tool, ToolResult
-from mcp import ServerSession
+from mcp.server.connection import Connection
 
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, Features, SystemInfo
@@ -104,12 +105,15 @@ def build_server(
         scope = Scope.from_settings(settings, client)
     deps = Deps(settings=settings, client=client, system=system_info, scope=scope)
     gate = VersionGate(specs, system_info.features)
-    announcer = ToolListAnnouncer()
+    announcer = None
+    if late_system is not None and system_info.version_assumed:
+        announcer = ToolListAnnouncer()
 
     @asynccontextmanager
     async def lifespan(server: FastMCP[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         learning = None
-        if late_system is not None and deps.system.version_assumed:
+        if late_system is not None and announcer is not None and deps.system.version_assumed:
+            announcer.start()
             learning = asyncio.create_task(
                 _learn_version(server, deps, late_system, gate, announcer)
             )
@@ -125,7 +129,7 @@ def build_server(
         instructions=INSTRUCTIONS,
         version=__version__,
         lifespan=lifespan,
-        middleware=[LenientArguments(), announcer],
+        middleware=[LenientArguments(), *([announcer] if announcer is not None else [])],
         on_duplicate="error",
         # Unexpected exceptions reach the model as a generic error; expected ones are
         # already ToolErrors (see tools._base.to_tool_error) and pass through unmasked.
@@ -185,9 +189,10 @@ async def _learn_version(
             )
         if after != before:
             await announcer.announce()
-        announcer.stop()
     except Exception:
         logger.exception("could not switch to the BookStack version read after startup")
+    finally:
+        announcer.stop()
 
 
 class VersionGate:
@@ -207,14 +212,29 @@ class VersionGate:
 
 
 class ToolListAnnouncer(Middleware):
-    """Sends `notifications/tools/list_changed` to the clients that finished the handshake.
+    """Sends `notifications/tools/list_changed` to the clients that connected while it
+    listened: from `start` to `stop`, while the server waits for BookStack's version.
+
+    It holds the clients' connections weakly, so a client that leaves is forgotten.
 
     A 2026-07-28 client has no handshake and receives no such notification; it sees the
     change at its next listing.
     """
 
     def __init__(self) -> None:
-        self._sessions: list[ServerSession] = []
+        self._connections: weakref.WeakSet[Connection] = weakref.WeakSet()
+        self._listening = False
+
+    @property
+    def listening(self) -> bool:
+        return self._listening
+
+    @property
+    def clients(self) -> int:
+        """How many connected clients it would tell now."""
+        return len(self._connections)
+
+    def start(self) -> None:
         self._listening = True
 
     async def on_notification(
@@ -227,20 +247,19 @@ class ToolListAnnouncer(Middleware):
             and context.method == "notifications/initialized"
             and context.fastmcp_context is not None
         ):
-            self._sessions.append(context.fastmcp_context.session)
+            # The SDK makes a session for each message; the connection lasts as long as
+            # the client does.
+            self._connections.add(context.fastmcp_context.session._connection)
         return await call_next(context)
 
     async def announce(self) -> None:
-        for session in self._sessions:
-            try:
-                await session.send_tool_list_changed()
-            except Exception:  # a client that has gone needs no news
-                logger.debug("could not announce the changed tool list", exc_info=True)
+        for connection in list(self._connections):
+            await connection.send_tool_list_changed()  # dropped if the client has gone
 
     def stop(self) -> None:
-        """Nothing more to announce: forget the sessions and record no more."""
+        """Nothing more to announce: forget the clients and record no more."""
         self._listening = False
-        self._sessions.clear()
+        self._connections.clear()
 
 
 def register_tool(mcp: FastMCP[Any], spec: ToolSpec) -> Tool:
