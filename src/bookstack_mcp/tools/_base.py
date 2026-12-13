@@ -239,9 +239,9 @@ def tool(
       (read-only tools always are).
     - `open_world`: the tool reaches beyond BookStack, such as fetching a URL.
     - `needs`: `Features` field names the tool requires; on an older BookStack it is hidden.
-    - `instance_wide`: the tool returns data about the whole instance that the scope cannot
-      narrow to its books (such as every tag in use); it is hidden while
-      `BOOKSTACK_MCP_SCOPE` is set.
+    - `instance_wide`: the tool works on the whole instance in a way the scope cannot narrow
+      to its books (such as listing every tag in use, or creating a book outside any scope
+      entry); it is hidden while `BOOKSTACK_MCP_SCOPE` is set.
     """
     needed = frozenset(needs)
     unknown = needed - FEATURE_NAMES

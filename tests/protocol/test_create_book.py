@@ -115,10 +115,21 @@ async def test_template_not_kept_is_noted(
     assert note.startswith("Page 12 is not a template page the API user can see")
 
 
-async def test_create_book_refused_while_a_scope_is_set(
+async def test_create_book_hidden_while_a_scope_is_set(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    for scope in ("book:1=write", "shelf:7=write"):
+        server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=scope)
+        assert await _names(server) == set()
+        assert (await _call(server, "create_book", {"name": "Handbook"})).is_error
+    assert fake_bookstack.requests == []
+
+
+async def test_create_book_refuses_a_scope_even_when_listed(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
     server = make_server(tools=[create_book], toolsets=STRUCTURE, scope="book:1=write")
+    server.enable(names={"create_book"})  # as if the hiding failed
     result = await _call(server, "create_book", {"name": "Handbook"})
     assert result.is_error
     assert result.content[0].text.startswith(

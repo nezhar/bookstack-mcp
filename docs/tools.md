@@ -10,8 +10,8 @@ Which tools a running server offers depends on the configuration (see the
 - `BOOKSTACK_MCP_READ_ONLY=true` hides every write and destructive tool.
 - Destructive tools stay hidden unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 - While `BOOKSTACK_MCP_SCOPE` limits the server to some shelves and books, tools that
-  read the whole instance are hidden, and so is every write tool when no entry allows
-  writing.
+  read the whole instance or create books are hidden, and so is every write tool when no
+  entry allows writing.
 - Tools that need a newer BookStack than the connected one are hidden.
 
 `bookstack-mcp check` prints the tools a configuration ends up with.
@@ -89,13 +89,13 @@ pages in order. With chapter_id: the chapter's pages. Pass at most one id. Each 
 
 - Toolset: `structure`
 - Kind: write
+- Creates what the scope cannot cover: hidden while `BOOKSTACK_MCP_SCOPE` is set
 
 Create a book.
 
 description is plain text. default_template_id must be a page marked as a template;
-otherwise BookStack leaves the book without one and the result says so. Refused while
-BOOKSTACK_MCP_SCOPE is set, because a new book would be outside the scope. Returns the
-new book's id, name and link.
+otherwise BookStack leaves the book without one and the result says so. Returns the new
+book's id, name and link.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

@@ -410,6 +410,7 @@ async def test_scope_refuses_writes_it_does_not_allow(
     name = f"it-scoped-{uuid.uuid4().hex[:8]}"
     shelf = scoped.write_shelf
     async with _mcp(bookstack, scope=scoped.scope) as mcp:
+        listed = {t.name for t in await mcp.list_tools()}
         create_book = await error(mcp, "create_book", name=name)
         refused = {
             "chapter in read book": await error(
@@ -464,9 +465,11 @@ async def test_scope_refuses_writes_it_does_not_allow(
             ),
         }
 
-    assert create_book.startswith("create_book is not available while BOOKSTACK_MCP_SCOPE is set")
-    listed = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
-    assert listed["data"] == []
+    assert "create_book" not in listed
+    assert {"create_chapter", "update_item"} <= listed
+    assert "create_book" in create_book
+    found = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
+    assert found["data"] == []
     for what, message in refused.items():
         assert " is read-only for this server" in message, what
         assert "Nothing was written" in message, what

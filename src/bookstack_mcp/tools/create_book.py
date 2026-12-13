@@ -40,7 +40,7 @@ def template_note(item: Mapping[str, Any], template_id: int | None, what: str) -
     ]
 
 
-@tool(Toolset.STRUCTURE, write=True)
+@tool(Toolset.STRUCTURE, write=True, instance_wide=True)
 async def create_book(
     name: Annotated[str, Field(description="The book's name.", min_length=1, max_length=255)],
     description: Annotated[
@@ -62,11 +62,10 @@ async def create_book(
     """Create a book.
 
     description is plain text. default_template_id must be a page marked as a template;
-    otherwise BookStack leaves the book without one and the result says so. Refused while
-    BOOKSTACK_MCP_SCOPE is set, because a new book would be outside the scope. Returns the
-    new book's id, name and link.
+    otherwise BookStack leaves the book without one and the result says so. Returns the new
+    book's id, name and link.
     """
-    if deps.scope.active:
+    if deps.scope.active:  # the tool is hidden then; this guards against wiring mistakes
         raise ScopeError(
             "create_book is not available while BOOKSTACK_MCP_SCOPE is set: a new book would be "
             "outside the scope, so this server could not use it. Nothing was written; ask the "

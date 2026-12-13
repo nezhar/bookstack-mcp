@@ -97,8 +97,9 @@ async def rename_page(
     tools reaching beyond BookStack).
   - `needs` lists `Features` field names (`client/version.py`); on an instance without them
     the tool is hidden and listed in one startup log line.
-  - `instance_wide=True` for a tool returning data about the whole instance that the scope
-    cannot narrow to its books (such as `list_tags`); it is hidden while a scope is set.
+  - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
+    narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
+    outside the scope); it is hidden while a scope is set.
   - The function name is the tool name (override with `name=`); a docstring is required.
 - Visibility, applied by `build_server` in this order: only the configured toolsets
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`

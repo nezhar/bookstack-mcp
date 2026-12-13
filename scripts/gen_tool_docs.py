@@ -47,8 +47,8 @@ Which tools a running server offers depends on the configuration (see the
 - `BOOKSTACK_MCP_READ_ONLY=true` hides every write and destructive tool.
 - Destructive tools stay hidden unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 - While `BOOKSTACK_MCP_SCOPE` limits the server to some shelves and books, tools that
-  read the whole instance are hidden, and so is every write tool when no entry allows
-  writing.
+  read the whole instance or create books are hidden, and so is every write tool when no
+  entry allows writing.
 - Tools that need a newer BookStack than the connected one are hidden.
 
 `bookstack-mcp check` prints the tools a configuration ends up with.
@@ -186,7 +186,8 @@ def _tool_section(spec: ToolSpec, tool: Any) -> list[str]:
     if spec.needs:
         facts.append(f"- Needs: {_needs(spec)}")
     if spec.instance_wide:
-        facts.append("- Reads the whole instance: hidden while `BOOKSTACK_MCP_SCOPE` is set")
+        reach = "Creates what the scope cannot cover" if spec.write else "Reads the whole instance"
+        facts.append(f"- {reach}: hidden while `BOOKSTACK_MCP_SCOPE` is set")
     lines += [*facts, "", _escape((tool.description or "").strip()), ""]
     params = tool.parameters
     rows = _rows(params, params.get("$defs", {}))
