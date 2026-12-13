@@ -5,6 +5,7 @@ never how BookStack answers.
 """
 
 import asyncio
+import contextlib
 import io
 import logging
 import random
@@ -21,8 +22,10 @@ from bookstack_mcp.client import (
     BookStackUnavailable,
     BookStackValidationError,
 )
-from bookstack_mcp.client.ratelimit import TokenBucket
+from bookstack_mcp.client.ratelimit import WINDOW_S, TokenBucket
 from bookstack_mcp.client.retry import RetryPolicy
+
+from .virtual_time import on_virtual_time, stall
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
@@ -667,6 +670,27 @@ async def test_a_slot_freed_inside_the_queue_goes_to_the_next_request() -> None:
     ]
 
 
+async def test_a_request_in_a_freed_slot_goes_before_the_requests_behind_it() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    went: list[str] = []
+
+    async def request(name: str) -> None:
+        await bucket.acquire()
+        went.append(name)
+
+    assert await bucket.acquire() == 0
+    first, second, third = (asyncio.create_task(request(n)) for n in ("1st", "2nd", "3rd"))
+    await asyncio.sleep(0)  # slots in 1, 2 and 3 s
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+    late = asyncio.create_task(request("late"))  # takes the slot in 2 s
+    await asyncio.sleep(0)
+    gated.gate.set()  # all wake at once, the third before the late one
+    await asyncio.gather(first, third, late)
+    assert went == ["1st", "late", "3rd"]
+
+
 async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
     gated = GatedTime()
     script = Script(OK)
@@ -786,6 +810,111 @@ async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> 
         tokens -= 1
         assert tokens >= -1e-6
         last = at
+
+
+DAY_S = 24 * 3600.0
+
+
+def busy_hour(seed: int, rpm: int, burst: int, workers: int) -> list[float]:
+    """When the requests of `workers` went, each sending at random faster than the rate, on
+    an event loop that stalls now and then and whose sleeps resume up to 3 s late one time in
+    five. A fifth of the requests are cancelled while they wait; three in ten reserve a slot
+    for a retry with a budget, and give back a third of those."""
+    rng = random.Random(seed)  # noqa: S311 - test data, not crypto
+    sent: list[float] = []
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        async def late_sleep(seconds: float) -> None:
+            await asyncio.sleep(seconds + (rng.uniform(0, 3) if rng.random() < 0.2 else 0.0))
+
+        bucket = TokenBucket(rpm, burst=burst, clock=loop.time, sleep=late_sleep)
+
+        async def request() -> None:
+            await bucket.acquire()
+            sent.append(loop.time())
+
+        async def worker() -> None:
+            for _ in range(max(20, rpm * 3 // workers + 5)):
+                await asyncio.sleep(rng.expovariate(rpm / 60 * 3 / workers))
+                kind = rng.random()
+                if kind < 0.5:
+                    await request()
+                elif kind < 0.7:
+                    waiting = asyncio.create_task(request())
+                    await asyncio.sleep(rng.uniform(0, 30))
+                    waiting.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await waiting
+                else:
+                    slot = await bucket.reserve(max_wait=rng.uniform(0, 120))
+                    if slot is None:
+                        continue
+                    if rng.random() < 0.3:
+                        bucket.release(slot)
+                    else:
+                        bucket.use(slot)
+                        sent.append(loop.time())
+
+        async def stalls() -> None:
+            while True:
+                await asyncio.sleep(rng.expovariate(1 / 7))
+                stall(rng.uniform(0, 4))
+
+        stalling = asyncio.create_task(stalls())
+        async with asyncio.timeout(DAY_S):  # virtual time: a request stuck for good fails
+            await asyncio.gather(*(worker() for _ in range(workers)))
+        stalling.cancel()
+
+    on_virtual_time(main)
+    return sorted(sent)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize(
+    ("rpm", "burst", "workers"),
+    [(1, 1, 3), (3, 2, 5), (5, 10, 20), (12, 3, 8), (60, 1, 30), (150, 10, 60)],
+)
+def test_no_minute_holds_more_than_the_rate_through_stalls_and_late_wakeups(
+    seed: int, rpm: int, burst: int, workers: int
+) -> None:
+    sent = busy_hour(seed, rpm, burst, workers)
+    assert len(sent) > 2 * rpm
+    assert all(b - a >= WINDOW_S - 1e-6 for a, b in zip(sent, sent[rpm:], strict=False))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_requests_leave_in_the_order_they_came_through_stalls(seed: int) -> None:
+    # After a stall, the requests held back by the minute's cap all wake at once; the
+    # earliest must still go first, and a request that comes meanwhile must queue behind.
+    rng = random.Random(seed)  # noqa: S311 - test data, not crypto
+    order: list[int] = []
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(150, burst=10, clock=loop.time)
+
+        async def request(number: int) -> None:
+            await bucket.acquire()
+            order.append(number)
+
+        async def stalls() -> None:
+            while True:
+                await asyncio.sleep(rng.expovariate(1 / 5))
+                stall(rng.uniform(0, 4))
+
+        stalling = asyncio.create_task(stalls())
+        requests = []
+        for number in range(600):
+            await asyncio.sleep(rng.expovariate(150 / 60 * 1.5))  # faster than the rate
+            requests.append(asyncio.create_task(request(number)))
+        async with asyncio.timeout(DAY_S):
+            await asyncio.gather(*requests)
+        stalling.cancel()
+
+    on_virtual_time(main)
+    assert order == sorted(order)
 
 
 # -- requests BookStack may still be working on ---------------------------------------------

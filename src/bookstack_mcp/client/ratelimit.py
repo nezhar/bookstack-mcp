@@ -14,7 +14,7 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 DEFAULT_REQUESTS_PER_MINUTE = 150
 DEFAULT_BURST = 10
@@ -34,6 +34,8 @@ class Reservation:
     undo: tuple[float, float]
     """The schedule before this slot was added: ``_next`` and ``_last``."""
     released: bool = False
+    through: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    """Set once the request stops waiting in ``reserve``: its turn came, or it gave up."""
 
 
 class TokenBucket:
@@ -49,6 +51,10 @@ class TokenBucket:
     The minute's record holds when requests really went (``use``), not when their slots were:
     a sleep that resumes late sends its request late. So a request checks the record again
     when it wakes, and waits on if a request ahead of it went later than planned.
+
+    Requests go in the order they reserved: one that wakes while a request ahead of it still
+    waits (after a stall, many wake at once, and the event loop orders equal times as it
+    likes) waits for that one first.
     """
 
     def __init__(
@@ -88,6 +94,7 @@ class TokenBucket:
                     break  # the later ones come later still
                 slot.released = False
                 slot.wait = slot.at - now
+                slot.through = asyncio.Event()
                 return slot
         at = max(now, self._last, self._next - (self.burst - 1) * self._interval)
         ahead = self._minute_ahead()
@@ -112,6 +119,16 @@ class TokenBucket:
             return self._open[-self._quota].at
         back = self._quota - len(self._open)
         return self._sent[-back] if len(self._sent) >= back else None
+
+    def _waiting_ahead(self, slot: Reservation) -> Reservation | None:
+        """The nearest slot before ``slot`` whose request still waits in ``reserve``."""
+        found = None
+        for open_slot in self._open:
+            if open_slot is slot:
+                return found
+            if not open_slot.released and not open_slot.through.is_set():
+                found = open_slot
+        return None
 
     def _hold(self, slot: Reservation) -> float:
         """How much longer ``slot`` must wait for the minute's quota, by when the requests
@@ -140,11 +157,18 @@ class TokenBucket:
         try:
             if slot.wait:
                 await self._sleep(slot.wait)
-            while late := self._hold(slot):  # a request ahead went later than planned
-                await self._sleep(late)
+            while True:
+                if (ahead := self._waiting_ahead(slot)) is not None:
+                    await ahead.through.wait()
+                elif late := self._hold(slot):  # a request ahead went later than planned
+                    await self._sleep(late)
+                else:
+                    break
         except BaseException:
             self.release(slot)
             raise
+        finally:
+            slot.through.set()
         return slot
 
     def use(self, slot: Reservation) -> None:
