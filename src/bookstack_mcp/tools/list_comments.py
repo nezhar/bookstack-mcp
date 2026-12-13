@@ -34,7 +34,8 @@ class PageComment(BaseModel):
     quote_status: QuoteStatus | None = Field(
         description="For an anchored comment: 'resolved' (quote holds the text), 'outdated' "
         "(the anchored text changed since) or 'missing' (it is no longer on the page); null "
-        "for a comment without an anchor."
+        "for a comment without an anchor. While this server is limited to some books "
+        "(BOOKSTACK_MCP_SCOPE), changed text is reported as 'missing' too."
     )
     replies: list[PageComment]
 
@@ -69,12 +70,19 @@ async def list_comments(
     threads = [*active, *archived] if include_archived else list(active)
 
     text: PageText | None = None
+    scoped = deps.scope.active
 
     def resolver(ref: str) -> Resolved:
         nonlocal text
         if text is None:
-            text = anchor_text(page, scoped=deps.scope.active)
-        return resolve(text, ref)
+            text = anchor_text(page, scoped=scoped)
+        resolved = resolve(text, ref)
+        if scoped and resolved.status == "outdated":
+            # The anchor may point at a page included from outside the scope. Telling changed
+            # from gone would confirm that its element's id is on the page now, and how close
+            # a guessed text is would show as outdated or resolved.
+            return Resolved("missing")
+        return resolved
 
     return PageComments(
         page_id=int(page.get("id") or page_id),

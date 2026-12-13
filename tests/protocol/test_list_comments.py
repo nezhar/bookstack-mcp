@@ -242,3 +242,28 @@ async def test_an_include_inside_a_template_is_not_read(
     [salary] = scoped.structured_content["comments"]
     assert (salary["quote"], salary["quote_status"]) == (None, "missing")
     assert SECRET not in str(scoped.structured_content)
+
+
+async def test_under_a_scope_changed_and_gone_anchors_look_alike(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # A comment made in the page view on text page 5 once included from page 90. Someone who
+    # can edit page 5 gives an element of its own that id, then lists the comments.
+    included_ref = f"bkmrk-salary:{hash_text(SECRET)}:0-20"
+    comments = {
+        "active": [node(comment(10, 1, None, "<p>?</p>", content_ref=included_ref))],
+        "archived": [],
+    }
+    plain = make_server(tools=[list_comments], toolsets="collab")
+    scoped = make_server(tools=[list_comments], toolsets="collab", scope="book:1=write")
+    statuses: dict[str, list[str]] = {}
+    for html in ('<p id="bkmrk-other">Guess</p>', '<p id="bkmrk-salary">Guess</p>'):
+        fake_bookstack.add("GET", "/api/pages/5", page(html=html, raw_html=html, comments=comments))
+        statuses[html] = [
+            (await call(srv, page_id=5)).structured_content["comments"][0]["quote_status"]
+            for srv in (plain, scoped)
+        ]
+    assert statuses == {
+        '<p id="bkmrk-other">Guess</p>': ["missing", "missing"],
+        '<p id="bkmrk-salary">Guess</p>': ["outdated", "missing"],
+    }
