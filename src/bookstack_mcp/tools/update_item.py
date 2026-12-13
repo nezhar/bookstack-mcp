@@ -78,8 +78,9 @@ async def update_item(
     books: Annotated[
         list[BookId] | None,
         Field(
-            description="Shelves only: the complete new list of book ids, in order; replaces ALL "
-            "the shelf's books ([] empties the shelf)."
+            description="Shelves only: the new list of book ids, in order. Replaces every book on "
+            "the shelf that the API user can see ([] takes them all off); books it cannot see "
+            "stay, after these."
         ),
     ] = None,
     add_books: Annotated[
@@ -97,9 +98,10 @@ async def update_item(
     Give at least one change; they are sent in one update. description is plain text and
     replaces the whole description. tags REPLACES THE WHOLE TAG SET: to add one tag, read
     the item's tags first and send the full list. book_id moves a chapter and its pages to
-    another book. For a shelf, books REPLACES THE WHOLE BOOK LIST with the ids given, in that
-    order; to add or remove a few books, use add_books (added at the end) and remove_books
-    instead, which keep the shelf's other books in their order. The result shows the stored
+    another book. For a shelf, books REPLACES THE SHELF'S BOOKS with the ids given, in that
+    order; only books the API user cannot see stay on the shelf, after them. To add or remove
+    a few books, use add_books (added at the end) and remove_books instead, which keep the
+    shelf's other books in their order. The result shows the stored
     name, tags, book or book list, and whether they hold every change (verified).
     """
     item_id = id

@@ -21,7 +21,7 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 
-from .conftest import BookStackInstance, Credentials, _expect, api
+from .conftest import VIEWER_ROLE, BookStackInstance, Credentials, _expect, api
 
 pytestmark = pytest.mark.integration
 
@@ -348,6 +348,37 @@ async def test_shelf_rename_and_books(
     assert unknown["notes"][0].startswith(f"books: {MISSING} are not on the shelf.")
     assert emptied["books"] == []
     assert shelf_books(admin_client, shelf) == []
+
+
+async def test_books_keep_the_books_the_api_user_cannot_see(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    cleanup: Callable[[str, int], None],
+) -> None:
+    seen, hidden, other = (new_book(admin_client, cleanup, n) for n in ("seen", "hidden", "other"))
+    shelf = create(admin_client, "/shelves", name="it-hidden", books=[seen, hidden])
+    cleanup("shelves", shelf)
+    roles = _expect(
+        api(admin_client, "GET", "/roles", params={"filter[display_name]": VIEWER_ROLE}), 200
+    )
+    role_id = roles["data"][0]["id"]
+
+    def viewer_may(view: bool, update: bool) -> dict[str, Any]:
+        flags = {"view": view, "create": False, "update": update, "delete": False}
+        return {"role_permissions": [{"role_id": role_id, **flags}]}
+
+    # The viewer cannot see `hidden`, and may change this one shelf.
+    for path, body in (
+        (f"/content-permissions/book/{hidden}", viewer_may(False, False)),
+        (f"/content-permissions/bookshelf/{shelf}", viewer_may(True, True)),
+    ):
+        _expect(api(admin_client, "PUT", path, json=body), 200)
+    async with _mcp(bookstack, bookstack.viewer) as mcp:
+        out = await call(mcp, "update_item", kind="shelf", id=shelf, books=[other])
+
+    assert [b["id"] for b in out["books"]] == [other]
+    assert out["verified"] is True
+    assert shelf_books(admin_client, shelf) == [other, hidden]
 
 
 # -- the scope -------------------------------------------------------------------------

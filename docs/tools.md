@@ -287,9 +287,10 @@ Rename, describe or retag a book, chapter or shelf; move a chapter; change a she
 Give at least one change; they are sent in one update. description is plain text and
 replaces the whole description. tags REPLACES THE WHOLE TAG SET: to add one tag, read
 the item's tags first and send the full list. book_id moves a chapter and its pages to
-another book. For a shelf, books REPLACES THE WHOLE BOOK LIST with the ids given, in that
-order; to add or remove a few books, use add_books (added at the end) and remove_books
-instead, which keep the shelf's other books in their order. The result shows the stored
+another book. For a shelf, books REPLACES THE SHELF'S BOOKS with the ids given, in that
+order; only books the API user cannot see stay on the shelf, after them. To add or remove
+a few books, use add_books (added at the end) and remove_books instead, which keep the
+shelf's other books in their order. The result shows the stored
 name, tags, book or book list, and whether they hold every change (verified).
 
 | Input | Type | Required | Default | Description |
@@ -302,7 +303,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 | `tags[].name` | string (1-255 chars) | yes |  | Tag name. |
 | `tags[].value` | string | no | `""` | Tag value; empty for a name-only tag. |
 | `book_id` | integer (≥ 1) or null | no | `null` | Chapters only: move the chapter, with its pages, to this book. |
-| `books` | array of integer (≥ 1) or null | no | `null` | Shelves only: the complete new list of book ids, in order; replaces ALL the shelf's books ([] empties the shelf). |
+| `books` | array of integer (≥ 1) or null | no | `null` | Shelves only: the new list of book ids, in order. Replaces every book on the shelf that the API user can see ([] takes them all off); books it cannot see stay, after these. |
 | `add_books` | array of integer (≥ 1) or null | no | `null` | Shelves only: book ids to add after the shelf's books, in this order. |
 | `remove_books` | array of integer (≥ 1) or null | no | `null` | Shelves only: book ids to take off the shelf. |
 
