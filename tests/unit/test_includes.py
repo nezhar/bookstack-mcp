@@ -56,6 +56,11 @@ RESOLVED = [
     # A <meta> that switches the encoding: "+AHsAew-" is "{{" in UTF-7.
     '<meta charset="utf-7"><p>+AHsAew-@5}}</p>',
     '<meta http-equiv="content-type" content="text/html; ch&#97;rset=utf-7"><p>+AHsAew-@5}}</p>',
+    "<META CHARSET=utf-7><p>+AHsAew-@5}}</p>",
+    '<meta charset="&#117;tf-7"><p>+AHsAew-@5}}</p>',
+    '<p>x</p><svg><meta charset="utf-7"/></svg><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="Content-Type" content="charset=utf-7"><p>+AHsAew-@5}}</p>',
+    '<meta http-equiv="content-type" content="text/html; chars\x01et=utf-7"><p>+AHsAew-@5}}</p>',
 ]
 
 
@@ -76,7 +81,8 @@ def test_content_bookstack_resolves_an_include_in_is_flagged(content: str) -> No
         "<p>{&foo;{@5}}</p>",
         "<p>{&#xZZ;{@5}}</p>",
         "<p>{&ampx{@5}}</p>",
-        "<p>Charset: UTF-8</p>",
+        '<meta name="x"><p>Charset: UTF-8</p>',
+        "<me\x00ta><p>charset</p>",
     ],
 )
 def test_braces_that_could_meet_and_charsets_are_flagged(content: str) -> None:
@@ -97,6 +103,10 @@ def test_braces_that_could_meet_and_charsets_are_flagged(content: str) -> None:
         "<p>{</p><p>x</p>",
         "<p>a</p>>{ b",
         "<p>&#x7b; and &#x7b;</p>",
+        # "charset" without a <meta> tag cannot change the encoding.
+        "<p>Charset: UTF-8</p>",
+        "<p>Content-Type: text/html; charset=utf-8</p><p>DEFAULT CHARSET=utf8mb4</p>",
+        '<pre><code>&lt;meta charset="utf-8"&gt;</code></pre>',
     ],
 )
 def test_content_without_an_include_passes(content: str) -> None:

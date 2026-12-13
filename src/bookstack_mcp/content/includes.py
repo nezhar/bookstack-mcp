@@ -18,7 +18,8 @@ with every reference-like `&...;` removed, valid or not, has
 
 - `{{`, or
 - a `{` right before markup (`{<`) and, anywhere after it, a `{` right after markup (`>{`), or
-- the word `charset`, which a `<meta>` needs to change the encoding.
+- the word `charset` while the stored HTML has a `<meta` tag: only a `<meta>` element changes the
+  encoding, and it needs that word in an attribute, where references are decoded too.
 
 This refuses some pages that hold no include, such as one showing `{{` in a code sample, and
 cannot pass a page in which BookStack resolves one.
@@ -45,14 +46,21 @@ _DROPPED = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 def may_hold_include(content: str) -> bool:
     """True when BookStack could find a page include tag in `content`, a page's stored HTML or
     markdown."""
-    return any(
-        _suspicious(reading) or _suspicious(_REFERENCE_LIKE.sub("", reading))
-        for reading in readings(content)
-    )
+    texts = readings(content)
+    texts |= {_REFERENCE_LIKE.sub("", text) for text in texts}
+    if _has_meta_tag(content) and any("charset" in text.lower() for text in texts):
+        return True
+    return any(_braces_may_meet(text) for text in texts)
 
 
-def _suspicious(text: str) -> bool:
-    if "{{" in text or "charset" in text.lower():
+def _has_meta_tag(content: str) -> bool:
+    """A `<meta` that libxml2 may read as a tag: references never form one, dropped characters
+    might."""
+    return any("<meta" in text.lower() for text in (content, _DROPPED.sub("", content)))
+
+
+def _braces_may_meet(text: str) -> bool:
+    if "{{" in text:
         return True
     before_markup = text.find("{<")
     return before_markup >= 0 and text.find(">{", before_markup + 1) >= 0

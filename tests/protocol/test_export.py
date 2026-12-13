@@ -405,6 +405,17 @@ async def test_rendered_export_without_includes_is_allowed(
     assert library.requests[-1].url.params["filter[id]"] == "1"
 
 
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+async def test_charset_in_the_text_is_exported(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str
+) -> None:
+    # Only a <meta> element changes the encoding; the word alone is common in technical pages.
+    includer("<p>Content-Type: text/html; charset=utf-8</p><p>DEFAULT CHARSET=utf8mb4</p>", library)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    result = await call(server, kind="page", id=1, format=fmt)
+    assert result.structured_content["format"] == fmt
+
+
 def edit_during_export(
     fake: FileFakeBookStack, path: str, edit: Callable[[], None]
 ) -> Callable[[httpx2.Request], bytes]:
