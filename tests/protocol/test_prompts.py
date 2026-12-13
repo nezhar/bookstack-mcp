@@ -281,6 +281,19 @@ async def test_find_stale_pages_query_is_not_in_quotes(make_server: MakeServer) 
             assert '"' not in query and "'" not in query
 
 
+async def test_find_stale_pages_takes_blank_arguments_as_not_given(
+    make_server: MakeServer,
+) -> None:
+    # Some clients send "" for an optional field left blank.
+    server = make_server(tools=everything())
+    default = await render(server, "find-stale-pages")
+    assert await render(server, "find-stale-pages", months="", book_id="") == default
+    in_book = await render(server, "find-stale-pages", months="", book_id="3")
+    assert in_book == await render(server, "find-stale-pages", book_id="3")
+    assert "for 12 months" in in_book
+    assert "for 6 months" in await render(server, "find-stale-pages", months="6", book_id="")
+
+
 async def test_find_stale_pages_in_a_book_searches_inside_it(make_server: MakeServer) -> None:
     text = await render(
         make_server(tools=everything()), "find-stale-pages", months="6", book_id="3"
