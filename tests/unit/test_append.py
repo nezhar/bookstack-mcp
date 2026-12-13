@@ -174,6 +174,35 @@ def test_after_heading_goes_below_a_setext_underline(underline: str) -> None:
     assert [h.text for h in build_outline(out, "markdown")] == ["Intro"]
 
 
+@pytest.mark.parametrize(
+    ("text", "section"),
+    [
+        ("#1 priority\n---\n\nBody text.\n", "#1 priority"),
+        ("Line one\nLine two\n---\n\nBody text.\n", "Line one Line two"),
+        ("- Item heading\n  ---\n\nBody text.\n", "Item heading"),
+    ],
+)
+def test_after_heading_goes_below_the_whole_setext_heading(text: str, section: str) -> None:
+    out = insert(text, "New para", "markdown", position="after_heading", section=section)
+    heading = text[: text.index("\n\nBody")]
+    assert out == f"{heading}\n\nNew para\n\nBody text.\n"
+    assert [h.text for h in build_outline(out, "markdown")] == [section]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "## A\nNext\n---\nbody\n",  # an empty section right above the setext heading
+        "## A\n```\ncode\n```\nNext\n---\nbody\n",
+        "## A\n<!-- note -->\nNext\n---\nbody\n",
+    ],
+)
+def test_section_end_before_a_setext_heading_keeps_the_content_out_of_it(text: str) -> None:
+    out = insert(text, "Added", "markdown", position="section_end", section="A")
+    assert "Added\n\nNext\n---" in out
+    assert [h.text for h in build_outline(out, "markdown")] == ["A", "Next"]
+
+
 def test_section_end_of_empty_setext_section_stays_below_the_underline() -> None:
     out = insert("Intro\r\n=====\r\n", "x", "markdown", position="section_end", section="Intro")
     assert out == "Intro\r\n=====\n\nx\r\n"

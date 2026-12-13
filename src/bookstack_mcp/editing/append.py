@@ -27,19 +27,12 @@ import re
 from typing import Literal
 
 from bookstack_mcp.editing.errors import InvalidArgument
-from bookstack_mcp.editing.outline import (
-    Heading,
-    build_outline,
-    find_section,
-    mask_html_comments,
-)
+from bookstack_mcp.editing.outline import Heading, build_outline, find_section
 from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
 
 _HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>|<!--")
-# An ATX heading line; any other heading in the outline is a setext one, underlined below.
-_MD_ATX = re.compile(r" {0,3}#")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
 _LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
@@ -106,19 +99,26 @@ def insert(
         separator = "\n\n" if field == "markdown" else "\n"
     content = prepare_content(content, field)
 
+    tail = ""
     if section is None:
         at = _back_over_space(text, 0, len(text))
     else:
-        heading = find_section(build_outline(text, field), section)
-        heading_end = _heading_end(text, heading, field)
+        outline = build_outline(text, field)
+        heading = find_section(outline, section)
+        # Past the heading: its line, its setext underline, or its closing </hN>.
+        heading_end = heading.offset + heading.heading_length
+        section_end = heading.offset + heading.section_length
         if position == "after_heading":
             at = heading_end
         else:
-            at = _back_over_space(text, heading_end, heading.offset + heading.section_length)
-            if field == "html" and heading.offset + heading.section_length < len(text):
+            at = _back_over_space(text, heading_end, section_end)
+            following = next((h for h in outline if h.offset == section_end), None)
+            if field == "html" and following is not None:
                 at = _back_over_start_tags(text, heading_end, at)
+            elif following is not None and _is_setext_without_blank_line(text, at, following):
+                # Content right above a setext heading's text would become part of it.
+                tail = "\n"
     before, after = text[:at], text[at:]
-    tail = ""
     if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
         # Keep the content its own block: without a blank line after it, markdown
         # would merge it into the paragraph below. The separator replaces the
@@ -145,31 +145,11 @@ def plain_text_to_html(content: str) -> str:
     )
 
 
-def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
-    """Offset just past the heading: end of its last line (before the newline), or ``</hN>``.
-
-    A setext heading's last line is its underline, the line after its text.
-    """
-    if field == "markdown":
-        end = _line_end(text, heading.offset)
-        if not _MD_ATX.match(text, heading.offset) and end < len(text):
-            newline = _NEWLINE.match(text, end)
-            assert newline is not None  # noqa: S101 - a line ends at a line break or the end
-            end = _line_end(text, newline.end())
-        return end
-    # Search past comments, as the outline did: a "</hN>" inside one is not the end.
-    closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(
-        mask_html_comments(text), heading.offset
-    )
-    # The outline only lists headings whose closing tag exists.
-    assert closing is not None  # noqa: S101
-    return closing.end()
-
-
-def _line_end(text: str, start: int) -> int:
-    """End of the line holding ``start``, before its ``\\n``, ``\\r\\n`` or ``\\r``."""
-    newline = _NEWLINE.search(text, start)
-    return len(text) if newline is None else newline.start()
+def _is_setext_without_blank_line(text: str, at: int, heading: Heading) -> bool:
+    """Whether ``heading`` is a setext one (its lines hold a line break) and no blank line
+    separates ``at`` from it."""
+    end = heading.offset + heading.heading_length
+    return bool(_NEWLINE.search(text, heading.offset, end)) and not _STARTS_BLANK.match(text, at)
 
 
 def _back_over_start_tags(text: str, start: int, end: int) -> int:

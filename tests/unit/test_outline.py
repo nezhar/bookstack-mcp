@@ -368,6 +368,17 @@ def test_setext_headings_are_found_with_their_offsets() -> None:
     assert find_section(outline, "second") is outline[1]
 
 
+def test_heading_length_covers_the_heading_itself() -> None:
+    def headings(text: str, field: str) -> list[str]:
+        outline = build_outline(text, field)  # type: ignore[arg-type]
+        return [text[h.offset : h.offset + h.heading_length] for h in outline]
+
+    text = "# Title #\nLine one\nLine two\n---\n- # In item\nbody\n"
+    assert headings(text, "markdown") == ["# Title #", "Line one\nLine two\n---", "- # In item"]
+    html = '<h1 id="a">A</h1><p>x</p><h2>B <!-- </h2> --></h2 >\n'
+    assert headings(html, "html") == ['<h1 id="a">A</h1>', "<h2>B <!-- </h2> --></h2 >"]
+
+
 def test_setext_heading_takes_every_line_of_its_paragraph() -> None:
     text = "Intro\n\nLine one\nLine two\n---\nbody\n"
     [heading] = build_outline(text, "markdown")
