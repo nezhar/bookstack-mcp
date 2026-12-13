@@ -59,6 +59,13 @@ def test_after_heading_on_last_line_and_crlf() -> None:
     assert out == "# T\n\nx\n\nbody"
 
 
+def test_after_heading_with_bare_carriage_returns() -> None:
+    out = insert("# T\rbody\r", "x", "markdown", position="after_heading", section="T")
+    assert out == "# T\n\nx\n\nbody\r"
+    out = insert("# T\r\rbody", "x", "markdown", position="after_heading", section="T")
+    assert out == "# T\n\nx\r\rbody"
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

@@ -67,8 +67,9 @@ _MD_HTML_BLOCKS: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
 _HTML_HEADING = re.compile(r"<h([1-6])\b([^>]*)>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
 # An HTML comment: "<!-->" and "<!--->" close at once, an unclosed one runs to the end.
 _HTML_COMMENT = re.compile(r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)")
-# Only \n (and \r\n) end a line; str.splitlines would also split on U+2028, \x0c and others.
-_LINE = re.compile(r"[^\n]*\n|[^\n]+")
+# Lines end with \n, \r\n or a bare \r, as in CommonMark; str.splitlines would also split on
+# U+2028, \x0c and others.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _HTML_ID = re.compile(r"""(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.IGNORECASE)
 
 

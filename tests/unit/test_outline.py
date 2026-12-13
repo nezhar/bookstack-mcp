@@ -176,6 +176,12 @@ def test_markdown_heading_forms() -> None:
     ]
 
 
+def test_a_bare_carriage_return_ends_a_markdown_line() -> None:
+    assert [h.text for h in build_outline("<div>\r\r\n# H\n", "markdown")] == ["H"]
+    outline = build_outline("# A\r# B\rtext\r", "markdown")
+    assert [(h.text, h.offset, h.length) for h in outline] == [("A", 0, 4), ("B", 4, 9)]
+
+
 def test_only_newlines_end_markdown_lines() -> None:
     text = "intro\u2028# Fake\nform\x0c# Feed\n# Real\r\nbody\n## Last"
     outline = build_outline(text, "markdown")

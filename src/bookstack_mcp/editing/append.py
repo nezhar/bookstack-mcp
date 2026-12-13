@@ -41,8 +41,9 @@ _HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>|<!--")
 # An ATX heading line; any other heading in the outline is a setext one, underlined below.
 _MD_ATX = re.compile(r" {0,3}#")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
-_STARTS_BLANK = re.compile(r"[ \t]*\r?\n[ \t]*\r?\n")
-_LINE_BREAK = re.compile(r"^\r?\n")
+_STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
+_LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
+_NEWLINE = re.compile(r"\r\n|\r|\n")
 # An HTML start tag; quoted attribute values may hold '>'.
 _HTML_START_TAG = re.compile(r"""<([A-Za-z][A-Za-z0-9-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>""")
 _HTML_VOID = frozenset(
@@ -152,7 +153,9 @@ def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
     if field == "markdown":
         end = _line_end(text, heading.offset)
         if not _MD_ATX.match(text, heading.offset) and end < len(text):
-            end = _line_end(text, text.index("\n", end) + 1)
+            newline = _NEWLINE.match(text, end)
+            assert newline is not None  # noqa: S101 - a line ends at a line break or the end
+            end = _line_end(text, newline.end())
         return end
     # Search past comments, as the outline did: a "</hN>" inside one is not the end.
     closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(
@@ -164,10 +167,9 @@ def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
 
 
 def _line_end(text: str, start: int) -> int:
-    """End of the line holding ``start``, before its ``\\n`` or ``\\r\\n``."""
-    newline = text.find("\n", start)
-    end = len(text) if newline == -1 else newline
-    return end - 1 if end > start and text[end - 1] == "\r" else end
+    """End of the line holding ``start``, before its ``\\n``, ``\\r\\n`` or ``\\r``."""
+    newline = _NEWLINE.search(text, start)
+    return len(text) if newline is None else newline.start()
 
 
 def _back_over_start_tags(text: str, start: int, end: int) -> int:
