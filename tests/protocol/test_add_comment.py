@@ -339,3 +339,24 @@ async def test_quotes_never_match_includes_outside_the_scope(
     unscoped = await call(server(make_server), page_id=5, text="x", quote=SECRET)
     assert writes(bookstack)[1][2]["content_ref"].startswith("bkmrk-secret:")
     assert unscoped.structured_content["quote"] == SECRET
+
+
+async def test_quotes_never_match_includes_inside_a_template(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    # BookStack resolves includes inside a <template>; with APP_CONTENT_FILTERING=jfa,
+    # HTMLPurifier drops the template but keeps the included paragraphs.
+    stored = (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+        '<template id="bkmrk-%7B%7B%4090%7D%7D%7B%7B%4090%7D%7D">{{@90}}{{@90}}</template>'
+    )
+    rendered = (
+        '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+        f'<p id="bkmrk-secret">{SECRET}</p><p id="bkmrk-outside-salary-table">{SECRET}</p>'
+    )
+    bookstack.add("GET", "/api/pages/5", page(html=rendered, raw_html=stored))
+    srv = server(make_server, scope=SCOPE)
+    hit = await error(srv, page_id=5, text="x", quote="salary table")
+    assert hit == await error(srv, page_id=5, text="x", quote="salary tablet")
+    assert hit.startswith("The quote does not appear in the page.")
+    assert writes(bookstack) == []

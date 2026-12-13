@@ -28,6 +28,7 @@ import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property
+from html import unescape
 from html.parser import HTMLParser
 from itertools import islice
 from typing import Any, Literal
@@ -159,6 +160,9 @@ class _Builder(HTMLParser):
         self._stack: list[tuple[str, int | None]] = []  # tag, index in elements
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
+        self._inert_start = 0
+        self._inert_parts: list[str] = []
+        self.template_include: int | None = None  # where the first template holding one starts
 
     def add_text(self, text: str) -> None:
         self.parts.append(text)
@@ -168,6 +172,12 @@ class _Builder(HTMLParser):
         tag, index = self._stack.pop()
         if tag == "template":
             self._inert -= 1
+            if (
+                not self._inert
+                and self.template_include is None
+                and INCLUDE_MARK in "".join(self._inert_parts)
+            ):
+                self.template_include = self._inert_start
         if index is not None:
             self.elements[index][2] = self.length
 
@@ -199,6 +209,8 @@ class _Builder(HTMLParser):
             return
         self._stack.append((tag, index))
         if tag == "template":
+            if not self._inert:
+                self._inert_start, self._inert_parts = self.length, []
             self._inert += 1
         self._skip_newline = tag in _SKIP_FIRST_NEWLINE
 
@@ -215,7 +227,9 @@ class _Builder(HTMLParser):
         if self._skip_newline and data.startswith("\n"):
             data = data[1:]
         self._skip_newline = False
-        if not self._inert:
+        if self._inert:
+            self._inert_parts.append(data)
+        else:
             self.add_text(data)
 
     def finish(self) -> None:
@@ -229,14 +243,17 @@ class PageText:
     """A page's text content as BookStack's page view shows it, with its elements' spans.
 
     `text` starts with the page name (the `bkmrk-page-title` heading), then a newline, then the
-    content from `content_start` on. `limit`, when set, is where anchors must end: elements that
-    reach past it cannot be anchored to.
+    content from `content_start` on. `first_include` is where the first page include tag is:
+    its offset in `text`, or for a tag inside a `<template>` (whose content is not text, but
+    which BookStack resolves all the same) where the template is. `limit`, when set, is where
+    anchors must end: elements that reach past it cannot be anchored to.
     """
 
     text: str
     elements: tuple[Element, ...]
     content_start: int
     limit: int | None = None
+    first_include: int | None = None
 
     @classmethod
     def parse(cls, html: str, *, title: str = "") -> PageText:
@@ -248,7 +265,10 @@ class PageText:
         builder.feed(html.replace("\r\n", "\n").replace("\r", "\n"))
         builder.finish()
         elements = tuple(Element(e[0], e[1], e[2], e[3]) for e in builder.elements)
-        return cls("".join(builder.parts), elements, content_start)
+        text = "".join(builder.parts)
+        found = [text.find(INCLUDE_MARK, content_start), builder.template_include]
+        first_include = min((at for at in found if at is not None and at >= 0), default=None)
+        return cls(text, elements, content_start, first_include=first_include)
 
     def element_text(self, element: Element) -> str:
         return self.text[element.start : element.end]
@@ -282,21 +302,34 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
 
     With a scope, the rendered `html` may hold pages outside the scope, which BookStack pulls
     in through page includes (`{{@id}}`) as the API user. A page whose stored source
-    (`raw_html`) has no include tag renders nothing but its own content, so its rendered `html`
-    is used. Otherwise only the stored source is used, which holds include tags as written,
-    never the included content: quotes are found in, and anchors resolved against, the page's
-    own text only, and new anchors must end before the first include tag. Content up to there
-    renders unchanged, while anything after it can move or change ids with the included content.
+    (`raw_html`, and `markdown` for a markdown page) has no include tag anywhere, entities
+    decoded, renders nothing but its own content, so its rendered `html` is used. Otherwise only
+    the stored source is used, which holds include tags as written, never the included content:
+    quotes are found in, and anchors resolved against, the page's own text only, and new
+    anchors must end before the first include tag. Content up to there renders unchanged, while
+    anything after it can move or change ids with the included content. A tag the parse does
+    not place (one in a comment or an attribute) puts the limit at the content's start.
     """
     title = str(page.get("name") or "")
     if scoped:
         raw = page.get("raw_html")
-        stored = PageText.parse(raw if isinstance(raw, str) else "", title=title)
-        first_include = stored.text.find(INCLUDE_MARK, stored.content_start)
-        if first_include >= 0 or not isinstance(raw, str):
-            return replace(stored, limit=max(first_include, stored.content_start))
+        if not isinstance(raw, str) or _has_include_tag(raw, page.get("markdown")):
+            stored = PageText.parse(raw if isinstance(raw, str) else "", title=title)
+            first = stored.first_include
+            limit = stored.content_start if first is None else max(first, stored.content_start)
+            return replace(stored, limit=limit)
     rendered = page.get("html")
     return PageText.parse(rendered if isinstance(rendered, str) else "", title=title)
+
+
+def _has_include_tag(raw_html: str, markdown: object) -> bool:
+    """Whether the stored source holds `{{@` anywhere, entities decoded and NULs dropped.
+
+    Wider than what BookStack resolves (it looks in text nodes only), so it errs towards
+    treating a page as one with includes.
+    """
+    sources = [raw_html, markdown] if isinstance(markdown, str) else [raw_html]
+    return any(INCLUDE_MARK in unescape(source).replace("\0", "") for source in sources)
 
 
 # -- anchoring -------------------------------------------------------------------------

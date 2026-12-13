@@ -372,6 +372,64 @@ def test_with_a_scope_a_page_without_stored_html_has_only_its_title() -> None:
     assert find_anchor(text, "Title").element_id == TITLE_ID
 
 
+# Page 5 as BookStack 26.09 stores and renders it with APP_CONTENT_FILTERING=jfa, where page 90
+# (outside the scope) is '<p id="bkmrk-salary">Alice earns 85000</p>'. BookStack resolves
+# includes inside a <template>, and HTMLPurifier then drops the template but keeps its content.
+TEMPLATE_PAGE = {
+    "name": "Guide",
+    "raw_html": (
+        '<p id="bkmrk-own">Own text here.</p>'
+        '<template id="bkmrk-%7B%7B%4090%7D%7D%7B%7B%4090%7D%7D">{{@90}}{{@90}}</template>'
+        '<p id="bkmrk-after">After it.</p>'
+    ),
+    "html": (
+        '<p id="bkmrk-own">Own text here.</p><p id="bkmrk-salary">Alice earns 85000</p>'
+        '<p id="bkmrk-alice-earns-85000">Alice earns 85000</p><p id="bkmrk-after">After it.</p>'
+    ),
+}
+
+
+def test_an_include_inside_a_template_counts() -> None:
+    raw = TEMPLATE_PAGE["raw_html"]
+    parsed = PageText.parse(raw, title="Guide")
+    assert "{{@" not in parsed.text  # a template's content is not text...
+    assert parsed.first_include == parsed.text.index("After")  # ...but its include is placed
+
+    page = anchor_text(TEMPLATE_PAGE, scoped=True)
+    assert "Alice" not in page.text
+    assert page.limit == parsed.first_include
+    for quote in ("earns 85", "earns 86"):
+        with pytest.raises(AnchorError, match="does not appear"):
+            find_anchor(page, quote)
+    with pytest.raises(AnchorError, match="first page include"):
+        find_anchor(page, "After it")
+    assert find_anchor(page, "Own text").element_id == "bkmrk-own"
+    assert resolve(page, f"bkmrk-salary:{hash_text('Alice earns 85000')}:0-17").quote is None
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "markdown"),
+    [
+        ('<p id="bkmrk-a">Own text</p><p>{{&#64;90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>{&lbrace;&commat;90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><!-- {{@90}} -->', None),
+        ('<p id="bkmrk-a" title="{{@90}}">Own text</p>', None),
+        ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{{@90}}"),
+    ],
+)
+def test_include_tags_are_found_in_the_whole_stored_source(
+    raw_html: str, markdown: str | None
+) -> None:
+    page = {"name": "P", "raw_html": raw_html, "markdown": markdown, "html": f"<p>{SECRET}</p>"}
+    text = anchor_text(page, scoped=True)
+    assert SECRET not in text.text
+    assert text.limit is not None
+    if text.first_include is None:  # not placed: only the title can be quoted
+        assert text.limit == text.content_start
+        with pytest.raises(AnchorError, match="first page include"):
+            find_anchor(text, "Own text")
+
+
 # -- resolving refs --------------------------------------------------------------------
 
 

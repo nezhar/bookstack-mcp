@@ -9,6 +9,7 @@ from typing import Any
 
 from fastmcp import Client
 
+from bookstack_mcp.content.anchor import hash_text
 from bookstack_mcp.tools.list_comments import list_comments
 
 from .conftest import FakeBookStack, MakeServer
@@ -210,5 +211,34 @@ async def test_quotes_never_come_from_includes_outside_the_scope(
     assert [c["quote"] for c in plain.structured_content["comments"]] == ["the intro", SECRET]
     intro, salary = scoped.structured_content["comments"]
     assert (intro["quote"], intro["quote_status"]) == ("the intro", "resolved")
+    assert (salary["quote"], salary["quote_status"]) == (None, "missing")
+    assert SECRET not in str(scoped.structured_content)
+
+
+async def test_an_include_inside_a_template_is_not_read(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack resolves {{@90}} inside a <template>; with APP_CONTENT_FILTERING=jfa,
+    # HTMLPurifier drops the template but keeps page 90's paragraph in the rendered html.
+    included_ref = f"bkmrk-salary:{hash_text(SECRET)}:0-20"
+    fake_bookstack.add(
+        "GET",
+        "/api/pages/5",
+        page(
+            raw_html='<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+            '<template id="bkmrk-%7B%7B%4090%7D%7D">{{@90}}</template>',
+            html=f'{PAGE_HTML}<p id="bkmrk-salary">{SECRET}</p>',
+            comments={
+                "active": [node(comment(10, 1, None, "<p>?</p>", content_ref=included_ref))],
+                "archived": [],
+            },
+        ),
+    )
+    plain = await call(make_server(tools=[list_comments], toolsets="collab"), page_id=5)
+    assert plain.structured_content["comments"][0]["quote"] == SECRET
+    scoped = await call(
+        make_server(tools=[list_comments], toolsets="collab", scope="book:1=read"), page_id=5
+    )
+    [salary] = scoped.structured_content["comments"]
     assert (salary["quote"], salary["quote_status"]) == (None, "missing")
     assert SECRET not in str(scoped.structured_content)
