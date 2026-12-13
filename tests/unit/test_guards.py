@@ -1,5 +1,6 @@
 import html
 import textwrap
+import time
 
 import pytest
 
@@ -94,6 +95,21 @@ def test_format_change_counts_markdown_code_and_autolinks_as_text(
     # Converting to HTML without the code or the links loses most of the text.
     with pytest.raises(ShrinkRefused):
         check_shrink(markdown, "<h2>Config</h2>", before_field="markdown", after_field="html")
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "x <a" * 50_000,  # tags that never close
+        "<a:" * 50_000,  # autolinks that never close
+        "x](" * 50_000,  # link destinations that never close
+    ],
+)
+def test_format_change_measures_the_text_in_linear_time(page: str) -> None:
+    started = time.perf_counter()
+    check_shrink(page, page, before_field="html", after_field="markdown")
+    check_shrink(page, page, before_field="markdown", after_field="html")
+    assert time.perf_counter() - started < 1
 
 
 def test_stale_compares_strings_exactly() -> None:
