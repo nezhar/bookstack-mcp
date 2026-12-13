@@ -276,9 +276,9 @@ class BookStackClient:
         keeps the full timeout, since it may be stored). Logs one line per attempt
         and one per retry. With ``max_bytes`` the body is streamed and the read stops with
         ``BookStackResponseTooLarge`` past the limit. ``timeout`` replaces the client's timeout
-        for this request. With ``resend_slow=False`` a request that timed out after it was sent,
-        or got a 504 from a proxy, is not sent again: BookStack may still be working on it, as
-        on a large export.
+        for this request, retries included. With ``resend_slow=False`` a request that timed out
+        after it was sent, or got a 504 from a proxy, is not sent again: BookStack may still be
+        working on it, as on a large export.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
@@ -331,9 +331,10 @@ class BookStackClient:
                     self._limiter.release(slot)
                     raise
                 self._limiter.use(slot)
-                if method.upper() in IDEMPOTENT_METHODS:
+                if method.upper() in IDEMPOTENT_METHODS and timeout is None:
                     # A retried write (after a 429) may be stored; cutting its timeout could
-                    # report a stored write as failed, so it keeps the full timeout.
+                    # report a stored write as failed, so it keeps the full timeout. So does a
+                    # call with its own timeout, such as an export BookStack needs time for.
                     attempt_timeout = min(full_timeout, left)
                 attempt += 1
 

@@ -336,6 +336,20 @@ async def test_a_retried_write_keeps_the_full_timeout(method: str) -> None:
     assert script.timeouts == [30.0, 30.0]
 
 
+@pytest.mark.parametrize("answer", [status(503), status(502), httpx2.ConnectError("refused")])
+async def test_a_retried_read_with_its_own_timeout_keeps_it(
+    answer: httpx2.Response | Exception,
+) -> None:
+    # An export gets 120 s: BookStack renders a PDF before it answers. A retry after a quick
+    # failure needs as long, not what is left of the 30 s budget.
+    fake = FakeTime()
+    script = Timeouts(answer, httpx2.Response(200, content=b"%PDF"))
+    async with make_client(script, fake) as client:
+        pdf = await client.get_bytes("/pages/1/export/pdf", 100, timeout=120, resend_slow=False)
+    assert pdf == b"%PDF"
+    assert script.timeouts == [120.0, 120.0]
+
+
 async def test_a_retried_read_gets_what_is_left_of_the_budget() -> None:
     fake = FakeTime()
     script = Timeouts(status(429, **{"Retry-After": "28"}), OK)
