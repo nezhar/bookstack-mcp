@@ -1,11 +1,14 @@
 """BookStackClient against a real BookStack."""
 
 import asyncio
+import logging
 import struct
+import time
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable
 
+import httpx2
 import pytest
 
 from bookstack_mcp.client import (
@@ -177,15 +180,42 @@ async def test_multipart_upload_and_put_override(admin: BookStackClient, sandbox
     assert book["cover"] is not None
 
 
-async def test_twenty_quick_reads_all_succeed(bookstack: BookStackInstance) -> None:
-    # Past the burst of 10, the limiter paces the rest instead of letting BookStack throttle.
+class SendTimes(httpx2.AsyncBaseTransport):
+    """Sends requests on as usual and records when each one went out."""
+
+    def __init__(self) -> None:
+        self._inner = httpx2.AsyncHTTPTransport()
+        self.sent: list[float] = []
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sent.append(time.monotonic())
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+async def test_twenty_quick_reads_are_paced_and_all_succeed(
+    bookstack: BookStackInstance, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The test instance allows 5000 requests per minute, so BookStack never throttles here;
+    # what can fail is the client's pacing: 10 at once, then one every 0.4 s at 150 a minute.
+    caplog.set_level(logging.INFO, logger="bookstack_mcp.client.http")
+    transport = SendTimes()
     async with BookStackClient(
         bookstack.base_url,
         bookstack.admin.token_id,
         bookstack.admin.token_secret,
         requests_per_minute=150,
+        transport=transport,
     ) as client:
         results = await asyncio.gather(
             *(client.get_json("/books", {"count": 1}) for _ in range(20))
         )
     assert all("data" in r for r in results)
+    assert len(transport.sent) == 20
+    assert not [r for r in caplog.records if r.getMessage() == "bookstack retry"]
+    offsets = sorted(t - transport.sent[0] for t in transport.sent)
+    assert offsets[9] < 0.4  # the burst
+    for n, offset in enumerate(offsets[10:], start=1):
+        assert offset >= n * 0.4 - 0.05, f"request {10 + n} went {offset:.2f} s after the first"
