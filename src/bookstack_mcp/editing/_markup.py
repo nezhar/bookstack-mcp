@@ -70,8 +70,12 @@ _BOOLEAN = frozenset(
         "selected",
     }
 )
-# libxml2 percent-escapes these and drops their leading whitespace.
+# libxml2 percent-escapes these. 2.9 escapes every character but the unreserved ones and
+# these reserved ones; 2.13 and 2.14 escape only space, control and non-ASCII characters, a
+# subset; and up to 2.14 it drops leading whitespace. Escaping both sides as 2.9 does, the
+# leading whitespace dropped, gives one form whichever version stored the page.
 _URI = frozenset({"href", "src", "action"})
+_URI_KEPT = "@/:=?;#%&,+<>" + "!~*'()"
 _LINK_TARGET = "\x00"
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 
@@ -161,7 +165,9 @@ def _page(text: str) -> tuple[_Token, ...]:
     for ordinal, start in enumerate(starts):
         for name, value in start.attributes:
             if name == "id" and value:
-                targets.setdefault(value, ordinal)
+                # An id as a link names it: escaped like the link (BookStack's own ids are
+                # escaped already, `bkmrk-caf%C3%A9`).
+                targets.setdefault(_escape_uri(value), ordinal)
     page: list[_Token] = []
     for token in tokens:
         if isinstance(token, _End) and token.name in _VOID:
@@ -241,9 +247,13 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         if name in _BOOLEAN:
             value = ""
         elif name in _URI or (name == "name" and tag == "a"):
-            value = urllib.parse.unquote(value.lstrip(" \t\n\r"))
+            value = _escape_uri(value)
         attributes[name] = value
     return tuple(attributes.items()), closed
+
+
+def _escape_uri(value: str) -> str:
+    return urllib.parse.quote(value.lstrip(" \t\n\r\f"), safe=_URI_KEPT)
 
 
 def _text(raw: str) -> str:

@@ -183,6 +183,24 @@ async def test_format_change_is_refused_without_the_flag(
     assert "HTML text, longer." in stored["raw_html"]
 
 
+async def test_links_to_headings_whose_ids_bookstack_escapes_are_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html="<p>Old text.</p>")
+    html = (
+        '<p>See <a href="#setup">step 1</a> and <a href="#cafe">the café</a>.</p>\n'
+        '<h2 id="setup">Step 1: Setup</h2>\n<h2 id="cafe">Café</h2>'
+    )
+
+    result = await update(server, page_id=page["id"], html=html)
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["raw_html"]
+    assert 'href="#bkmrk-step-1%3A-setup"' in stored
+    assert 'href="#bkmrk-caf%C3%A9"' in stored
+
+
 # A 1x1 PNG.
 PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kg"

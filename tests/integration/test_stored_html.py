@@ -18,7 +18,7 @@ SENT = (
     "<h2 id=\"intro\" class='lead'>Intro</h2>\n"
     "<p>Line<br/>break &amp; caf&eacute;, 10&nbsp;EUR, 1 &lt; 2, <b>bold</b> and "
     "&lt;b&gt;escaped&lt;/b&gt;.</p>\n"
-    '<p><a href="#intro">Back to the intro</a></p>\n'
+    '<p><a href="#intro">Back to the intro</a>, <a href="/files/a%2Fb?q=a%26b">file</a></p>\n'
     '<ul><li><input type="checkbox" checked="checked" disabled> Done</li></ul>\n'
     "<pre>def f():\n    return  1</pre>\n\n"
     '<p><img src="a b.png" alt=""/></p>'
@@ -55,3 +55,6 @@ def test_html_is_stored_with_only_the_rewrites_verification_undoes(
     assert not contains(stored, "<b>escaped</b>", "html")
     assert not same_page(stored, SENT.replace("return  1", "return 1"))
     assert not same_page(stored, SENT.replace("10&nbsp;EUR", "10 EUR"))
+    # Escaped reserved characters in a URL stay escaped.
+    assert 'href="/files/a%2Fb?q=a%26b"' in stored
+    assert not same_page(stored, SENT.replace("a%2Fb?q=a%26b", "a/b?q=a&amp;b"))

@@ -15,7 +15,7 @@ from bookstack_mcp.editing._markup import markup, same_page
         ("a < b & c", "a &lt; b &amp; c"),
         ("&#60;b&#x3e; &copy; &foo; &copy 2026", "&lt;b> © &amp;foo; &amp;copy 2026"),
         ('<input type=checkbox checked="checked">', '<input type="checkbox" checked="">'),
-        ('<a href=" a%20b" name="x%20y">l</a>', '<a href="a b" name="x y">l</a>'),
+        ('<a href=" a b" name="x y">l</a>', '<a href="a%20b" name="x%20y">l</a>'),
         ('<p class="a" class="b">x</p>', '<p class="a">x</p>'),
         ('<p title="a > b &quot;c&quot;">x</p>', '<p title="a > b &quot;c&quot;">x</p>'),
         ("<!-- a  <b> --><!DOCTYPE html>", "<!-- a <b> --><!DOCTYPE html>"),
@@ -90,3 +90,55 @@ def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> Non
 )
 def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:
     assert not same_page(stored, sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a"><a href="/a%2Fb">x</a></p>', '<p><a href="/a/b">x</a></p>'),
+        (
+            '<p id="bkmrk-a"><a href="https://h/p%3Fq=1">x</a></p>',
+            '<p><a href="https://h/p?q=1">x</a></p>',
+        ),
+        ('<p id="bkmrk-a"><a href="/?q=a%26b">x</a></p>', '<p><a href="/?q=a&amp;b">x</a></p>'),
+        ('<p id="bkmrk-a"><a href="/a%23b">x</a></p>', '<p><a href="/a#b">x</a></p>'),
+    ],
+)
+def test_escaped_url_characters_stay_distinct(stored: str, sent: str) -> None:
+    assert not same_page(stored, sent)
+    assert markup(stored) != markup(sent)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        # libxml2 2.9 escapes all but a few reserved characters, 2.13 and 2.14 only space,
+        # control and non-ASCII characters; 2.15 keeps the leading whitespace.
+        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC%5B1%5D?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-a"><a href=" /a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+    ],
+)
+def test_url_escaping_of_any_libxml2_version_is_undone(stored: str) -> None:
+    sent = '<p><a href=" /a b/ü[1]?x=1&amp;y=%26">x</a></p>'
+    assert same_page(stored, sent)
+    assert markup('<a href="/a b/ü[1]?x=1&amp;y=%26">') in markup(stored)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        (
+            '<p id="bkmrk-see-setup.">See <a href="#bkmrk-step-1%3A-setup">setup</a>.</p>\n'
+            '<h2 id="bkmrk-step-1%3A-setup">Step 1: Setup</h2>',
+            '<p>See <a href="#setup">setup</a>.</p>\n<h2 id="setup">Step 1: Setup</h2>',
+        ),
+        (
+            '<p id="bkmrk-see-caf%C3%A9.">See <a href="#bkmrk-caf%C3%A9">café</a>.</p>\n'
+            '<h2 id="bkmrk-caf%C3%A9">Café</h2>',
+            '<p>See <a href="#café">café</a>.</p>\n<h2 id="café">Café</h2>',
+        ),
+    ],
+)
+def test_links_to_ids_bookstack_escaped_keep_their_target(stored: str, sent: str) -> None:
+    assert same_page(stored, sent)

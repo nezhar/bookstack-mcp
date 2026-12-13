@@ -489,3 +489,13 @@ def test_html_embedded_image_must_come_back_as_an_upload() -> None:
         stored = f'<p id="bkmrk-"><img src="{src}" alt="a"></p>'
         assert verify(stored, "html", checks) == Verification(False, 1)
     assert verify(f'<p id="bkmrk-"><img src="{UPLOAD}" alt="a"></p>', "html", checks).verified
+
+
+@pytest.mark.parametrize(("old", "new"), [("/a/b", "/a%2Fb"), ("?q=a&amp;b", "?q=a%26b")])
+def test_link_edit_that_changes_only_escaping_must_be_stored(old: str, new: str) -> None:
+    before = f'<p id="bkmrk-x"><a href="/docs{old}">x</a></p>'
+    edits = [Edit(f'<a href="/docs{old}">', f'<a href="/docs{new}">')]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert not verify(before, "html", checks).verified
+    assert verify(after, "html", checks).verified
