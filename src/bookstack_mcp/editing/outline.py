@@ -33,19 +33,21 @@ from bookstack_mcp.editing.source import SourceField
 
 # A closing run of '#' only counts when preceded by whitespace, so "# C#" keeps "C#".
 _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-# A setext underline turns the paragraph line above it into a level 1 (=) or 2 (-) heading.
+_MD_ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+# A setext underline turns the paragraph above it into a level 1 (=) or 2 (-) heading.
 _MD_SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
-# Lines that are not paragraph text, so an underline after them is not a setext heading.
-_MD_NOT_PARAGRAPH = re.compile(r"^(?: {4}|\t| {0,3}(?:[-*+>|]|\d{1,9}[.)])(?:[ \t]|$))")
+_MD_THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|(\d{1,9})[.)])(?=[ \t]|$)")
+_MD_QUOTE = re.compile(r" {0,3}> ?")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
 # A fence: a backtick fence's info string may not hold a backtick ("```a`b" is a code span).
 _MD_FENCE = re.compile(r"^ {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
-# CommonMark's raw HTML blocks: what opens one, and what closes it (None: a blank line).
-# Their lines are HTML, never headings. Only blocks at the start of a line count: one indented
-# inside a list item ends with the item, which this line-based parser does not track, so it is
-# left alone. CommonMark's seventh kind (any lone tag) is left out for the same reason: after a
-# list item or quote it is part of that item's paragraph, not a block.
+_MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
+_MD_TABLE_DELIMITER_CELL = re.compile(r"[ \t]*:?-+:?[ \t]*")
+_MD_TABLE_PIPE = re.compile(r"(?<!\\)\|")
+# CommonMark's raw HTML blocks: what opens one (after up to three spaces), and what closes it
+# (None: a blank line). Their lines are HTML, never headings.
 _MD_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
     "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
@@ -63,6 +65,16 @@ _MD_HTML_BLOCKS: tuple[tuple[re.Pattern[str], re.Pattern[str] | None], ...] = (
     (re.compile(r"<![A-Za-z]"), re.compile(r">")),
     (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
     (re.compile(rf"</?(?:{_MD_BLOCK_TAGS})(?:[ \t>]|/>|$)", re.IGNORECASE | re.ASCII), None),
+)
+# The seventh kind: a complete open or closing tag alone on its line ("</pre>" too, as in
+# league/commonmark; "<pre>" opens the first kind). It cannot interrupt a paragraph, so after
+# text, a list item or a quote it is part of that paragraph.
+_MD_ATTRIBUTE = (
+    r"""[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?"""
+)
+_MD_LONE_TAG = re.compile(
+    rf"(?:<[A-Za-z][A-Za-z0-9-]*(?:{_MD_ATTRIBUTE})*[ \t]*/?>|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)"
+    r"[ \t]*$"
 )
 _HTML_HEADING = re.compile(r"<h([1-6])\b([^>]*)>([\s\S]*?)</h\1\s*>", re.IGNORECASE)
 # An HTML comment: "<!-->" and "<!--->" close at once, an unclosed one runs to the end.
@@ -171,55 +183,238 @@ def _path_key(path: str) -> str:
 _RawHeading = tuple[int, str, str | None, int]
 
 
+@dataclass(slots=True)
+class _Paragraph:
+    """An open paragraph: its lines (trimmed), where it starts and its container's column.
+
+    ``quoted`` paragraphs sit in a block quote, whose lines this parser does not follow:
+    they only take lazy continuation lines and never become headings.
+    """
+
+    lines: list[str]
+    offset: int
+    column: int
+    quoted: bool = False
+
+
 def _markdown_headings(text: str) -> list[_RawHeading]:
+    """The ATX and setext headings of ``text``, at the top level or inside list items.
+
+    A line-based approximation of CommonMark's block structure, as BookStack renders it
+    (league/commonmark with GFM tables): list items are followed by their content column,
+    paragraphs by their lines, so that a setext underline makes a heading of the whole
+    paragraph above it, in the same container. Fenced code, raw HTML blocks and tables hide
+    their lines; block quotes are not entered, so their headings are not listed.
+
+    Returns the headings as (level, text, anchor, offset), the offset at the start of the
+    heading's first line.
+    """
     found: list[_RawHeading] = []
-    fence: str | None = None
-    # Inside a raw HTML block: the pattern that closes it, or None when a blank line does.
-    html_block: tuple[re.Pattern[str] | None] | None = None
+    lists: list[int] = []  # content columns of the open list items, innermost last
+    empty_item = False  # whether the innermost list item has no content yet
+    fence: tuple[str, int] | None = None  # the opening fence and its container's column
+    html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
+    table: int | None = None  # container column of an open table
+    para: _Paragraph | None = None
     offset = 0
-    # The previous line and its offset while it could be the text of a setext heading.
-    paragraph: tuple[str, int] | None = None
-    for line in _LINE.findall(text):
-        stripped = line.rstrip("\r\n")
-        fence_match = _MD_FENCE.match(stripped)
-        candidate = paragraph
-        paragraph = None
-        if html_block is not None:
-            closes = html_block[0]
-            if closes.search(stripped) if closes is not None else not stripped.strip(" \t"):
-                html_block = None
-        elif fence is None:
-            if fence_match:
-                fence = fence_match.group(1) or fence_match.group(2)
-            elif opened := _html_block_start(stripped):
-                closes = opened[0]
-                if closes is None or not closes.search(stripped):
-                    html_block = opened
-            elif heading := _MD_HEADING.match(stripped):
-                found.append((len(heading.group(1)), _heading_text(heading.group(2)), None, offset))
-            elif candidate and (underline := _MD_SETEXT.match(stripped)):
-                level = 1 if underline.group(1)[0] == "=" else 2
-                found.append((level, _heading_text(candidate[0]), None, candidate[1]))
-            elif stripped.strip() and not _MD_NOT_PARAGRAPH.match(stripped):
-                paragraph = (stripped, offset)
-        elif (
-            fence_match
-            and (closing := fence_match.group(1) or fence_match.group(2))[0] == fence[0]
-            and len(closing) >= len(fence)
-            # Only spaces and tabs may follow a closing fence, not a no-break space.
-            and not stripped[fence_match.end() :].strip(" \t")
-        ):
+    for raw in _LINE.findall(text):
+        here, offset = offset, offset + len(raw)
+        line = raw.rstrip("\r\n")
+        indent = _indent(line)
+        blank = not line.strip(" \t")
+        # Fenced code and raw HTML run to their end, or until a line falls out of the list
+        # item holding them.
+        if fence is not None:
+            if blank or indent >= fence[1]:
+                if _closes_fence(_dedent(line, fence[1]), fence[0]):
+                    fence = None
+                continue
             fence = None
-        offset += len(line)
+        if html is not None:
+            closes, column = html
+            if blank or indent >= column:
+                if closes.search(line) if closes is not None else blank:
+                    html = None
+                continue
+            html = None
+        if blank:
+            para = table = None
+            if empty_item:  # a list item may start with at most one blank line
+                lists.pop()
+                empty_item = False
+            continue
+
+        # The open list items this line continues: those whose content column it reaches.
+        depth = 0
+        while depth < len(lists) and indent >= lists[depth]:
+            depth += 1
+        column = lists[depth - 1] if depth else 0
+        rest = _dedent(line, column)
+        here_para = para is not None and para.column == column and not para.quoted
+        lazy = para is not None or table is not None
+        kind = _block_start(rest, interrupts=here_para, paragraph=para is not None, lazy=lazy)
+        if table is not None:
+            # A table row holds a pipe; a line starting no block is a row too (lazily).
+            if ("|" in line and indent >= table) or kind is None:
+                continue
+            table = None
+        if para is not None and kind is None and (para.column > column or para.quoted):
+            # A lazy continuation line: it belongs to the paragraph although it is not
+            # indented for (or quoted like) it, and cannot underline it.
+            para.lines.append(rest.strip(" \t"))
+            continue
+        del lists[depth:]
+        empty_item = False
+        if para is not None and here_para:
+            if underline := _MD_SETEXT.match(rest):
+                level = 1 if underline.group(1)[0] == "=" else 2
+                title = _heading_text("\n".join(para.lines))
+                found.append((level, title, None, para.offset))
+                para = None
+                continue
+            columns = _table_columns(rest)
+            if columns and columns == _table_cells(para.lines[-1]):
+                table, para = column, None
+                continue
+            if kind is None:
+                para.lines.append(rest.strip(" \t"))
+                continue
+        para = None
+
+        while kind == "list":
+            # The item's content starts a container at its own column, on this same line.
+            item = _MD_LIST_ITEM.match(rest)
+            assert item is not None  # noqa: S101 - kind "list" means it matched
+            after, start = rest[item.end() :], column + item.end()
+            gap = _indent(after, start)
+            if not after.strip(" \t") or gap > 4:
+                column = start + 1
+                rest = _dedent(after, 1, start)
+            else:
+                column = start + gap
+                rest = _dedent(after, gap, start)
+            lists.append(column)
+            empty_item = not rest.strip(" \t")
+            kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
+        if kind == "fence":
+            fence_match = _MD_FENCE.match(rest)
+            assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
+            fence = (fence_match.group(1) or fence_match.group(2), column)
+        elif kind == "html":
+            opened = _html_block_start(rest)
+            assert opened is not None  # noqa: S101 - kind "html" means it matched
+            closes = opened[0]
+            if closes is None or not closes.search(rest):
+                html = (closes, column)
+        elif kind == "atx":
+            if heading := _MD_HEADING.match(rest):
+                found.append((len(heading.group(1)), _heading_text(heading.group(2)), None, here))
+        elif kind == "quote":
+            quoted = _MD_QUOTE.sub("", rest, count=1)
+            if quoted.strip(" \t") and _block_start(
+                quoted, interrupts=False, paragraph=False, lazy=False
+            ) in (None, "list", "quote"):
+                para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
+        elif kind is None and rest.strip(" \t"):
+            para = _Paragraph([rest.strip(" \t")], here, column)
     return found
 
 
-def _html_block_start(line: str) -> tuple[re.Pattern[str] | None] | None:
-    """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``."""
-    for opens, closes in _MD_HTML_BLOCKS:
-        if opens.match(line):
-            return (closes,)
+def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) -> str | None:
+    """What block ``line`` (relative to its container) starts, or ``None`` for text.
+
+    ``interrupts``: a paragraph is open in the same container, so only some list items may
+    start. ``paragraph``: a paragraph is open, so indented code may not start. ``lazy``: a
+    paragraph or a table is open and would take the line, so a lone tag (HTML block kind 7)
+    may not start.
+    """
+    if _indent(line) >= 4:
+        return None if paragraph else "code"
+    if _MD_FENCE.match(line):
+        return "fence"
+    if _MD_ATX_START.match(line):
+        return "atx"
+    if _MD_QUOTE.match(line):
+        return "quote"
+    if _MD_THEMATIC_BREAK.match(line):
+        return "break"
+    if item := _MD_LIST_ITEM.match(line):
+        empty = not line[item.end() :].strip(" \t")
+        if not interrupts or not (empty or (item.group(1) is not None and int(item.group(1)) != 1)):
+            return "list"
+    if _html_block_start(line, lone_tag=not lazy) is not None:
+        return "html"
     return None
+
+
+def _html_block_start(line: str, *, lone_tag: bool = True) -> tuple[re.Pattern[str] | None] | None:
+    """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``.
+
+    ``lone_tag``: whether a lone tag may open one (the seventh kind).
+    """
+    tag = line.lstrip(" ")  # up to three spaces: four make indented code
+    for opens, closes in _MD_HTML_BLOCKS:
+        if opens.match(tag):
+            return (closes,)
+    if lone_tag and _MD_LONE_TAG.match(tag):
+        return (None,)
+    return None
+
+
+def _closes_fence(line: str, opening: str) -> bool:
+    """Whether ``line`` closes the fence ``opening`` began: the same character, at least as
+    many, then only spaces and tabs (not a no-break space)."""
+    closing = _MD_FENCE_CLOSE.match(line)
+    return (
+        closing is not None
+        and closing.group(1)[0] == opening[0]
+        and (len(closing.group(1)) >= len(opening))
+    )
+
+
+def _table_columns(line: str) -> int:
+    """How many columns ``line`` declares as a GFM table delimiter row ("| --- | :-: |").
+
+    0 when it is not one: a delimiter row needs a pipe, and dashes in every cell.
+    """
+    row = line.strip(" \t")
+    if "|" not in row:
+        return 0
+    row = row.removeprefix("|").removesuffix("|")
+    cells = row.split("|")
+    return len(cells) if all(_MD_TABLE_DELIMITER_CELL.fullmatch(c) for c in cells) else 0
+
+
+def _table_cells(line: str) -> int:
+    """How many cells a table header row has, split on pipes that are not escaped."""
+    cells = _MD_TABLE_PIPE.split(line.strip(" \t").removeprefix("|"))
+    return len(cells) - (cells[-1] == "")
+
+
+def _indent(line: str, start: int = 0) -> int:
+    """The width of ``line``'s leading spaces and tabs, ``line`` starting at column ``start``;
+    a tab reaches the next multiple of 4."""
+    width = start
+    for char in line:
+        if char == " ":
+            width += 1
+        elif char == "\t":
+            width += 4 - width % 4
+        else:
+            break
+    return width - start
+
+
+def _dedent(line: str, columns: int, start: int = 0) -> str:
+    """``line`` (starting at column ``start``) without its first ``columns`` columns of leading
+    whitespace, or all of it if it has less; a tab that only partly falls inside leaves the
+    rest of its width as spaces."""
+    width = 0
+    for i, char in enumerate(line):
+        if width >= columns or char not in " \t":
+            return " " * (width - columns) + line[i:]
+        width += 1 if char == " " else 4 - (start + width) % 4
+    return " " * max(0, width - columns)
 
 
 def mask_html_comments(text: str) -> str:
