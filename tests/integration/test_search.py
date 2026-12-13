@@ -99,13 +99,17 @@ async def test_tag_filter_finds_the_tagged_page(
 async def test_like_tag_operator_needs_no_spaces(
     bookstack: BookStackInstance, corpus: Corpus
 ) -> None:
-    # The description's example: BookStack keeps spaces around the operator as part of the
-    # tag name and value, so only the spaceless form matches.
+    # The description's advice: BookStack keeps spaces around the operator as part of the
+    # tag name and value, so the spaced form may not match.
     async with _mcp(bookstack, bookstack.admin) as mcp:
         spaceless = await _search(mcp, query=f"{corpus.word} [statuslikedra%]")
         spaced = await _search(mcp, query=f"{corpus.word} [status like dra%]")
+        # A space only before the operator stays at the end of the name, which MySQL's
+        # PAD SPACE comparison ignores: this one still matches.
+        trailing = await _search(mcp, query=f"{corpus.word} [status =draft]")
     assert [r["id"] for r in spaceless["results"]] == [corpus.draft_id]
     assert spaced["results"] == []
+    assert [r["id"] for r in trailing["results"]] == [corpus.draft_id]
 
 
 async def test_punctuated_word_must_appear(bookstack: BookStackInstance, corpus: Corpus) -> None:

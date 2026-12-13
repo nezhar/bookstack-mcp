@@ -125,8 +125,8 @@ async def search(
     - "exact phrase" must appear in the name or content; -"phrase" excludes it.
     - Tags: [name] or [name=value], with operators =, !=, <, >, <=, >= and like
       (% is the wildcard), e.g. [status=draft] or [reviewlike2026%]. No spaces around
-      the operator: BookStack keeps them as part of the name and value, and the tag
-      then matches nothing. -[status=draft] excludes.
+      the operator: BookStack keeps them as part of the name and value, so the tag may
+      not match what was meant. -[status=draft] excludes.
     - Filters in braces: {type:page|chapter}, {in_name:term}, {in_body:term},
       {created_by:me}, {updated_by:me}, {owned_by:me}, {created_after:2026-10-01},
       {updated_before:2026-01-01}, {is_template}, {is_restricted}, {viewed_by_me},

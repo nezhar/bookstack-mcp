@@ -57,6 +57,18 @@ async def test_description_names_bookstack_query_limits(make_server: MakeServer)
     assert "at most 10 words, 4 phrases, 8 tags and 10 filters" in description
 
 
+async def test_description_does_not_promise_spaced_tags_match_nothing(
+    make_server: MakeServer,
+) -> None:
+    # MySQL compares names with trailing spaces as equal (PAD SPACE), so [status =draft]
+    # still finds pages tagged status=draft (tests/integration proves it).
+    async with Client(make_server(tools=[search])) as mcp:
+        [listed] = await mcp.list_tools()
+    description = " ".join((listed.description or "").split())
+    assert "matches nothing" not in description
+    assert "No spaces around the operator" in description
+
+
 async def test_unscoped_search(make_server: MakeServer, fake_bookstack: FakeBookStack) -> None:
     fake_bookstack.add("GET", "/api/search", {"data": [PAGE_HIT, BOOK_HIT], "total": 5})
     async with Client(make_server(tools=[search])) as mcp:
