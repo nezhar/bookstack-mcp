@@ -245,10 +245,10 @@ async def test_budget_stops_early_when_backoff_would_pass_it() -> None:
 
     policy = RetryPolicy(random=lambda: 0.0)
     error = BookStackServerError("x", status=503)
-    assert policy.delay("GET", error, attempt=1, waited_s=29.0) == 0.5
+    assert policy.delay("GET", error, attempt=1, spent_s=29.0) == 0.5
     # A backoff wait that would pass the budget is not taken.
-    assert policy.delay("GET", error, attempt=2, waited_s=29.5) is None
-    assert policy.delay("GET", error, attempt=1, waited_s=30.0) is None
+    assert policy.delay("GET", error, attempt=2, spent_s=29.5) is None
+    assert policy.delay("GET", error, attempt=1, spent_s=30.0) is None
 
 
 async def test_budget_surfaces_error_at_once() -> None:
@@ -260,6 +260,42 @@ async def test_budget_surfaces_error_at_once() -> None:
     # 29.75 s waited; a 1 s backoff would pass 30 s, so the 503 surfaces without a third try.
     assert fake.sleeps == [pytest.approx(29.75)]
     assert len(script.requests) == 2
+
+
+class SlowServer:
+    """Never answers: each attempt runs out its read timeout on the fake clock."""
+
+    def __init__(self, fake: FakeTime) -> None:
+        self.fake = fake
+        self.timeouts: list[float] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        timeout = request.extensions["timeout"]["read"]
+        self.timeouts.append(timeout)
+        self.fake.now += timeout
+        raise httpx2.ReadTimeout("slow")
+
+
+async def test_a_timed_out_read_is_not_retried_past_the_budget() -> None:
+    fake = FakeTime()
+    server = SlowServer(fake)
+    async with make_client(server, fake) as client:
+        with pytest.raises(BookStackUnavailable):
+            await client.get_json("/pages/1")
+    # The first attempt used up the 30 s budget, so the call ends with it.
+    assert server.timeouts == [30.0]
+    assert fake.now - 1000.0 == pytest.approx(30.0)
+
+
+async def test_retries_of_timed_out_reads_fit_the_budget() -> None:
+    fake = FakeTime()
+    server = SlowServer(fake)
+    async with make_client(server, fake, timeout=10.0) as client:
+        with pytest.raises(BookStackUnavailable):
+            await client.get_json("/pages/1")
+    # 10 s, 0.5 s backoff, 10 s, 1 s backoff, then only 8.5 s are left of the budget.
+    assert server.timeouts == [10.0, 10.0, pytest.approx(8.5)]
+    assert fake.now - 1000.0 == pytest.approx(30.0)
 
 
 def test_backoff_steps_and_cap() -> None:

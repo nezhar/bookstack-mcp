@@ -203,7 +203,9 @@ class BookStackClient:
             follow_redirects=False,
             transport=transport,
         )
+        self._timeout = timeout
         self._retry = retry or RetryPolicy()
+        self._clock = clock
         self._sleep = sleep
         self._limiter = TokenBucket(
             requests_per_minute, burst=DEFAULT_BURST, clock=clock, sleep=sleep
@@ -244,23 +246,24 @@ class BookStackClient:
         Each attempt first takes a token from the rate limiter. A failed attempt is retried as
         ``RetryPolicy`` allows: 429 for any method, 5xx, connection errors and timeouts only for
         GET, HEAD and OPTIONS. An upload is retried only if every file stream can be rewound.
-        Waiting for a retry's token counts against the retry budget like the retry waits do.
-        Logs one line per attempt and one per retry. With ``max_bytes`` the body is streamed and
-        the read stops with ``BookStackResponseTooLarge`` past the limit.
+        The retry budget bounds the whole call from its first attempt: the attempts, the waits
+        between them and the waits for a retry's token all count, no retry starts once it is
+        spent, and a retry's timeout is cut to what is left of it. Logs one line per attempt
+        and one per retry. With ``max_bytes`` the body is streamed and the read stops with
+        ``BookStackResponseTooLarge`` past the limit.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
-        waited_s = 0.0
+        await self._limiter.acquire()
+        started = self._clock()
+        waited_s = 0.0  # also counted on its own, in case the clock is coarse
+
+        def spent_s() -> float:
+            return max(waited_s, self._clock() - started)
+
         attempt = 1
-        last_error: BookStackError | None = None
+        timeout = self._timeout
         while True:
-            if last_error is None:
-                await self._limiter.acquire()
-            else:
-                took = await self._limiter.acquire(max_wait=self._retry.budget_s - waited_s)
-                if took is None:  # the token would come after the budget is spent
-                    raise last_error
-                waited_s += took
             try:
                 return await self._send(
                     method,
@@ -271,9 +274,10 @@ class BookStackClient:
                     data=data,
                     files=files,
                     max_bytes=max_bytes,
+                    timeout=timeout,
                 )
             except BookStackError as error:
-                delay = self._retry.delay(method, error, attempt, waited_s)
+                delay = self._retry.delay(method, error, attempt, spent_s())
                 if delay is None or not _rewind_files(files, file_positions):
                     raise
                 extra: dict[str, Any] = {
@@ -287,8 +291,15 @@ class BookStackClient:
                 logger.info("bookstack retry", extra=extra)
                 await self._sleep(delay)
                 waited_s += delay
+                took = await self._limiter.acquire(max_wait=self._retry.budget_s - spent_s())
+                if took is None:  # the token would come after the budget is spent
+                    raise
+                waited_s += took
+                left = self._retry.budget_s - spent_s()
+                if left <= 0:
+                    raise
+                timeout = min(self._timeout, left)
                 attempt += 1
-                last_error = error
 
     async def _send(
         self,
@@ -301,13 +312,20 @@ class BookStackClient:
         data: Mapping[str, str] | None,
         files: Mapping[str, FileSpec] | None,
         max_bytes: int | None,
+        timeout: float,
     ) -> RawResponse:
         """One attempt: send, read, map errors, and log one line."""
         started = time.monotonic()
         status: int | None = None
         try:
             async with self._http.stream(
-                method, api_path, params=params, json=json, data=data, files=files
+                method,
+                api_path,
+                params=params,
+                json=json,
+                data=data,
+                files=files,
+                timeout=timeout,
             ) as response:
                 status = response.status_code
                 if status >= 300:

@@ -1,9 +1,11 @@
 """Retry policy for BookStack API calls.
 
 Taken from pnocera/bookstack-mcp-server (MIT), ``src/api/client.ts``: at most 4 attempts,
-exponential backoff from 500 ms with up to 25% jitter, at most 30 s of waiting per call, and a
-server-directed wait (``Retry-After`` or ``X-RateLimit-Reset``) wins over the backoff. A server
-wait longer than what is left of the 30 s ends the retries: asking earlier would be refused again.
+exponential backoff from 500 ms with up to 25% jitter, and a server-directed wait
+(``Retry-After`` or ``X-RateLimit-Reset``) wins over the backoff. A call retries for at most
+30 s from its first attempt, the attempts themselves included, so a read that timed out after
+the full timeout is not sent again. A server wait longer than what is left of the 30 s ends the
+retries: asking earlier would be refused again.
 """
 
 from __future__ import annotations
@@ -55,16 +57,16 @@ class RetryPolicy:
         return step * (1 + self.jitter * self.random())
 
     def delay(
-        self, method: str, error: BookStackError, attempt: int, waited_s: float
+        self, method: str, error: BookStackError, attempt: int, spent_s: float
     ) -> float | None:
         """Seconds to wait before the next attempt, or ``None`` to give up and raise ``error``.
 
-        ``attempt`` is the number of the attempt that just failed; ``waited_s`` is how long this
-        call has already spent waiting between attempts.
+        ``attempt`` is the number of the attempt that just failed; ``spent_s`` is how long this
+        call has run since its first attempt started, attempts and waits included.
         """
         if attempt >= self.max_attempts or not self.is_retryable(method, error):
             return None
-        remaining = self.budget_s - waited_s
+        remaining = self.budget_s - spent_s
         if remaining <= 0:
             return None
         server_wait = (
