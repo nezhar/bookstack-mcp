@@ -415,7 +415,7 @@ def _view_heading(
         (
             i
             for i in range(index + 1, len(stored))
-            if stored[i].level <= level and stored_keys[i][1]
+            if stored[i].level <= level and stored[i].text.strip()
         ),
         None,
     )

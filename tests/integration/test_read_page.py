@@ -324,3 +324,21 @@ async def test_text_that_reads_as_a_heading_in_the_view_is_never_paired(
     assert "more usage" in usage["content"]
     assert "quoted setup" in setup["content"]
     assert "more usage" not in setup["content"]
+
+
+async def test_heading_with_a_blank_first_line_still_ends_a_section(
+    mcp: Client[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # The quoted heading is no heading in the view, so its section there runs on to "End".
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        name="Blank line",
+        html="<h2>Setup</h2><p>setup text</p><blockquote><h2><br>Usage</h2><p>usage text</p>"
+        "</blockquote><h2>End</h2><p>end text</p>",
+    )
+    out = await read(mcp, page_id=page["id"], section="Setup")
+
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+    assert "setup text" in out["content"]
+    assert "usage text" not in out["content"]

@@ -629,3 +629,28 @@ async def test_text_that_reads_as_a_heading_in_the_view_is_no_heading(
     out = await _html_section(make_server, fake_bookstack, raw_html, export, section)
     assert out["content"] == content
     assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "export"),
+    [
+        (
+            "<h2>Setup</h2><p>setup text</p><blockquote><h2><br>Usage</h2><p>usage text</p>"
+            "</blockquote><h2>End</h2><p>end text</p>",
+            "## Setup\n\nsetup text\n\n> ##   \n> Usage\n> \n> usage text\n\n## End\n\nend text",
+        ),
+        (
+            "<h2>Setup</h2><p>setup text</p><blockquote><h2>&nbsp;<br>Usage</h2><p>usage text</p>"
+            "</blockquote><h2>End</h2><p>end text</p>",
+            "## Setup\n\nsetup text\n\n> ## \xa0  \n> Usage\n> \n> usage text\n\n"
+            "## End\n\nend text",
+        ),
+    ],
+)
+async def test_heading_with_a_blank_first_line_still_ends_a_section(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack, raw_html: str, export: str
+) -> None:
+    # The quoted heading is no heading in the view, so its section there runs on to "End".
+    out = await _html_section(make_server, fake_bookstack, raw_html, export, "Setup")
+    assert out["content"] == "<h2>Setup</h2><p>setup text</p><blockquote>"
+    assert out["notes"] == [SECTION_FROM_SOURCE_NOTE]
