@@ -74,8 +74,10 @@ wrapped in &lt;p&gt; paragraphs. position "end" appends to the page; "section_en
 the end of the named section, after its subsections and before the next heading of
 the same or a higher level; "after_heading" puts it right below the heading. Name the
 section by its heading text; read_page with format="outline" lists the headings.
-Existing content is never changed. The result has sizes, a diff, where the content
-landed and whether the re-read page holds it (verified); it never contains the page.
+Under a markdown heading inside a list item, the content is indented to stay in the
+item: do not indent it yourself. Existing content is never changed. The result has
+sizes, a diff, where the content landed and whether the re-read page holds it
+(verified); it never contains the page.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -383,7 +385,8 @@ they are sent in one update. markdown or html replaces the entire content: for s
 changes use edit_page, to add content use append_to_page. Send the page's own format
 (read_page shows it); html on a markdown page or markdown on an HTML page converts
 the page and is refused unless allow_format_change is set. New content under half
-the current size is refused unless allow_shrink is set. tags REPLACES THE WHOLE TAG
+the current size (when converting, its text without markup) is refused unless
+allow_shrink is set. tags REPLACES THE WHOLE TAG
 SET: to add one tag, read the page's tags first and send the full list. book_id moves
 the page to that book's top level, chapter_id into that chapter. Pass updated_at
 from your read as expected_updated_at so a page changed in the meantime is refused.

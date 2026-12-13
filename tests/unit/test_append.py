@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from bookstack_mcp.editing.append import insert, plain_text_to_html, prepare_content
@@ -59,6 +61,13 @@ def test_after_heading_on_last_line_and_crlf() -> None:
     assert out == "# T\n\nx\n\nbody"
 
 
+def test_after_heading_with_bare_carriage_returns() -> None:
+    out = insert("# T\rbody\r", "x", "markdown", position="after_heading", section="T")
+    assert out == "# T\n\nx\n\nbody\r"
+    out = insert("# T\r\rbody", "x", "markdown", position="after_heading", section="T")
+    assert out == "# T\n\nx\r\rbody"
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -92,6 +101,28 @@ def test_section_end_html() -> None:
     assert "<p>two</p>\n<p>x</p>\n<h2>Usage</h2>" in out
 
 
+@pytest.mark.parametrize(
+    ("wrapper", "close"),
+    [("<div>", "</div>"), ('<section class="x">\n  <div id="b">\n', "</div></section>")],
+)
+def test_section_end_html_stays_out_of_the_next_sections_wrapper(wrapper: str, close: str) -> None:
+    html = f"<div><h2>A</h2><p>a</p></div>\n{wrapper}<h2>B</h2><p>b</p>{close}"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == f"<div><h2>A</h2><p>a</p></div>\n<p>x</p>\n{wrapper}<h2>B</h2><p>b</p>{close}"
+
+
+def test_section_end_html_keeps_a_void_element_before_the_next_heading() -> None:
+    html = "<h2>A</h2><p>a</p><hr>\n<h2>B</h2>"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == "<h2>A</h2><p>a</p><hr>\n<p>x</p>\n<h2>B</h2>"
+
+
+def test_section_end_html_of_an_empty_section_in_a_wrapper() -> None:
+    html = "<h2>A</h2><div><h2>B</h2></div>"
+    out = insert(html, "<p>x</p>", "html", position="section_end", section="A")
+    assert out == "<h2>A</h2>\n<p>x</p><div><h2>B</h2></div>"
+
+
 def test_plain_text_is_wrapped_for_html_page() -> None:
     out = insert("<p>a</p>", "Tom & Jerry <3\n\n  second\n  line  \n\n\n", "html")
     assert out == "<p>a</p>\n<p>Tom &amp; Jerry &lt;3</p>\n<p>second\n  line</p>"
@@ -101,6 +132,19 @@ def test_html_content_is_inserted_as_is() -> None:
     assert insert("<p>a</p>", "<ul><li>x</li></ul>", "html") == "<p>a</p>\n<ul><li>x</li></ul>"
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("x<b " * 40_000, "<p>" + "x&lt;b " * 39_999 + "x&lt;b</p>"),  # tags that never close
+        ("x<b " * 40_000 + "<!-- note", "x<b " * 40_000 + "<!-- note"),  # a comment is HTML
+    ],
+)
+def test_html_content_is_told_from_plain_text_in_linear_time(content: str, expected: str) -> None:
+    started = time.perf_counter()
+    assert prepare_content(content, "html") == expected
+    assert time.perf_counter() - started < 1
+
+
 def test_markdown_content_is_not_wrapped() -> None:
     assert prepare_content("a < b", "markdown") == "a < b"
     assert plain_text_to_html("a\r\n\r\nb") == "<p>a</p>\n<p>b</p>"
@@ -108,6 +152,13 @@ def test_markdown_content_is_not_wrapped() -> None:
 
 def test_custom_separator() -> None:
     assert insert("a", "b", "markdown", separator="\n---\n") == "a\n---\nb"
+
+
+@pytest.mark.parametrize("position", ["section_end", "after_heading"])
+@pytest.mark.parametrize("text", [MD, "# Only\n\nbody\n", "#\n\n# A\n"])
+def test_blank_section_name_is_refused(text: str, position: str) -> None:
+    with pytest.raises(InvalidArgument, match="section"):
+        insert(text, "x", "markdown", position=position, section=" ")  # type: ignore[arg-type]
 
 
 def test_unknown_section() -> None:
@@ -136,6 +187,37 @@ def test_after_heading_goes_below_a_setext_underline(underline: str) -> None:
     out = insert(text, "New para", "markdown", position="after_heading", section="Intro")
     assert out == f"Intro\n{underline}\n\nNew para\n\nBody text.\n"
     assert [h.text for h in build_outline(out, "markdown")] == ["Intro"]
+
+
+@pytest.mark.parametrize(
+    ("text", "section", "indent"),
+    [
+        ("#1 priority\n---\n\nBody text.\n", "#1 priority", ""),
+        ("Line one\nLine two\n---\n\nBody text.\n", "Line one Line two", ""),
+        ("- Item heading\n  ---\n\nBody text.\n", "Item heading", "  "),
+    ],
+)
+def test_after_heading_goes_below_the_whole_setext_heading(
+    text: str, section: str, indent: str
+) -> None:
+    out = insert(text, "New para", "markdown", position="after_heading", section=section)
+    heading = text[: text.index("\n\nBody")]
+    assert out == f"{heading}\n\n{indent}New para\n\nBody text.\n"
+    assert [h.text for h in build_outline(out, "markdown")] == [section]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "## A\nNext\n---\nbody\n",  # an empty section right above the setext heading
+        "## A\n```\ncode\n```\nNext\n---\nbody\n",
+        "## A\n<!-- note -->\nNext\n---\nbody\n",
+    ],
+)
+def test_section_end_before_a_setext_heading_keeps_the_content_out_of_it(text: str) -> None:
+    out = insert(text, "Added", "markdown", position="section_end", section="A")
+    assert "Added\n\nNext\n---" in out
+    assert [h.text for h in build_outline(out, "markdown")] == ["A", "Next"]
 
 
 def test_section_end_of_empty_setext_section_stays_below_the_underline() -> None:
@@ -170,3 +252,83 @@ def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
     assert out.startswith(
         '## Install\n1. Click Save\n<img src="a.png" alt="">\n\nAdded\n## Configure'
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "section", "expected"),
+    [
+        (
+            "- ## Install\n\n  Existing instructions.\n",
+            "Install",
+            "- ## Install\n\n  New instructions.\n\n  Existing instructions.\n",
+        ),
+        (
+            "1. ## Install\n   Existing.\n2. ## Usage\n",
+            "Install",
+            "1. ## Install\n\n   New instructions.\n\n   Existing.\n2. ## Usage\n",
+        ),
+        (
+            "- outer\n  - ### Deep\n    Text.\n",
+            "Deep",
+            "- outer\n  - ### Deep\n\n    New instructions.\n\n    Text.\n",
+        ),
+        ("- Install\n  ---\n", "Install", "- Install\n  ---\n\n  New instructions.\n"),
+        ("-\t## Install\n", "Install", "-\t## Install\n\n    New instructions.\n"),
+        ("- a\n- ## Install\n", "Install", "- a\n- ## Install\n\n  New instructions.\n"),
+    ],
+)
+# BookStack stores markdown trimmed: without a final line break, the last item is still open.
+@pytest.mark.parametrize("final", ["\n", ""])
+def test_after_heading_in_a_list_item_stays_in_the_item(
+    text: str, section: str, expected: str, final: str
+) -> None:
+    text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
+    out = insert(text, "New instructions.", "markdown", position="after_heading", section=section)
+    assert out == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "1. ## Install\n   Existing.\n2. ## Usage\n   Run.\n",
+            "1. ## Install\n   Existing.\n\n   New.\n   ```\n   <b>\n   ```\n"
+            "2. ## Usage\n   Run.\n",
+        ),
+        # An empty section: right below the heading, in its item.
+        (
+            "1. ## Install\n2. ## Usage\n",
+            "1. ## Install\n\n   New.\n   ```\n   <b>\n   ```\n2. ## Usage\n",
+        ),
+        # A nested list in the section: the content goes to the heading's item.
+        (
+            "- ## Install\n  - step\n    more\n- ## Usage\n",
+            "- ## Install\n  - step\n    more\n\n  New.\n  ```\n  <b>\n  ```\n- ## Usage\n",
+        ),
+        # The section runs on after the list: the content follows it at the top level.
+        (
+            "- ## Install\n  Existing.\n\nAfter the list.\n# Next\n",
+            "- ## Install\n  Existing.\n\nAfter the list.\n\nNew.\n```\n<b>\n```\n# Next\n",
+        ),
+        # ... also when it ends in an item of another list, indented like the heading's.
+        (
+            "- ## Install\n  text\n\nPara\n\n- other\n  continued\n",
+            "- ## Install\n  text\n\nPara\n\n- other\n  continued\n\nNew.\n```\n<b>\n```\n",
+        ),
+        # A lazy continuation line keeps the item open.
+        (
+            "- ## Install\n  text\nlazy\n",
+            "- ## Install\n  text\nlazy\n\n  New.\n  ```\n  <b>\n  ```\n",
+        ),
+        # The heading's item has closed, the item around it has not: the content goes there.
+        (
+            "1. a\n   1. ## Install\n      text\n\n   more a\n",
+            "1. a\n   1. ## Install\n      text\n\n   more a\n\n   New.\n   ```\n   <b>\n   ```\n",
+        ),
+    ],
+)
+@pytest.mark.parametrize("final", ["\n", ""])
+def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str, final: str) -> None:
+    text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
+    out = insert(text, "New.\n```\n<b>\n```", "markdown", position="section_end", section="Install")
+    assert out == expected

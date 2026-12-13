@@ -1,7 +1,10 @@
+import time
+
 import pytest
 
-from bookstack_mcp.editing.append import insert
+from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.replace import Edit, apply_edits
+from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
     Checks,
     Removed,
@@ -280,3 +283,269 @@ def test_full_html_replacement_detects_unchanged_attributes() -> None:
     checks = Checks([], [], must_equal='<p><a href="new">Link</a></p><br/>')
     assert verify('<p id="bkmrk-link"><a href="new">Link</a></p><br>', "html", checks).verified
     assert not verify('<p id="bkmrk-link"><a href="old">Link</a></p><br>', "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("stored", "fragment"),
+    [
+        ("<p>&lt;b&gt;a&lt;/b&gt;</p>", "<b>a</b>"),
+        ("<p>&#60;b&#62;a&#x3C;/b&#x3e;</p>", "<b>a</b>"),
+        ("<p><b>a</b></p>", "&lt;b&gt;a&lt;/b&gt;"),
+        ("<pre>&lt;hr&gt;</pre>", "<pre><hr></pre>"),
+    ],
+)
+def test_escaped_tag_text_and_real_markup_are_kept_apart(stored: str, fragment: str) -> None:
+    assert not contains(stored, fragment, "html")
+
+
+@pytest.mark.parametrize(
+    ("stored", "fragment"),
+    [
+        ('<p id="bkmrk-x">x &gt; 5 &amp; y &lt; 3</p>', "<p>x > 5 & y < 3</p>"),
+        ('<p id="bkmrk-x">x &gt; 5</p>', "<p>x &#62; 5</p>"),
+        ('<p class="a" id="bkmrk-hi">Hi &amp; bye</p>', 'class="a">Hi & bye'),
+        ('<p title="a&gt;b" id="bkmrk-t">t</p>', '<p title="a>b">t'),
+        ('<p id="bkmrk-x">&lt;b&gt;a&lt;/b&gt;</p>', "<p>&lt;b&gt;a&lt;/b&gt;</p>"),
+    ],
+)
+def test_markup_fragments_match_bookstacks_escaping(stored: str, fragment: str) -> None:
+    assert contains(stored, fragment, "html")
+
+
+def test_edit_replacing_escaped_text_with_markup_is_checked_on_the_markup() -> None:
+    before = "<p>&lt;b&gt;a&lt;/b&gt;</p>"
+    edits = [Edit("&lt;b&gt;a&lt;/b&gt;", "<b>a</b>")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert not verify(before, "html", checks).verified
+    assert verify('<p id="bkmrk-a"><b>a</b></p>', "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "old", "new"),
+    [
+        ('<pre id="bkmrk-x">def f():\n  return 1</pre>', "\n  return", "\n    return"),
+        ('<p id="bkmrk-10">10&nbsp;EUR</p>', "10&nbsp;EUR", "10 EUR"),
+        ('<p id="bkmrk-a">a b</p>', "a b", "a&nbsp;b"),
+        ('<p id="bkmrk-a">a&lt;b&gt;</p>', "a&lt;b&gt;", "a<b></b>"),
+    ],
+)
+def test_whitespace_or_entity_edit_on_an_unchanged_page_is_unverified(
+    before: str, old: str, new: str
+) -> None:
+    edits = [Edit(old, new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert checks.must_change == before
+    assert not verify(before, "html", checks).verified
+    assert verify(after, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("<br/>", "<br>"),
+        ("class='x'", 'class="x"'),
+        ("caf&eacute;", "café"),
+        ('checked="checked"', "checked"),
+        ('href="a%20b"', 'href="a b"'),
+        ("</P>", "</p>"),
+    ],
+)
+def test_edit_that_bookstack_rewrites_back_needs_no_change(old: str, new: str) -> None:
+    before = (
+        '<p id="bkmrk-a">caf&eacute;<br/><input type="checkbox" checked="checked"></p>'
+        "<P class='x'><a href=\"a%20b\">l</a></P>"
+    )
+    edits = [Edit(old, new)]
+    after = apply_edits(before, edits).text
+    assert checks_for_edits(before, after, edits, "html").must_change is None
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ("<pre>a\n    b</pre>", '<pre id="bkmrk-a-b">a\n b</pre>'),
+        ("<p>&lt;b&gt;x&lt;/b&gt;</p>", '<p id="bkmrk-x"><b>x</b></p>'),
+        ("<p><b>x</b></p>", '<p id="bkmrk-x">&lt;b&gt;x&lt;/b&gt;</p>'),
+        ("<p>10&nbsp;EUR</p>", '<p id="bkmrk-10">10 EUR</p>'),
+        ("<p>a</p><p>b</p>", '<p id="bkmrk-a">a</p><p id="bkmrk-b">b</p><p id="bkmrk-c">c</p>'),
+    ],
+)
+def test_full_html_replacement_keeps_whitespace_in_pre_and_escapes_apart(
+    sent: str, stored: str
+) -> None:
+    assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        (
+            '<h2 id="intro">Intro</h2>\n<p><a href="#intro">Back to the intro</a></p>',
+            '<h2 id="bkmrk-intro">Intro</h2>\n'
+            '<p id="bkmrk-back-to-the-intro"><a href="#bkmrk-intro">Back to the intro</a></p>',
+        ),
+        (
+            '<p>See <a href="#bkmrk-x">x</a></p><p id="bkmrk-x">x</p>',
+            '<p id="bkmrk-see-x">See <a href="#bkmrk-x">x</a></p><p id="bkmrk-x">x</p>',
+        ),
+        (
+            '<p><img src="data:image/png;base64,iVBORw0KGgo=" alt="dot"></p>',
+            '<p id="bkmrk-"><img src="http://bs.test/uploads/images/gallery/2026-12/'
+            'embedded-image-abcdefgh.png" alt="dot"></p>',
+        ),
+        (
+            "<p>caf&eacute; <br/> <a href='x y'>l</a> <input type=checkbox checked></p>\r\n",
+            '<p id="bkmrk-caf%C3%A9-l">café <br> <a href="x%20y">l</a> '
+            '<input type="checkbox" checked="checked"></p>',
+        ),
+        ("<p>a\r\nb</p>", '<p id="bkmrk-a-b">a\nb</p>'),
+    ],
+)
+def test_full_html_replacement_allows_for_bookstacks_rewrites(sent: str, stored: str) -> None:
+    assert verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+def test_full_html_replacement_detects_a_link_to_another_element() -> None:
+    sent = '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">to A</a></p>'
+    stored = (
+        '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+        '<p id="bkmrk-to-a"><a href="#bkmrk-b">to A</a></p>'
+    )
+    assert not verify(stored, "html", Checks([], [], must_equal=sent)).verified
+
+
+UPLOAD = "http://bs.test/uploads/images/gallery/2026-12/embedded-image-abcdefgh.png"
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored", "verified"),
+    [
+        (
+            "Logo: ![dot](data:image/png;base64,iVBORw0KGgo=) done",
+            f"Logo: ![dot]({UPLOAD}) done",
+            True,
+        ),
+        (
+            "![dot](data:image/png;base64,iVBORw0KGgo=)",
+            "![dot](/uploads/images/gallery/a.png)",
+            True,
+        ),
+        ("![dot](data:image/png;base64,iVBORw0KGgo=) a", f"![dot]({UPLOAD}) b", False),
+        ("![a](data:image/png;base64,AA==) ![b](x.png)", f"![a]({UPLOAD}) ![b](y.png)", False),
+        ("![a](data:image/png;base64,AA==", f"![a]({UPLOAD}", True),
+        ("![a](data:image/png;base64,AA==", f"![a]({UPLOAD} more", False),
+        ("![a](data:image/gif;base64,AA==)", f"![b]({UPLOAD})", False),
+        # BookStack replaces every copy of the data URI, also outside the image.
+        (
+            "![a](data:image/png;base64,AA==) data:image/png;base64,AA==",
+            f"![a]({UPLOAD}) {UPLOAD}",
+            True,
+        ),
+        ('\n![a](data:image/png;base64,AA== "t")\n', f'![a]({UPLOAD} "t")', True),
+        # Only an uploaded image's URL stands in for the data URI.
+        ("![a](data:image/png;base64,AA==)", "![a](https://elsewhere.example/a.png)", False),
+        ("![a](data:image/png;base64,AA==)", "![a](not-an-upload)", False),
+        (
+            "![a](data:image/png;base64,AA==)",
+            "![a](https://evil.example/x.png?/uploads/images/)",
+            False,
+        ),
+        (
+            "![a](data:image/png;base64,AA==)",
+            "![a](https://cdn.example/s3/uploads/images/a.png)",
+            True,
+        ),
+        # Not a URL that can be split: the host's bracket does not close.
+        ("![a](data:image/png;base64,AA==)", "![a](http://[::1/uploads/images/a.png)", False),
+    ],
+)
+def test_full_markdown_replacement_allows_for_extracted_images(
+    sent: str, stored: str, verified: bool
+) -> None:
+    assert verify(stored, "markdown", Checks([], [], must_equal=sent)).verified is verified
+
+
+def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
+    before = "- a\n- b\n\nfoo\n"
+    edits = [Edit("- b", "  - b"), Edit("foo", "bar")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    assert verify(after.strip(), "markdown", checks).verified
+    # Only the second edit was stored.
+    assert not verify("- a\n- b\n\nbar", "markdown", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("field", "sent", "stored"),
+    [
+        (
+            "html",
+            '<p>Logo</p><p><img src="data:image/png;base64,AAAA" alt="a"></p>',
+            '<p id="bkmrk-logo">Logo</p><p id="bkmrk-"><img src="" alt="a"></p>',
+        ),
+        ("markdown", "Logo\n\n![a](data:image/png;base64,AAAA)", "Logo\n\n![a]()"),
+    ],
+)
+def test_embedded_image_bookstack_dropped_is_unverified_and_counted(
+    field: SourceField, sent: str, stored: str
+) -> None:
+    result = verify(stored, field, Checks([], [], must_equal=sent))
+    assert not result.verified
+    assert result.dropped_images == 1
+
+
+def test_html_embedded_image_must_come_back_as_an_upload() -> None:
+    sent = '<p><img src="data:image/png;base64,AAAA" alt="a"></p>'
+    checks = Checks([], [], must_equal=sent)
+    for src in (
+        "https://elsewhere.example/a.png",
+        "a.png",
+        "data:image/png;base64,AAAA",
+        # The path must hold /uploads/images/, not the query or the fragment.
+        "https://evil.example/x.png?/uploads/images/",
+        "https://evil.example/x.png?u=/uploads/images/a.png",
+        "https://evil.example/x.png#/uploads/images/a.png",
+    ):
+        stored = f'<p id="bkmrk-"><img src="{src}" alt="a"></p>'
+        assert verify(stored, "html", checks) == Verification(False, 1)
+    assert verify(f'<p id="bkmrk-"><img src="{UPLOAD}" alt="a"></p>', "html", checks).verified
+
+
+@pytest.mark.parametrize(("old", "new"), [("/a/b", "/a%2Fb"), ("?q=a&amp;b", "?q=a%26b")])
+def test_link_edit_that_changes_only_escaping_must_be_stored(old: str, new: str) -> None:
+    before = f'<p id="bkmrk-x"><a href="/docs{old}">x</a></p>'
+    edits = [Edit(f'<a href="/docs{old}">', f'<a href="/docs{new}">')]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert not verify(before, "html", checks).verified
+    assert verify(after, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "![a](u) " * 1000,  # images without data, many per line
+        "![a](" + "](" * 1000,  # one image start, many closers
+        "![a](" + "data:image/" * 1000,  # many data URI starts that never complete
+    ],
+)
+def test_markdown_replacement_is_checked_in_linear_time(line: str) -> None:
+    sent = f"{line}\n![b](data:image/png;base64,AA==)"
+    stored = f"{line}\n![b]({UPLOAD})"
+    started = time.perf_counter()
+    result = verify(stored, "markdown", Checks([], [], must_equal=sent))
+    elapsed = time.perf_counter() - started
+    assert result.verified
+    # The pattern BookStack uses, run as a regular expression, took about 13 s here.
+    assert elapsed < 1
+
+
+def test_html_fragments_are_checked_in_linear_time() -> None:
+    fragment = "x<b " * 40_000  # tags that never close
+    stored = prepare_content(fragment, "html")  # plain text, as append_to_page writes it
+    started = time.perf_counter()
+    assert contains(stored, fragment, "html")
+    assert verify(stored, "html", checks_for_insert(fragment, "html", before="")).verified
+    assert time.perf_counter() - started < 1

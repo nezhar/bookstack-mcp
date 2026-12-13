@@ -216,3 +216,33 @@ async def test_ambiguous_anchor_is_refused_with_three_contexts(
     assert all(f"{n}. " in message for n in (1, 2, 3))
     assert "4. " not in message
     assert read_page(admin_client, page["id"])["markdown"] == markdown
+
+
+async def test_whitespace_and_entity_edits_of_html_are_stored_and_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(
+        admin_client,
+        sandbox_book,
+        html="<pre>def f():\n  return 1</pre><p>10&nbsp;EUR, use &lt;b&gt;bold&lt;/b&gt;.</p>",
+    )
+    before = read_page(admin_client, page["id"])
+    assert "10&nbsp;EUR" in before["raw_html"]
+
+    result = await edit(
+        server,
+        page_id=page["id"],
+        edits=[
+            {"old_string": "\n  return", "new_string": "\n    return"},
+            {"old_string": "10&nbsp;EUR", "new_string": "10 EUR"},
+            {"old_string": "&lt;b&gt;bold&lt;/b&gt;", "new_string": "<b>bold</b>"},
+        ],
+        expected_updated_at=before["updated_at"],
+    )
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["raw_html"]
+    assert "def f():\n    return 1" in stored
+    assert "10 EUR" in stored
+    assert "use <b>bold</b>." in stored

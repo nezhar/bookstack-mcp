@@ -1,6 +1,8 @@
+import time
+
 import pytest
 
-from bookstack_mcp.editing.errors import SectionAmbiguous, SectionNotFound
+from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import Heading, build_outline, find_section
 
 MD = """\
@@ -69,6 +71,17 @@ def test_fence_with_trailing_text_does_not_close() -> None:
     assert [h.text for h in build_outline(text, "markdown")] == ["Out"]
 
 
+def test_backtick_in_a_backtick_fences_info_string_opens_no_fence() -> None:
+    # CommonMark: "```a`b" is a paragraph with a code span, not a fence.
+    text = "```a`b\n# H\n~~~a`b\n# Code\n~~~\n# After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["H", "After"]
+
+
+def test_no_break_space_after_a_closing_fence_does_not_close_it() -> None:
+    text = "```\ncode\n```\u00a0\n# Inside\n```\n# After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["After"]
+
+
 def test_markdown_headings_inside_comment_blocks_are_ignored() -> None:
     text = "<!--\n## Setup\n-->\n## Setup\nBody\n<!-- # one line -->\n# End\n"
     outline = build_outline(text, "markdown")
@@ -121,13 +134,44 @@ def test_heading_after_the_blank_line_ending_an_html_block_counts() -> None:
         '## Install\n1. Click Save\n<img src="a.png" alt="">\n# Next\n',
         "- item\n<br>\n# Next\n",
         "> Note\n<img>\n# Next\n",
-        "<custom-box>\n# Next\n",
+        "| a |\n| - |\n<img>\n# Next\n",
         "<x a\u00e4>\n# Next\n",
         "<\u017fcript>\n# Next\n",
     ],
 )
 def test_a_lone_tag_line_hides_no_heading(text: str) -> None:
     assert build_outline(text, "markdown")[-1].text == "Next"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<img src="a.png">\n<pre>\n$ make\n\n# Install\n</pre>\n',
+        "<custom-box>\n# Hidden\n\n# Install\n",
+        '<a href="x">\n# Hidden\n\n# Install\n',
+        "</span>\ntext\n---\n\n# Install\n",
+        "</pre>\n# Hidden\n\n# Install\n",
+    ],
+)
+def test_a_lone_tag_opens_an_html_block_up_to_the_next_blank_line(text: str) -> None:
+    # CommonMark's seventh kind of HTML block, when no paragraph is open.
+    assert [h.text for h in build_outline(text, "markdown")] == ["Install"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("  <!--\n<div>old</div>\n  -->\n## Next\n", ["Next"]),
+        ("  <!--\n# Old\n-->\n# New\n", ["New"]),
+        ("   <pre>\n# Code\n</pre>\n# New\n", ["New"]),
+        ("  </div>\ntext\n---\n\n# New\n", ["New"]),
+        ("    <!--\n# Shown\n", ["Shown"]),  # indented code, not HTML
+    ],
+)
+def test_html_block_indented_up_to_three_spaces_at_the_top_level(
+    text: str, expected: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
 
 
 @pytest.mark.parametrize(
@@ -161,6 +205,12 @@ def test_markdown_heading_forms() -> None:
         (1, "C#"),
         (1, "A & B"),
     ]
+
+
+def test_a_bare_carriage_return_ends_a_markdown_line() -> None:
+    assert [h.text for h in build_outline("<div>\r\r\n# H\n", "markdown")] == ["H"]
+    outline = build_outline("# A\r# B\rtext\r", "markdown")
+    assert [(h.text, h.offset, h.length) for h in outline] == [("A", 0, 4), ("B", 4, 9)]
 
 
 def test_only_newlines_end_markdown_lines() -> None:
@@ -222,6 +272,22 @@ def test_mismatched_html_heading_tags_are_skipped() -> None:
     assert build_outline("<h1>bad</h2><p>x</p>", "html") == []
 
 
+@pytest.mark.parametrize(
+    ("field", "heading"), [("markdown", "## H{}\n"), ("html", "<h2>H{}</h2>\n")]
+)
+def test_outline_of_many_headings_is_built_in_linear_time(field: str, heading: str) -> None:
+    text = "# Top\n" if field == "markdown" else "<h1>Top</h1>\n"
+    text += "".join(heading.format(i) for i in range(100_000))
+    started = time.perf_counter()
+    outline = build_outline(text, field)  # type: ignore[arg-type]
+    elapsed = time.perf_counter() - started
+    assert len(outline) == 100_001
+    assert outline[0].section_length == len(text)
+    assert outline[-1].section_length == len(heading.format(99_999))
+    # Scanning the later headings for every heading took about 15 s here.
+    assert elapsed < 3
+
+
 def test_empty_text() -> None:
     assert build_outline("", "markdown") == []
     assert build_outline("", "html") == []
@@ -246,8 +312,18 @@ def test_find_section_unique_substring() -> None:
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")
-    assert err.value.candidates == ["Install on Linux", "Install on macOS"]
-    assert "Install on macOS" in str(err.value)
+    assert err.value.candidates == ["Install > Install on Linux", "Install > Install on macOS"]
+    assert "Install > Install on macOS" in str(err.value)
+
+
+def test_ambiguous_partial_name_lists_paths_that_tell_repeated_headings_apart() -> None:
+    outline = build_outline(API, "markdown")
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "exam")
+    assert err.value.candidates == ["API > GET /books > Example", "API > POST /books > Example"]
+    # Each listed path finds its heading.
+    found = [find_section(outline, path) for path in err.value.candidates]
+    assert [API[h.offset :].split("\n")[1] for h in found] == ["get", "post"]
 
 
 def test_find_section_not_found_lists_headings() -> None:
@@ -261,6 +337,12 @@ def test_find_section_not_found_lists_headings() -> None:
         "Usage notes",
     ]
     assert "'Usage notes'" in str(err.value)
+
+
+@pytest.mark.parametrize("name", ["", " ", " \t\n"])
+def test_find_section_refuses_a_blank_name(name: str) -> None:
+    with pytest.raises(InvalidArgument):
+        find_section(_outline(), name)
 
 
 def test_find_section_on_page_without_headings() -> None:
@@ -284,6 +366,109 @@ def test_setext_headings_are_found_with_their_offsets() -> None:
     assert text[outline[1].offset :].startswith("Second\n---")
     assert outline[0].section_length == len(text) - outline[0].offset
     assert find_section(outline, "second") is outline[1]
+
+
+def test_heading_length_covers_the_heading_itself() -> None:
+    def headings(text: str, field: str) -> list[str]:
+        outline = build_outline(text, field)  # type: ignore[arg-type]
+        return [text[h.offset : h.offset + h.heading_length] for h in outline]
+
+    text = "# Title #\nLine one\nLine two\n---\n- # In item\nbody\n"
+    assert headings(text, "markdown") == ["# Title #", "Line one\nLine two\n---", "- # In item"]
+    html = '<h1 id="a">A</h1><p>x</p><h2>B <!-- </h2> --></h2 >\n'
+    assert headings(html, "html") == ['<h1 id="a">A</h1>', "<h2>B <!-- </h2> --></h2 >"]
+
+
+def test_setext_heading_takes_every_line_of_its_paragraph() -> None:
+    text = "Intro\n\nLine one\nLine two\n---\nbody\n"
+    [heading] = build_outline(text, "markdown")
+    assert (heading.level, heading.text) == (2, "Line one Line two")
+    assert text[heading.offset :].startswith("Line one\nLine two\n---")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- item\ncontinued\n---\n",  # a lazy continuation of the list item
+        "> quote\ncontinued\n---\n",
+        "| h | i |\n|---|---|\na | b\n---\n",  # a table row without pipes at its ends
+        "| h | i |\n|---|---|\nlazy row\n===\n",
+        "  </div>\ntext\n---\n",  # an HTML block, indented
+        "</span>\ntext\n---\n",
+        "- item\n\n  Title\n---\n",  # the underline is outside the item
+    ],
+)
+def test_underline_after_a_line_outside_a_paragraph_makes_no_heading(text: str) -> None:
+    assert build_outline(text, "markdown") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("- item one\n  ---\n", [(2, "item one")]),
+        ("- item one\n  more\n  ===\n", [(1, "item one more")]),
+        ("1. a\n   - b\n     c\n     ---\n", [(2, "b c")]),
+        ("- # In a list\n- ## Second\n", [(1, "In a list"), (2, "Second")]),
+        ("| a | b |\n---\n", [(2, "| a | b |")]),
+        ("text\n2. item\n---\n", [(2, "text 2. item")]),
+        ("text\n    indented\n===\n", [(1, "text indented")]),
+    ],
+)
+def test_setext_and_atx_headings_as_commonmark_reads_them(
+    text: str, expected: list[tuple[int, str]]
+) -> None:
+    assert [(h.level, h.text) for h in build_outline(text, "markdown")] == expected
+
+
+def test_setext_heading_inside_a_list_item_starts_at_the_items_line() -> None:
+    text = "Intro\n\n- item one\n  ---\n"
+    [heading] = build_outline(text, "markdown")
+    assert heading.offset == text.index("- item one")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("-\n\n  ```\n# Hidden\n", []),  # the empty item ends at the blank line
+        ("-\n  # In the item\n", ["In the item"]),
+        ("-     code\n# After\n", ["After"]),
+        ("-\tlist x\n\t# Tabbed\n", ["Tabbed"]),
+        ("- a\n  ```\n \n  # code\n  ```\n# After\n", ["After"]),
+    ],
+)
+def test_list_item_content_columns(text: str, expected: list[str]) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
+
+
+def test_table_header_ends_a_paragraph_and_hides_its_rows() -> None:
+    text = "intro\nName | Value\n--- | ---\nx | y\n===\n# Next\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["Next"]
+
+
+def test_table_before_an_html_block_follows_bookstack() -> None:
+    # BookStack renders markdown with league/commonmark: the HTML block wins over the table
+    # (markdown-it reads a table), so "# Next" stays inside the block.
+    text = "<p>Name</p> | Value\n---|---\nx | y\n# Next\n"
+    assert build_outline(text, "markdown") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # BookStack's league/commonmark continues a table on any line with a pipe.
+        ("x | y\n--- | ---\na | b\n# B | C\n", []),
+        ("x | y\n--- | ---\na | b\n# B\n", ["B"]),
+    ],
+)
+def test_heading_line_after_a_table_is_a_row_when_it_has_a_pipe(
+    text: str, expected: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
+
+
+def test_fence_inside_a_list_item_ends_with_the_item() -> None:
+    text = "- a\n  ```\n  # code\n# After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["After"]
 
 
 def test_setext_underline_inside_code_fence_is_ignored() -> None:

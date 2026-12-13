@@ -27,22 +27,38 @@ import re
 from typing import Literal
 
 from bookstack_mcp.editing.errors import InvalidArgument
-from bookstack_mcp.editing.outline import (
-    Heading,
-    build_outline,
-    find_section,
-    mask_html_comments,
-)
+from bookstack_mcp.editing.outline import Heading, build_outline, find_section
 from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
 
-_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>|<!--")
-# An ATX heading line; any other heading in the outline is a setext one, underlined below.
-_MD_ATX = re.compile(r" {0,3}#")
+_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
 _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
-_STARTS_BLANK = re.compile(r"[ \t]*\r?\n[ \t]*\r?\n")
-_LINE_BREAK = re.compile(r"^\r?\n")
+_STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
+_LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+# A line break followed by a line with something on it.
+_BEFORE_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)(?=[^\r\n])")
+# An HTML start tag; quoted attribute values may hold '>'.
+_HTML_START_TAG = re.compile(r"""<([A-Za-z][A-Za-z0-9-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>""")
+_HTML_VOID = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 
 
 def insert(
@@ -75,7 +91,7 @@ def insert(
                 'section is only used with position "section_end" or "after_heading".'
             )
     elif position in ("section_end", "after_heading"):
-        if not section:
+        if section is None or not section.strip():
             raise InvalidArgument(f'position "{position}" needs a section name.')
     else:
         raise InvalidArgument(
@@ -85,31 +101,56 @@ def insert(
         separator = "\n\n" if field == "markdown" else "\n"
     content = prepare_content(content, field)
 
+    tail = ""
+    indent = 0
     if section is None:
         at = _back_over_space(text, 0, len(text))
     else:
-        heading = find_section(build_outline(text, field), section)
-        heading_end = _heading_end(text, heading, field)
+        outline = build_outline(text, field)
+        heading = find_section(outline, section)
+        # Past the heading: its line, its setext underline, or its closing </hN>.
+        heading_end = heading.offset + heading.heading_length
+        section_end = heading.offset + heading.section_length
         if position == "after_heading":
             at = heading_end
         else:
-            at = _back_over_space(text, heading_end, heading.offset + heading.section_length)
+            at = _back_over_space(text, heading_end, section_end)
+            following = next((h for h in outline if h.offset == section_end), None)
+            if field == "html" and following is not None:
+                at = _back_over_start_tags(text, heading_end, at)
+            elif following is not None and _is_setext_without_blank_line(text, at, following):
+                # Content right above a setext heading's text would become part of it.
+                tail = "\n"
+        # Inside list items, the content goes into the innermost one still open where it
+        # lands: the heading's own, or one around it when the section runs on past it.
+        indent = next(
+            (column for column, end in reversed(heading.list_items) if end is None or end > at),
+            0,
+        )
     before, after = text[:at], text[at:]
-    tail = ""
     if position == "after_heading" and after.strip() and not _STARTS_BLANK.match(after):
         # Keep the content its own block: without a blank line after it, markdown
         # would merge it into the paragraph below. The separator replaces the
         # heading's own line break.
         tail = separator
         after = _LINE_BREAK.sub("", after, count=1)
-    return before + (separator if before else "") + content + tail + after
+    inserted = (separator if before else "") + content
+    if indent:
+        inserted = _BEFORE_LINE.sub(lambda m: m.group(0) + " " * indent, inserted)
+    return before + inserted + tail + after
 
 
 def prepare_content(content: str, field: SourceField) -> str:
     """Return the content as it will be inserted: plain text on an HTML page becomes ``<p>``."""
-    if field == "html" and not _HTML_TAG.search(content):
+    if field == "html" and not _holds_html(content):
         return plain_text_to_html(content)
     return content
+
+
+def _holds_html(content: str) -> bool:
+    """Whether ``content`` holds a tag or a comment. A tag ends at a `>`, so the search
+    stops at the last one: past it, every `<` would be tried to the end of the content."""
+    return "<!--" in content or _HTML_TAG.search(content, 0, content.rfind(">") + 1) is not None
 
 
 def plain_text_to_html(content: str) -> str:
@@ -122,30 +163,25 @@ def plain_text_to_html(content: str) -> str:
     )
 
 
-def _heading_end(text: str, heading: Heading, field: SourceField) -> int:
-    """Offset just past the heading: end of its last line (before the newline), or ``</hN>``.
+def _is_setext_without_blank_line(text: str, at: int, heading: Heading) -> bool:
+    """Whether ``heading`` is a setext one (its lines hold a line break) and no blank line
+    separates ``at`` from it."""
+    end = heading.offset + heading.heading_length
+    return bool(_NEWLINE.search(text, heading.offset, end)) and not _STARTS_BLANK.match(text, at)
 
-    A setext heading's last line is its underline, the line after its text.
+
+def _back_over_start_tags(text: str, start: int, end: int) -> int:
+    """Step back from ``end`` over the start tags (and whitespace) that open the next section.
+
+    ``<div><h2>B</h2>`` wraps section B: content for the section before it goes before the
+    ``<div>``, not inside it. Void elements such as ``<hr>`` wrap nothing and stay before.
     """
-    if field == "markdown":
-        end = _line_end(text, heading.offset)
-        if not _MD_ATX.match(text, heading.offset) and end < len(text):
-            end = _line_end(text, text.index("\n", end) + 1)
-        return end
-    # Search past comments, as the outline did: a "</hN>" inside one is not the end.
-    closing = re.compile(rf"</h{heading.level}\s*>", re.IGNORECASE).search(
-        mask_html_comments(text), heading.offset
-    )
-    # The outline only lists headings whose closing tag exists.
-    assert closing is not None  # noqa: S101
-    return closing.end()
-
-
-def _line_end(text: str, start: int) -> int:
-    """End of the line holding ``start``, before its ``\\n`` or ``\\r\\n``."""
-    newline = text.find("\n", start)
-    end = len(text) if newline == -1 else newline
-    return end - 1 if end > start and text[end - 1] == "\r" else end
+    while True:
+        lt = text.rfind("<", start, end)
+        tag = _HTML_START_TAG.fullmatch(text, lt, end) if lt != -1 else None
+        if tag is None or tag.group(1).lower() in _HTML_VOID or text[end - 2 : end] == "/>":
+            return end
+        end = _back_over_space(text, start, lt)
 
 
 def _back_over_space(text: str, start: int, end: int) -> int:

@@ -181,3 +181,97 @@ async def test_format_change_is_refused_without_the_flag(
     stored = read_page(admin_client, page["id"])
     assert stored["markdown"] == ""
     assert "HTML text, longer." in stored["raw_html"]
+
+
+async def test_links_to_headings_whose_ids_bookstack_escapes_are_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html="<p>Old text.</p>")
+    html = (
+        '<p>See <a href="#setup">step 1</a> and <a href="#cafe">the café</a>.</p>\n'
+        '<h2 id="setup">Step 1: Setup</h2>\n<h2 id="cafe">Café</h2>'
+    )
+
+    result = await update(server, page_id=page["id"], html=html)
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["raw_html"]
+    assert 'href="#bkmrk-step-1%3A-setup"' in stored
+    assert 'href="#bkmrk-caf%C3%A9"' in stored
+
+
+# A 1x1 PNG.
+PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kg"
+    "AAAABJRU5ErkJggg=="
+)
+
+
+async def test_html_replacement_with_its_own_ids_and_links_is_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html="<p>Old text.</p>")
+    html = (
+        '<h2 id="intro">Intro</h2>\n'
+        '<p>Read the <a href="#usage">usage</a> first.</p>\n'
+        '<h2 id="usage">Usage</h2>\n'
+        "<pre>run  --fast\n    --quiet</pre>"
+    )
+
+    result = await update(server, page_id=page["id"], html=html)
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])["raw_html"]
+    assert 'id="usage"' not in stored
+    assert 'href="#bkmrk-usage"' in stored
+    assert "run  --fast\n    --quiet" in stored
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+async def test_replacement_with_an_embedded_image_is_verified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, field: str
+) -> None:
+    page = create_page(admin_client, sandbox_book, **{field: "Old text."})
+    image = f"data:image/png;base64,{PNG}"
+    content = (
+        f"# Logo\n\n![dot]({image})\n\nDone."
+        if field == "markdown"
+        else f'<h1>Logo</h1>\n<p><img src="{image}" alt="dot"></p>\n<p>Done.</p>'
+    )
+
+    result = await update(server, page_id=page["id"], **{field: content})
+
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    source = stored["markdown"] if field == "markdown" else stored["raw_html"]
+    assert "data:image" not in source
+    assert "/uploads/images/gallery/" in source
+
+
+@pytest.mark.parametrize(
+    ("field", "content"),
+    [
+        # Not an image: BookStack sniffs the data before it uploads it.
+        ("markdown", "# Logo\n\n![dot](data:image/png;base64,aGVsbG8gd29ybGQ=)\n\nDone."),
+        # SVG is not a type BookStack uploads.
+        ("html", '<h1>Logo</h1>\n<p><img src="data:image/svg+xml;base64,PHN2Zy8+" alt="d"></p>'),
+    ],
+)
+async def test_embedded_image_bookstack_drops_is_reported_unverified(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, field: str, content: str
+) -> None:
+    page = create_page(admin_client, sandbox_book, **{field: "Old text."})
+
+    result = await update(server, page_id=page["id"], **{field: content})
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is False
+    assert any("dropped 1 embedded image" in note for note in data["notes"])
+    stored = read_page(admin_client, page["id"])
+    source = stored["markdown"] if field == "markdown" else stored["raw_html"]
+    assert "data:image" not in source
+    assert "![dot]()" in source if field == "markdown" else 'src=""' in source

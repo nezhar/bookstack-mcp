@@ -91,12 +91,15 @@ class AnchorAmbiguous(EditingError, LookupError):
 class ShrinkRefused(EditingError):
     """The edited text is less than half the size of the original."""
 
-    def __init__(self, chars_before: int, chars_after: int) -> None:
+    def __init__(self, chars_before: int, chars_after: int, *, text_only: bool = False) -> None:
         self.chars_before = chars_before
         self.chars_after = chars_after
+        what = "the page's text" if text_only else "the page"
+        counted = " (counted without markup, as the format changes)" if text_only else ""
         super().__init__(
-            f"Refusing to write: the page would shrink from {chars_before} to {chars_after} "
-            "characters, less than half its size. Set allow_shrink if this is intended."
+            f"Refusing to write: {what} would shrink from {chars_before} to {chars_after} "
+            f"characters{counted}, less than half its size. Set allow_shrink if this is "
+            "intended."
         )
 
 

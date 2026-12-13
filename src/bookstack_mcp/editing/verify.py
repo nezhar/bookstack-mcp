@@ -29,11 +29,11 @@ the markup itself, with BookStack's rewrites undone on both sides.
 """
 
 import dataclasses
-import html
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from bookstack_mcp.editing._markup import compare_pages, markup, same_page, uploaded_image
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
 from bookstack_mcp.editing.replace import EditLike
@@ -41,11 +41,13 @@ from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
 _TAG = re.compile(r"<[A-Za-z/!][^>]*>")
-# What BookStack changes when it saves HTML: ids on top-level elements, `/>` endings and
-# single-quoted attributes.
-_BOOKSTACK_ID = re.compile(r'\s+id="bkmrk-[^"]*"')
-_SELF_CLOSING = re.compile(r"\s*/>")
-_SINGLE_QUOTED = re.compile(r"=\s*'([^']*)'")
+# BookStack finds embedded images in markdown with `!\[.*?]\(.*?(data:image\/.{1,6};base64,)`
+# (PageContent::extractBase64ImagesFromMarkdown); the data URI runs on to the next `)`,
+# space, line feed or `"`. That pattern backtracks heavily, so it is followed step by step.
+_MD_DATA_URI = re.compile(r"data:image/.{1,6};base64,")
+_MD_DATA_URI_END = re.compile(r'[) \n"]')
+_MD_URL = re.compile(r'[^\s)"]*')
+_MARKER = "\x00"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +67,14 @@ class Removed:
 
 @dataclass(frozen=True, slots=True)
 class Added:
-    """A fragment that must occur at least ``at_least`` times in the stored text."""
+    """A fragment that must occur at least ``at_least`` times in the stored text.
+
+    With ``exact`` the raw text is searched as it is (for whitespace-only markdown changes).
+    """
 
     fragment: str
     at_least: int
+    exact: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +88,8 @@ class Checks:
     identical to it means the write did not land, whatever the fragments say.
 
     ``must_equal`` is for a full replacement: the stored text must be that text, allowing
-    for BookStack's rewrites (whitespace, and for HTML ids, ``/>`` endings and quoting).
+    for BookStack's rewrites (trimmed ends and uploaded embedded images, and for HTML ids,
+    in-page links, quoting and character references).
     """
 
     must_contain: list[str]
@@ -94,10 +101,15 @@ class Checks:
 
 @dataclass(frozen=True, slots=True)
 class Verification:
-    """``verified`` is true when every check passed; ``unverified_count`` counts failures."""
+    """``verified`` is true when every check passed; ``unverified_count`` counts failures.
+
+    ``dropped_images`` counts embedded ``data:image`` images of a full replacement that
+    BookStack stored without a source, because it could not upload them.
+    """
 
     verified: bool
     unverified_count: int
+    dropped_images: int = 0
 
 
 def normalise(text: str, field: SourceField) -> str:
@@ -117,8 +129,8 @@ def contains(haystack: str, fragment: str, field: SourceField) -> bool:
     needle = normalise(fragment, field)
     if field != "html":
         return (needle or _collapse(fragment)) in _collapse(haystack)
-    in_markup = _markup(fragment) in _markup(haystack)
-    if not needle or _TAG.search(fragment):
+    in_markup = markup(fragment) in markup(haystack)
+    if not needle or _has_tag(fragment):
         return in_markup
     return needle in normalise(haystack, field) or in_markup
 
@@ -140,13 +152,16 @@ def checks_for_edits(
     a link's ``href`` or ``<b>`` to ``<em>``) or not visible in ``before``'s normalised
     text (an attribute): those are counted on the raw text, which still shows whether
     the write stuck. A markdown edit that changes only whitespace (nesting a list item,
-    a blank line before a table) is counted exactly.
+    a blank line before a table) is counted exactly, old and new text alike.
 
     When the edits change the page, the stored text must also differ from ``before``,
-    so a write that was ignored never passes, even when every fragment check would.
+    so a write that was ignored never passes, even when every fragment check would. For
+    HTML only BookStack's own rewrites do not count as a change: whitespace, character
+    references that stand for other characters, and escaped versus real tags do.
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_not_contain: list[Removed] = []
+    must_grow: list[Added] = []
     for e in edits:
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
@@ -167,8 +182,15 @@ def checks_for_edits(
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
             must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
-    changed = after != before if field == "markdown" else _markup(after) != _markup(before)
-    return Checks(must_contain, must_not_contain, must_change=before if changed else None)
+        if exact:
+            # BookStack trims the ends of what it stores.
+            wanted = _overlapping(after.strip(), e.new_string)
+            if wanted > _overlapping(before, e.new_string):
+                must_grow.append(Added(e.new_string, wanted, exact=True))
+    changed = after != before if field == "markdown" else not same_page(after, before)
+    return Checks(
+        must_contain, must_not_contain, must_grow, must_change=before if changed else None
+    )
 
 
 def checks_for_insert(content: str, field: SourceField, before: str | None = None) -> Checks:
@@ -187,12 +209,14 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     """Run ``checks`` against the source read back after the write. Never raises."""
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
-    short = sum(1 for a in checks.must_grow if _occurrences(stored, a.fragment, field) < a.at_least)
-    differs = checks.must_equal is not None and not _equal(stored, checks.must_equal, field)
-    failures = missing + present + short + int(differs)
+    short = sum(1 for a in checks.must_grow if _grown(stored, a, field) < a.at_least)
+    equal, dropped = (
+        (True, 0) if checks.must_equal is None else _equal(stored, checks.must_equal, field)
+    )
+    failures = missing + present + short + int(not equal)
     if failures == 0 and stored == checks.must_change:
         failures = 1  # every other check passed, but the page is as it was
-    return Verification(failures == 0, failures)
+    return Verification(failures == 0, failures, dropped)
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
@@ -205,16 +229,30 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
     if not needle:  # whitespace only: count it exactly
         return text.count(removed.fragment)
     if field == "html":
-        return _markup(text).count(_markup(removed.fragment))
+        return markup(text).count(markup(removed.fragment))
     return _collapse(text).count(needle)
+
+
+def _grown(text: str, added: Added, field: SourceField) -> int:
+    if added.exact:
+        return _overlapping(text, added.fragment)
+    return _occurrences(text, added.fragment, field)
 
 
 def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
-    if field == "html" and (_TAG.search(fragment) or not normalise(fragment, field)):
-        haystack, needle = _markup(text), _markup(fragment)
-    else:
-        haystack, needle = normalise(text, field), normalise(fragment, field)
+    if field == "html" and (_has_tag(fragment) or not normalise(fragment, field)):
+        return _overlapping(markup(text), markup(fragment))
+    return _overlapping(normalise(text, field), normalise(fragment, field))
+
+
+def _has_tag(fragment: str) -> bool:
+    """Whether ``fragment`` holds a tag. A tag ends at a `>`, so the search stops at the
+    last one: past it, every `<` would be tried to the end of the text."""
+    return _TAG.search(fragment, 0, fragment.rfind(">") + 1) is not None
+
+
+def _overlapping(haystack: str, needle: str) -> int:
     if not needle:
         return 0
     count, at = 0, haystack.find(needle)
@@ -223,25 +261,75 @@ def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     return count
 
 
-def _equal(stored: str, sent: str, field: SourceField) -> bool:
-    """Whether the stored text is the text sent, allowing for BookStack's save-time changes.
+def _equal(stored: str, sent: str, field: SourceField) -> tuple[bool, int]:
+    """Whether the stored text is the text sent, allowing for BookStack's save-time changes,
+    and how many embedded images BookStack dropped.
 
     BookStack trims leading and trailing whitespace from every request field (Laravel's
-    TrimStrings) and keeps markdown otherwise as sent, so markdown is compared exactly inside:
-    indentation, blank lines and hard line breaks carry meaning there.
+    TrimStrings) and replaces embedded ``data:image`` URIs with the URL of the uploaded image,
+    or with nothing when it cannot upload it. It keeps markdown otherwise as sent, so markdown
+    is compared exactly inside: indentation, blank lines and hard line breaks carry meaning.
     """
     if field == "html":
-        return _markup(stored) == _markup(sent)
-    return stored.strip() == sent.strip()
+        return compare_pages(stored, sent)
+    stored, sent = stored.strip(), sent.strip()
+    pieces = _around_embedded_images(sent)
+    if not stored.startswith(pieces[0]):
+        return False, 0
+    same, dropped, at = True, 0, len(pieces[0])
+    for piece in pieces[1:]:
+        # The piece after a data URI starts where BookStack stopped reading it, so the URL
+        # it put in its place ends there too.
+        url = _MD_URL.match(stored, at)
+        end = url.end() if url else at
+        dropped += end == at
+        same = same and uploaded_image(stored[at:end])
+        if not stored.startswith(piece, end):
+            return False, dropped
+        at = end + len(piece)
+    return same and at == len(stored), dropped
+
+
+def _around_embedded_images(markdown: str) -> list[str]:
+    """Split ``markdown`` around the data URIs of its embedded images, as BookStack finds them."""
+    uris = _embedded_image_uris(markdown)
+    if not uris or _MARKER in markdown:
+        return [markdown]
+    # BookStack replaces every occurrence of each data URI, wherever it is, one after another.
+    for uri in uris:
+        markdown = markdown.replace(uri, _MARKER)
+    return markdown.split(_MARKER)
+
+
+def _embedded_image_uris(markdown: str) -> list[str]:
+    """The data URIs BookStack's pattern finds, in order, in linear time.
+
+    A match starts at a ``![``, takes the first ``](`` after it on the same line, then the
+    first data URI start after that on the line. When a ``![`` has none, no later one on its
+    line has either, so the search goes on at the next line.
+    """
+    uris: list[str] = []
+    if "data:image/" not in markdown:
+        return uris
+    at = 0
+    while (start := markdown.find("![", at)) != -1:
+        line_end = markdown.find("\n", start)
+        line_end = len(markdown) if line_end == -1 else line_end
+        close = markdown.find("](", start + 2, line_end)
+        found = None
+        if close != -1:
+            candidate = markdown.find("data:image/", close + 2, line_end)
+            while candidate != -1 and found is None:
+                found = _MD_DATA_URI.match(markdown, candidate)
+                candidate = markdown.find("data:image/", candidate + 1, line_end)
+        if found is None:
+            at = line_end + 1
+            continue
+        end = _MD_DATA_URI_END.search(markdown, found.end())
+        uris.append(markdown[found.start() : len(markdown) if end is None else end.start()])
+        at = found.end()
+    return uris
 
 
 def _collapse(text: str) -> str:
     return _SPACE.sub(" ", text).strip()
-
-
-def _markup(text: str) -> str:
-    """HTML with BookStack's save-time rewrites undone, entities decoded, whitespace collapsed."""
-    text = _BOOKSTACK_ID.sub("", text)
-    text = _SELF_CLOSING.sub(">", text)
-    text = _SINGLE_QUOTED.sub(r'="\1"', text)
-    return _collapse(html.unescape(text))

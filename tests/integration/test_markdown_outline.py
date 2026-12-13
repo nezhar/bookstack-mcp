@@ -1,0 +1,63 @@
+"""The markdown outline against the headings BookStack renders from the same markdown."""
+
+from __future__ import annotations
+
+import html
+import re
+
+import httpx2
+import pytest
+
+from bookstack_mcp.editing.outline import build_outline
+
+from .conftest import _expect, api
+
+pytestmark = pytest.mark.integration
+
+_HEADING = re.compile(r"<h([1-6])\b[^>]*>(.*?)</h\1>", re.DOTALL)
+_TAG = re.compile(r"<[^>]*>")
+
+
+def rendered_headings(
+    admin_client: httpx2.Client, book_id: int, markdown: str
+) -> list[tuple[int, str]]:
+    body = {"book_id": book_id, "name": "Outline", "markdown": markdown}
+    page = _expect(api(admin_client, "POST", "/pages", json=body), 200)
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)
+    return [
+        (int(level), " ".join(html.unescape(_TAG.sub("", text)).split()))
+        for level, text in _HEADING.findall(stored["html"])
+    ]
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        # No setext heading after a lazy list continuation, a table row or an HTML block.
+        "- item\nlazy line\n---\n# After",
+        "| a | b |\n| - | - |\n| 1 | 2 |\n---\n# After",
+        "<div>\nText\n</div>\n---\n\n# After",
+        # A setext heading takes every line of its paragraph, whatever they start with.
+        "Line one\nLine two\n---",
+        "#1 priority\n---",
+        # HTML blocks indented by up to three spaces, and after a lone tag line.
+        "  <!--\n<div>old</div>\n  -->\n## Next",
+        "  <!--\n# Old\n-->\n# New",
+        '<img src="a.png">\n<pre>\n$ make\n\n# Install\n</pre>',
+        # A bare carriage return ends a line.
+        "<div>\r\r\n# H",
+        # An HTML block starts before a table can: `# Next` stays inside it.
+        "<p>Name</p> | Value\n---|---\nx | y\n# Next",
+        # A table takes every following line with a pipe, a heading line included.
+        "x | y\n--- | ---\na | b\n# B | C",
+        "x | y\n--- | ---\na | b\n# B",
+        # Not a fence (backtick in the info string); not a closing fence (no-break space).
+        "```a`b\n# Heading\n```",
+        "```\ncode\n```\u00a0\n# Inside\n```\n# After",
+    ],
+)
+def test_outline_lists_the_headings_bookstack_renders(
+    admin_client: httpx2.Client, sandbox_book: int, markdown: str
+) -> None:
+    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown")]
+    assert outline == rendered_headings(admin_client, sandbox_book, markdown)

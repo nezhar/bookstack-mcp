@@ -1,0 +1,211 @@
+"""HTML compared the way BookStack stores it."""
+
+import time
+
+import pytest
+
+from bookstack_mcp.editing._markup import markup, same_page
+from bookstack_mcp.editing.verify import Checks, verify
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("<P CLASS='a'  ID=\"bkmrk-x\">Hi</P>", '<p class="a">Hi</p>'),
+        ('<p id="intro">Hi</p>', '<p id="intro">Hi</p>'),
+        ("<br/>\n\n<hr />", "<br> <hr>"),
+        ("a &lt; b &amp;&amp; c &gt; d", "a &lt; b &amp;&amp; c > d"),
+        ("a < b & c", "a &lt; b &amp; c"),
+        ("&#60;b&#x3e; &copy; &foo; &copy 2026", "&lt;b> © &amp;foo; &amp;copy 2026"),
+        ('<input type=checkbox checked="checked">', '<input type="checkbox" checked="">'),
+        ('<a href=" a b" name="x y">l</a>', '<a href="a%20b" name="x%20y">l</a>'),
+        ('<p class="a" class="b">x</p>', '<p class="a">x</p>'),
+        ('<p title="a > b &quot;c&quot;">x</p>', '<p title="a > b &quot;c&quot;">x</p>'),
+        ("<!-- a  <b> --><!DOCTYPE html>", "<!-- a <b> --><!DOCTYPE html>"),
+        ("<script>if (a<b && c) {}</script>", "<script>if (a<b && c) {}</script>"),
+        ("<style>p > a { }", "<style>p > a { }"),
+        ('class="a">Hi & bye', 'class="a">Hi &amp; bye'),
+        ("Hi <a href='x' title=", 'Hi <a href="x" title='),
+    ],
+)
+def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> None:
+    assert markup(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a">a</p>\n<p id="bkmrk-b">b</p>', "<p>a</p>\n<p>b</p>"),
+        ('<p id="bkmrk-a">a</p>', "\n\n<p>a</p>\r\n"),
+        ('<pre id="bkmrk-a">a\nb</pre>', "<pre>a\r\nb</pre>"),
+        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br/>y</p>"),
+        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br></br>y</p>"),
+        ('<div id="bkmrk-"></div>', "<div/>"),
+        ('<p id="bkmrk-a">a&nbsp;b</p>', "<p>a\xa0b</p>"),
+        ('<p id="bkmrk-1">1 &lt; 2</p>', "<p>1 < 2</p>"),
+        ('<script id="bkmrk-">a<b</script>', "<script>a<b</script>"),
+        ('<p id="bkmrk-x">x</p><!-- note -->', "<p>x</p><!-- note -->"),
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-to-a"><a href="#bkmrk-a">to A</a></p>',
+            '<h2 id="a">A</h2><p><a href="#a">to A</a></p>',
+        ),
+        (
+            '<p id="bkmrk-x"><a href="#elsewhere">x</a></p>',
+            '<p><a href="#elsewhere">x</a></p>',
+        ),
+        (
+            '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
+            '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
+        ),
+    ],
+)
+def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> None:
+    assert same_page(stored, sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a">a b</p>', "<p>a  b</p>"),
+        ('<p id="bkmrk-a">a b</p>', "<p>a&nbsp;b</p>"),
+        ('<p id="bkmrk-b"><b>b</b></p>', "<p>&lt;b&gt;b&lt;/b&gt;</p>"),
+        ('<p id="bkmrk-a">a</p>', "<p>a</p><p>b</p>"),
+        ('<p id="bkmrk-a" class="x">a</p>', "<p>a</p>"),
+        ('<p id="bkmrk-a">a</p>', "<div>a</div>"),
+        ('<script id="bkmrk-">a&lt;b</script>', "<script>a<b</script>"),
+        # A link directly in the body keeps its old target, which no longer exists.
+        (
+            '<h2 id="bkmrk-a">A</h2><a href="#a">to A</a>',
+            '<h2 id="a">A</h2><a href="#a">to A</a>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2><p><a href="#bkmrk-b">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">x</a></p>',
+        ),
+        ('<p id="bkmrk-"><img src="x.png" alt="b"></p>', '<p><img src="data:x" alt="a"></p>'),
+        ('<p id="bkmrk-"><img src="x.png"></p>', '<p><img src="y.png"></p>'),
+        # BookStack empties the source of an image it could not upload.
+        (
+            '<p id="bkmrk-"><img src="" alt="a"></p>',
+            '<p><img src="data:image/png;base64,AA" alt="a"></p>',
+        ),
+    ],
+)
+def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:
+    assert not same_page(stored, sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-a"><a href="/a%2Fb">x</a></p>', '<p><a href="/a/b">x</a></p>'),
+        (
+            '<p id="bkmrk-a"><a href="https://h/p%3Fq=1">x</a></p>',
+            '<p><a href="https://h/p?q=1">x</a></p>',
+        ),
+        ('<p id="bkmrk-a"><a href="/?q=a%26b">x</a></p>', '<p><a href="/?q=a&amp;b">x</a></p>'),
+        ('<p id="bkmrk-a"><a href="/a%23b">x</a></p>', '<p><a href="/a#b">x</a></p>'),
+    ],
+)
+def test_escaped_url_characters_stay_distinct(stored: str, sent: str) -> None:
+    assert not same_page(stored, sent)
+    assert markup(stored) != markup(sent)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        # libxml2 2.9 escapes all but a few reserved characters, 2.13 and 2.14 only space,
+        # control and non-ASCII characters; 2.15 keeps the leading whitespace.
+        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC%5B1%5D?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-a"><a href=" /a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+    ],
+)
+def test_url_escaping_of_any_libxml2_version_is_undone(stored: str) -> None:
+    sent = '<p><a href=" /a b/ü[1]?x=1&amp;y=%26">x</a></p>'
+    assert same_page(stored, sent)
+    assert markup('<a href="/a b/ü[1]?x=1&amp;y=%26">') in markup(stored)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        (
+            '<p id="bkmrk-see-setup.">See <a href="#bkmrk-step-1%3A-setup">setup</a>.</p>\n'
+            '<h2 id="bkmrk-step-1%3A-setup">Step 1: Setup</h2>',
+            '<p>See <a href="#setup">setup</a>.</p>\n<h2 id="setup">Step 1: Setup</h2>',
+        ),
+        (
+            '<p id="bkmrk-see-caf%C3%A9.">See <a href="#bkmrk-caf%C3%A9">café</a>.</p>\n'
+            '<h2 id="bkmrk-caf%C3%A9">Café</h2>',
+            '<p>See <a href="#café">café</a>.</p>\n<h2 id="café">Café</h2>',
+        ),
+    ],
+)
+def test_links_to_ids_bookstack_escaped_keep_their_target(stored: str, sent: str) -> None:
+    assert same_page(stored, sent)
+
+
+_KEPT = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-x"><a href="{}">x</a></p>'
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        # Only `#` and the id link to an element BookStack keeps: `bkmrk-intro` is a relative
+        # URL, and BookStack does not touch it or `##bkmrk-intro`.
+        ("#bkmrk-intro", "bkmrk-intro"),
+        ("bkmrk-intro", "#bkmrk-intro"),
+        ("#bkmrk-intro", "##bkmrk-intro"),
+        ("##bkmrk-intro", "#bkmrk-intro"),
+    ],
+)
+def test_only_a_fragment_links_to_an_id_bookstack_keeps(stored: str, sent: str) -> None:
+    assert not same_page(_KEPT.format(stored), _KEPT.format(sent))
+    assert not verify(
+        _KEPT.format(stored), "html", Checks([], [], must_equal=_KEPT.format(sent))
+    ).verified
+
+
+@pytest.mark.parametrize("sent", ["#intro", "intro", "##intro"])
+def test_any_link_to_an_id_bookstack_replaces_follows_it(sent: str) -> None:
+    # BookStack points a link at a replaced id whatever `#` come before it (PageContent's
+    # updateLinks trims them all).
+    stored = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-x"><a href="#bkmrk-intro">x</a></p>'
+    assert same_page(stored, f'<h2 id="intro">Intro</h2><p><a href="{sent}">x</a></p>')
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x<b " * 10_000,  # tags that never close
+        "<a" * 10_000,
+        '<a title="' * 10_000,  # quoted values that never close
+        "<!x " * 10_000,  # declarations that never close
+        "<p>" + "<a href='x' " * 10_000,
+    ],
+)
+def test_html_is_tokenized_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    markup(text + "!")
+    same_page(text, text + "!")
+    elapsed = time.perf_counter() - started
+    # Retrying the tag pattern at every `<` took over 20 s per input here.
+    assert elapsed < 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A tag left open at the end is text, from its `<` on.
+        ("<p>a</p><b class='x", "<p>a</p><b class='x"),
+        ('<p>a</p><a title="x <b>y</b>', '<p>a</p><a title="x <b>y</b>'),
+        ("<p>a</p><!DOCTYPE", "<p>a</p><!DOCTYPE"),
+        ("<p>a</p><!-- open", "<p>a</p><!-- open"),
+        # A quote inside an unquoted value or a name is a character, not a quoted value.
+        ("<p title=it's>x</p>", '<p title="it\'s">x</p>'),
+    ],
+)
+def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
+    assert markup(text) == expected
