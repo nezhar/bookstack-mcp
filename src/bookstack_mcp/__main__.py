@@ -150,21 +150,32 @@ async def startup_system(settings: Settings, client: BookStackClient) -> SystemI
             extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
+    usable, warning = usable_system(settings, system)
+    if warning is not None:
+        logger.warning(warning, extra={"version": system.version})
+    return usable
+
+
+def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, str | None]:
+    """The system info to run with, and a warning when BookStack's version needs one.
+
+    A version that is not a version number falls back to the oldest supported version, on
+    the base URL BookStack reported.
+    """
     try:
         version = system.version_tuple
     except ValueError:
-        logger.warning(
+        fallback = fallback_system(settings).model_copy(update={"base_url": system.base_url})
+        return fallback, (
             "BookStack reported a version that is not a version number; assuming "
             f"{OLDEST_SUPPORTED_VERSION}"
         )
-        return fallback_system(settings).model_copy(update={"base_url": system.base_url})
     if version < (26, 5, 0):
-        logger.warning(
+        return system, (
             f"BookStack {system.version} is older than the supported versions "
-            f"({SUPPORTED_VERSIONS}); some tools may fail",
-            extra={"version": system.version},
+            f"({SUPPORTED_VERSIONS}); some tools may fail"
         )
-    return system
+    return system, None
 
 
 async def startup_scope(settings: Settings, client: BookStackClient) -> Scope:
@@ -212,18 +223,19 @@ async def check(settings: Settings) -> int:
 
     async with make_client(settings) as client:
         try:
-            system = await client.system()
+            reported = await client.system()
             await client.list_page("/books", count=1)
         except BookStackError as exc:
             out(f"BookStack URL: {settings.url}")
             out(f"Check failed: {exc.message}")
             out(f"Hint: {exc.hint}")
             return 1
+        system, warning = usable_system(settings, reported)
         scope = Scope.from_settings(settings, client)
         shelves = {status.shelf_id: status for status in await scope.refresh()}
         mcp = build_server(settings, client, system, scope=scope)
         tools = sorted(t.name for t in await mcp.list_tools())
-    out(f"BookStack version: {system.version}")
+    out(f"BookStack version: {reported.version}")
     out(f"BookStack URL: {settings.url}")
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
@@ -233,8 +245,8 @@ async def check(settings: Settings) -> int:
         books = "could not be read" if status.books is None else f"{status.books} book(s)"
         out(f"Scope shelf {shelf_id}: {books}")
     out(f"Tools ({len(tools)}): {', '.join(tools) or 'none'}")
-    if system.version_tuple < (26, 5, 0):
-        out(f"Warning: supported BookStack versions are {SUPPORTED_VERSIONS}")
+    if warning is not None:
+        out(f"Warning: {warning}")
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
         out(f"Check failed: shelf {status.shelf_id} in BOOKSTACK_MCP_SCOPE: {status.error}")

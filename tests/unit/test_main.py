@@ -113,6 +113,38 @@ def test_check_reports_to_stderr(
     assert seen == ["/api/system?", "/api/books?count=1"]
 
 
+def test_check_falls_back_on_a_version_that_is_not_a_number(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/system":
+            return httpx2.Response(200, json=SYSTEM | {"version": "dev-main"})
+        return httpx2.Response(200, json={"data": [], "total": 0})
+
+    use_handler(monkeypatch, handler)
+    assert run_main(["check"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BookStack version: dev-main" in captured.err
+    assert "Warning: BookStack reported a version that is not a version number" in captured.err
+    assert "assuming v26.05.0" in captured.err
+    assert "Tools (" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_check_warns_about_old_versions(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/system":
+            return httpx2.Response(200, json=SYSTEM | {"version": "v25.12.1"})
+        return httpx2.Response(200, json={"data": [], "total": 0})
+
+    use_handler(monkeypatch, handler)
+    assert run_main(["check"]) == 0
+    assert "26.05 and 26.09" in capsys.readouterr().err
+
+
 def test_check_fails_with_the_hint(
     env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
