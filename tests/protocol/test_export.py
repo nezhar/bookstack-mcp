@@ -39,8 +39,8 @@ class FileFakeBookStack(FakeBookStack):
         super().__init__()
         self.files: dict[tuple[str, str], bytes | Callable[[httpx2.Request], bytes]] = {}
         self.images: list[dict[str, Any]] = []
-        self.date: str | None = None
-        """The `Date` header of list answers, BookStack's time when it answered."""
+        self.date: str | None = "Tue, 01 Dec 2026 12:00:00 GMT"
+        """The `Date` header of list answers: the web server's time when it answered."""
 
     def add_file(self, path: str, body: bytes | str | Callable[[httpx2.Request], bytes]) -> None:
         self.files[("GET", path)] = body.encode() if isinstance(body, str) else body
@@ -493,9 +493,12 @@ async def test_pages_without_an_update_time_are_not_trusted(
     assert exports(library) == []
 
 
-# BookStack's time on the list answer: the second in which every page was last updated.
+# The web server's time on the list answer: the second in which every page was last updated,
+# by BookStack's clock, then that second as the web server may see it while BookStack's clock
+# runs up to two seconds behind, then three seconds later.
 SAME_SECOND = "Tue, 01 Dec 2026 10:00:00 GMT"
-NEXT_SECOND = "Tue, 01 Dec 2026 10:00:01 GMT"
+SKEWED = ["Tue, 01 Dec 2026 10:00:01 GMT", "Tue, 01 Dec 2026 10:00:02 GMT"]
+SETTLED = "Tue, 01 Dec 2026 10:00:03 GMT"
 
 
 @pytest.mark.parametrize(
@@ -526,6 +529,30 @@ async def test_page_updated_in_the_second_it_is_read_is_refused(
     assert exports(library) == []
 
 
+@pytest.mark.parametrize("date", SKEWED)
+async def test_page_updated_two_seconds_before_the_server_time_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack, date: str
+) -> None:
+    # The Date header comes from the web server in front of BookStack, whose clock may run a
+    # little ahead of the one BookStack stamps updated_at with.
+    library.date = date
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: page 1 changed a moment ago")
+    assert exports(library) == []
+
+
+async def test_list_answer_without_a_date_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    library.date = None
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: BookStack's answer had no Date header")
+    assert "Try again in a few seconds" in message
+    assert exports(library) == []
+
+
 async def test_description_updated_in_the_second_it_is_read_is_refused(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
@@ -537,10 +564,10 @@ async def test_description_updated_in_the_second_it_is_read_is_refused(
     assert exports(library) == []
 
 
-async def test_page_updated_before_the_second_it_is_read_is_exported(
+async def test_page_updated_three_seconds_before_the_server_time_is_exported(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
-    library.date = NEXT_SECOND
+    library.date = SETTLED
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     result = await call(server, kind="page", id=1, format="html")
     assert result.structured_content["content"] == "html of /api/pages/1"

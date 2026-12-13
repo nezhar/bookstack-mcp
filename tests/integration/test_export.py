@@ -55,8 +55,8 @@ async def _mcp(
         server = build_server(config, client, await client.system(), tools=[export])
         if "scope" in settings:
             # BookStack's change times count whole seconds, and under a scope an export is
-            # refused while a page it shows changed in the second the check reads it.
-            await asyncio.sleep(1.1)
+            # refused while a page it shows changed within two seconds of the check reading it.
+            await asyncio.sleep(3.1)
         async with Client(server) as mcp_client:
             yield mcp_client
 

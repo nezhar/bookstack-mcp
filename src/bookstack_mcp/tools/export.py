@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastmcp.exceptions import ToolError
@@ -60,6 +60,8 @@ SCOPE_CHECK_MAX_READS = 200
 """Most pages, and most chapters, the scope check reads for one export."""
 SCOPE_CHECK_MAX_IMAGES = 200
 """Most images the scope check looks up for one HTML or PDF export."""
+CLOCK_SKEW = timedelta(seconds=2)
+"""How far the web server's clock, on its `Date` header, may run ahead of BookStack's."""
 
 SLOW_EXPORT_HINT = (
     "BookStack took too long to make this export, so it was not asked again. Export a smaller "
@@ -331,15 +333,24 @@ async def _read_listed(
 ) -> tuple[list[Mapping[str, Any]], _Listing]:
     """Every item a list request finds, read in full, and how to list them again afterwards.
 
-    The list comes first, so that BookStack's time on its answer (its `Date` header) precedes
-    every read. `updated_at` counts whole seconds: an item last updated in that second or later
-    could change again within the same second without it showing, so the export is refused.
+    The list comes first, so that the time on its answer (the `Date` header) precedes every
+    read. `updated_at` counts whole seconds: an item last updated in the second of the read or
+    later could change again within that second without it showing, so the export is refused.
+    The `Date` header comes from the web server in front of BookStack, whose clock may run a
+    little ahead of the one BookStack stamps `updated_at` with, so an item last updated up to
+    two seconds before that time is refused too, and so is an answer without the header.
     """
-    asked = datetime.now(UTC)
     listed = await deps.client.list_page(path, count=SCOPE_CHECK_MAX_READS + 1, filters=filters)
     if listed.total > len(listed.data) or len(listed.data) > SCOPE_CHECK_MAX_READS:
         raise too_many
-    listed_at = _second(listed.date or asked)
+    if listed.date is None:
+        raise ToolError(
+            "Export refused: BookStack's answer had no Date header, so this server cannot tell "
+            f"whether one of the {_ITEM_NAMES[path]}s it shows changed a moment ago. Try again "
+            "in a few seconds; if this keeps happening, make sure the web server in front of "
+            "BookStack sends a Date header."
+        )
+    recent = _second(listed.date) - CLOCK_SKEW
     items: list[Mapping[str, Any]] = []
     for row in listed.data:
         try:
@@ -356,11 +367,12 @@ async def _read_listed(
                 f"{item.get('id')} last changed, so this server cannot tell whether it changes "
                 "while BookStack makes the export."
             )
-        if _second(updated) >= listed_at:
+        if _second(updated) >= recent:
             raise ToolError(
-                f"Export refused: {_ITEM_NAMES[path]} {item.get('id')} changed a moment ago, in "
-                "the second this server read it, so a further change in that second would not "
-                "show; BookStack's change times count whole seconds. Try again in a few seconds."
+                f"Export refused: {_ITEM_NAMES[path]} {item.get('id')} changed a moment ago, "
+                "within two seconds of this server reading it, so a further change in that "
+                "second would not show; BookStack's change times count whole seconds. Try "
+                "again in a few seconds."
             )
     return items, _listing(path, filters, items)
 
