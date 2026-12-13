@@ -1,6 +1,6 @@
 import pytest
 
-from bookstack_mcp.editing.errors import SectionAmbiguous, SectionNotFound
+from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import Heading, build_outline, find_section
 
 MD = """\
@@ -261,6 +261,12 @@ def test_find_section_not_found_lists_headings() -> None:
         "Usage notes",
     ]
     assert "'Usage notes'" in str(err.value)
+
+
+@pytest.mark.parametrize("name", ["", " ", " \t\n"])
+def test_find_section_refuses_a_blank_name(name: str) -> None:
+    with pytest.raises(InvalidArgument):
+        find_section(_outline(), name)
 
 
 def test_find_section_on_page_without_headings() -> None:

@@ -75,7 +75,7 @@ def insert(
                 'section is only used with position "section_end" or "after_heading".'
             )
     elif position in ("section_end", "after_heading"):
-        if not section:
+        if section is None or not section.strip():
             raise InvalidArgument(f'position "{position}" needs a section name.')
     else:
         raise InvalidArgument(

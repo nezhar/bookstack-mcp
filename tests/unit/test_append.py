@@ -110,6 +110,13 @@ def test_custom_separator() -> None:
     assert insert("a", "b", "markdown", separator="\n---\n") == "a\n---\nb"
 
 
+@pytest.mark.parametrize("position", ["section_end", "after_heading"])
+@pytest.mark.parametrize("text", [MD, "# Only\n\nbody\n", "#\n\n# A\n"])
+def test_blank_section_name_is_refused(text: str, position: str) -> None:
+    with pytest.raises(InvalidArgument, match="section"):
+        insert(text, "x", "markdown", position=position, section=" ")  # type: ignore[arg-type]
+
+
 def test_unknown_section() -> None:
     with pytest.raises(SectionNotFound):
         insert(MD, "x", "markdown", position="section_end", section="Nope")

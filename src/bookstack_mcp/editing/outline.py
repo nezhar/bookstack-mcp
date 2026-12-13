@@ -28,7 +28,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from bookstack_mcp.editing._text import plain_text
-from bookstack_mcp.editing.errors import SectionAmbiguous, SectionNotFound
+from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.source import SourceField
 
 # A closing run of '#' only counts when preceded by whitespace, so "# C#" keeps "C#".
@@ -109,10 +109,14 @@ def find_section(outline: Sequence[Heading], name: str) -> Heading:
 
     A heading text used more than once is told apart by a path: the texts of the headings
     above it and its own, joined with " > " ("POST /books > Example"), from any level
-    down. Raises ``SectionNotFound`` when nothing matches and ``SectionAmbiguous`` when
-    several headings match equally well, listing their paths.
+    down. Raises ``InvalidArgument`` for a blank name, ``SectionNotFound`` when nothing
+    matches and ``SectionAmbiguous`` when several headings match equally well, listing
+    their paths.
     """
     wanted = name.strip().casefold()
+    if not wanted:
+        # A blank name would match an empty heading, or every heading as a substring.
+        raise InvalidArgument("The section name must not be blank.")
     paths = _paths(outline)
     exact = [i for i, h in enumerate(outline) if h.text.casefold() == wanted]
     if len(exact) == 1:
