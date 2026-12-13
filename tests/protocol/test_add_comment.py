@@ -6,13 +6,16 @@ tests/integration/test_comments.py.
 
 from __future__ import annotations
 
+import importlib
 import json
+import threading
 from typing import Any
 
 import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.content.anchor import anchor_text
 from bookstack_mcp.tools.add_comment import add_comment
 
 from .conftest import FakeBookStack, MakeServer
@@ -373,3 +376,19 @@ async def test_quotes_in_text_bookstack_filters_out_are_refused(
     message = await error(server(make_server, scope=SCOPE), page_id=5, text="x", quote="to go on")
     assert "shows differently from its stored source" in message
     assert writes(bookstack) == []
+
+
+async def test_quotes_are_anchored_off_the_event_loop(
+    make_server: MakeServer, bookstack: FakeBookStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("bookstack_mcp.tools.add_comment")
+    threads: list[threading.Thread] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        threads.append(threading.current_thread())
+        return anchor_text(*args, **kwargs)
+
+    monkeypatch.setattr(module, "anchor_text", spy)
+    await call(server(make_server), page_id=5, text="x", quote="the intro")
+    assert len(threads) == 1
+    assert threads[0] is not threading.current_thread()

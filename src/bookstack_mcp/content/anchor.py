@@ -24,13 +24,14 @@ closing an open paragraph, the newline after `<pre>`).
 from __future__ import annotations
 
 import re
-import struct
+import sys
+from array import array
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property
 from html import unescape
 from html.parser import HTMLParser
-from itertools import islice
 from typing import Any, Literal
 
 __all__ = [
@@ -85,15 +86,22 @@ def _imul(a: int, b: int) -> int:
     return (a * b) & _M32
 
 
+def _utf16_units(text: str) -> array[int]:
+    units = array("H", text.encode("utf-16-le"))
+    if sys.byteorder == "big":
+        units.byteswap()
+    return units
+
+
 def cyrb53(text: str) -> str:
     """BookStack's `cyrb53(text)` (by bryc, public domain): a 53-bit hash as a decimal string.
 
     Runs over UTF-16 code units, as JavaScript's `charCodeAt` does, with 32-bit arithmetic.
     """
     h1, h2 = 0xDEADBEEF, 0x41C6CE57
-    for (unit,) in struct.iter_unpack("<H", text.encode("utf-16-le")):
-        h1 = _imul(h1 ^ unit, 2654435761)
-        h2 = _imul(h2 ^ unit, 1597334677)
+    for unit in _utf16_units(text):  # _imul inlined: this loop is the hot path
+        h1 = ((h1 ^ unit) * 2654435761) & _M32
+        h2 = ((h2 ^ unit) * 1597334677) & _M32
     h1 = _imul(h1 ^ (h1 >> 16), 2246822507)
     h1 ^= _imul(h2 ^ (h2 >> 13), 3266489909)
     h2 = _imul(h2 ^ (h2 >> 16), 2246822507)
@@ -308,6 +316,48 @@ class PageText:
         """The first element with this id, as `document.getElementById` finds it."""
         return self._first_by_id.get(element_id)
 
+    @cached_property
+    def _hashes(self) -> dict[Element, str]:
+        return {}
+
+    def element_hash(self, element: Element) -> str:
+        """`hash_text` of the element's text, worked out once per element."""
+        if element not in self._hashes:
+            self._hashes[element] = hash_text(self.element_text(element))
+        return self._hashes[element]
+
+    @cached_property
+    def _folded(self) -> tuple[str, list[int], list[int]]:
+        """`text` with every whitespace run as one space, and how to map offsets back: from
+        folded offset `cuts[i]` on, the original offset is `shifts[i]` larger."""
+        cuts: list[int] = []
+        shifts: list[int] = []
+        removed = 0
+        for run in _WS_RUNS.finditer(self.text):
+            removed += run.end() - run.start() - 1
+            cuts.append(run.end() - removed)
+            shifts.append(removed)
+        return _WS_ANY.sub(" ", self.text), cuts, shifts
+
+    def find_all(self, quote: str, most: int) -> list[tuple[int, int]]:
+        """Up to `most` spans of `text` that read as `quote`, where each whitespace run in the
+        quote matches any whitespace run, overlapping ones included. Linear in the text."""
+        needle = " ".join(word for word in _WS_ANY.split(quote) if word)
+        if not needle:
+            return []
+        folded, cuts, shifts = self._folded
+
+        def original(offset: int) -> int:
+            at = bisect_right(cuts, offset) - 1
+            return offset + (shifts[at] if at >= 0 else 0)
+
+        spans: list[tuple[int, int]] = []
+        at = folded.find(needle)
+        while at >= 0 and len(spans) < most:
+            spans.append((original(at), original(at + len(needle) - 1) + 1))
+            at = folded.find(needle, at + 1)
+        return spans
+
     def refers_to(self, element: Element) -> bool:
         """Whether a ref with `element`'s id would be stored by BookStack and lead back to it."""
         return (
@@ -320,6 +370,10 @@ class PageText:
     def above_limit(self, element: Element) -> bool:
         return self.limit is None or (element.end <= self.limit and element.before_include)
 
+    @cached_property
+    def _rendered_as_stored(self) -> dict[Element, bool]:
+        return {}
+
     def renders_as_stored(self, element: Element) -> bool:
         """For an element above `limit`: whether the rendered page shows its text unchanged.
 
@@ -329,8 +383,12 @@ class PageText:
             return True
         if not self.above_limit(element):
             return False
-        shown = self.rendered.by_id(element.id)
-        return shown is not None and self.rendered.element_text(shown) == self.element_text(element)
+        if element not in self._rendered_as_stored:
+            shown = self.rendered.by_id(element.id)
+            self._rendered_as_stored[element] = shown is not None and self.rendered.element_text(
+                shown
+            ) == self.element_text(element)
+        return self._rendered_as_stored[element]
 
     def anchorable(self, element: Element) -> bool:
         """Whether a new anchor may lead to `element`."""
@@ -392,23 +450,15 @@ class Anchor:
     text: str
 
 
-def _quote_pattern(quote: str) -> re.Pattern[str]:
-    """`quote` as a pattern where each run of whitespace matches any run of whitespace."""
-    words = [word for word in _WS_ANY.split(quote) if word]
-    if not words:
-        raise AnchorError("The quote is empty: give a passage of the page's text.")
-    body = f"[{JS_WHITESPACE}]+".join(re.escape(word) for word in words)
-    return re.compile(f"(?=({body}))")
-
-
 def find_anchor(page: PageText, quote: str) -> Anchor:
     """The anchor for the one place `quote` appears in `page`.
 
     Whitespace in the quote matches any run of whitespace in the page. The quote must appear
     exactly once; the anchor is the innermost element around it that a ref can lead to.
     """
-    pattern = _quote_pattern(quote)
-    matches = [(m.start(1), m.end(1)) for m in islice(pattern.finditer(page.text), 100)]
+    if _WS_ANY.fullmatch(quote) or not quote:
+        raise AnchorError("The quote is empty: give a passage of the page's text.")
+    matches = page.find_all(quote, 100)
     if not matches:
         raise AnchorError(
             "The quote does not appear in the page. Quote the page's text exactly as it reads, "
@@ -449,10 +499,9 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
             "quote."
         )
     element = max(around, key=lambda e: e.depth)
-    element_text = page.element_text(element)
     offset = utf16_len(page.text[element.start : start])
     ref = (
-        f"{element.id}:{hash_text(element_text)}:"
+        f"{element.id}:{page.element_hash(element)}:"
         f"{offset}-{offset + utf16_len(page.text[start:end])}"
     )
     if len(ref) > MAX_REF_LENGTH or _STORED_REF.fullmatch(ref) is None:
@@ -498,16 +547,26 @@ def resolve(page: PageText, content_ref: str) -> Resolved:
     element = page.by_id(element_id)
     if element is None:
         return Resolved("missing")
-    text = page.element_text(element)
-    if hash_text(text) != ref_hash or (
+    if page.element_hash(element) != ref_hash or (
         page.above_limit(element) and not page.renders_as_stored(element)
     ):
         return Resolved("outdated")
+    text = page.element_text(element)
     units = text.encode("utf-16-le")
     span = _range(spec, len(units) // 2)
     if span is not None:
         text = units[span[0] * 2 : span[1] * 2].decode("utf-16-le", errors="replace")
-    quote = _WS_ANY.sub(" ", text).strip()
-    if len(quote) > RESOLVED_QUOTE_MAX_CHARS:
-        quote = quote[: RESOLVED_QUOTE_MAX_CHARS - 1].rstrip() + "…"
-    return Resolved("resolved", quote)
+    return Resolved("resolved", _quoted(text))
+
+
+def _quoted(text: str) -> str:
+    """`text` with whitespace runs as single spaces, trimmed and cut to
+    `RESOLVED_QUOTE_MAX_CHARS`. Reads only as much of a long text as the cut keeps."""
+    size = RESOLVED_QUOTE_MAX_CHARS * 4
+    while True:
+        quote = _WS_ANY.sub(" ", text[:size]).strip()
+        if len(quote) > RESOLVED_QUOTE_MAX_CHARS:
+            return quote[: RESOLVED_QUOTE_MAX_CHARS - 1].rstrip() + "…"
+        if size >= len(text):
+            return quote
+        size *= 4

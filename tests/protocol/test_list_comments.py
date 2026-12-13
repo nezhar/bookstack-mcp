@@ -5,11 +5,14 @@ BookStack is faked; what its API returns is proven in tests/integration/test_com
 
 from __future__ import annotations
 
+import importlib
+import threading
 from typing import Any
 
+import pytest
 from fastmcp import Client
 
-from bookstack_mcp.content.anchor import hash_text
+from bookstack_mcp.content.anchor import anchor_text, hash_text
 from bookstack_mcp.tools.list_comments import list_comments
 
 from .conftest import FakeBookStack, MakeServer
@@ -267,3 +270,21 @@ async def test_under_a_scope_changed_and_gone_anchors_look_alike(
         '<p id="bkmrk-other">Guess</p>': ["missing", "missing"],
         '<p id="bkmrk-salary">Guess</p>': ["outdated", "missing"],
     }
+
+
+async def test_anchors_are_resolved_off_the_event_loop(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("bookstack_mcp.tools.list_comments")
+    threads: list[threading.Thread] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        threads.append(threading.current_thread())
+        return anchor_text(*args, **kwargs)
+
+    monkeypatch.setattr(module, "anchor_text", spy)
+    fake_bookstack.add("GET", "/api/pages/5", page())
+    result = await call(make_server(tools=[list_comments], toolsets="collab"), page_id=5)
+    assert not result.is_error
+    assert threads == [threads[0]]
+    assert threads[0] is not threading.current_thread()

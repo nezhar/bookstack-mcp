@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from typing import Annotated
 
@@ -84,13 +85,15 @@ async def list_comments(
             return Resolved("missing")
         return resolved
 
+    # Parsing a large page and hashing its elements takes a while: keep it off the event loop.
+    comments = await asyncio.to_thread(_comments, threads, resolver)
     return PageComments(
         page_id=int(page.get("id") or page_id),
         name=str(page.get("name") or ""),
         url=deps.links.page(page_id),
         threads=len(active),
         archived_threads=len(archived),
-        comments=_comments(threads, resolver),
+        comments=comments,
     )
 
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import random
 import re
+import time
 
 import pytest
 
+from bookstack_mcp.content import anchor as anchor_module
 from bookstack_mcp.content.anchor import (
+    JS_WHITESPACE,
     MAX_REF_LENGTH,
     TITLE_ID,
     AnchorError,
@@ -539,3 +543,51 @@ def test_resolve_cuts_long_quotes() -> None:
     assert quote is not None
     assert len(quote) == 500
     assert quote.endswith("…")
+
+
+# -- speed -----------------------------------------------------------------------------
+
+
+def lookahead_spans(text: str, quote: str) -> list[tuple[int, int]]:
+    """The spans a whitespace-flexible regex finds, overlapping ones included: what
+    `PageText.find_all` must find, in linear time."""
+    words = [w for w in re.split(f"[{JS_WHITESPACE}]+", quote) if w]
+    body = f"[{JS_WHITESPACE}]+".join(re.escape(w) for w in words)
+    return [(m.start(1), m.end(1)) for m in re.finditer(f"(?=({body}))", text)]
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_find_all_finds_what_a_whitespace_flexible_regex_finds(seed: int) -> None:
+    rng = random.Random(seed)  # noqa: S311 - test data, not secrets
+    pieces = ["a", "b", "ab", " ", "  ", "\n", "\u00a0", "\t \n", "\u3000 "]
+    text = "".join(rng.choice(pieces) for _ in range(300))
+    page = PageText(text, (), 0)
+    for _ in range(20):
+        start = rng.randrange(len(text))
+        quote = text[start : start + rng.randint(1, 12)]
+        if rng.random() < 0.5:
+            quote = re.sub(f"[{JS_WHITESPACE}]+", rng.choice([" ", "\n ", "  "]), quote)
+        if re.sub(f"[{JS_WHITESPACE}]", "", quote):
+            assert page.find_all(quote, 1000) == lookahead_spans(text, quote)
+
+
+def test_a_long_near_miss_quote_is_found_in_linear_time() -> None:
+    # The lookahead regex this replaced tried the whole quote at every offset: about 4 s here.
+    page = PageText.parse('<p id="bkmrk-a">' + "0 " * 500_000 + "</p>")
+    began = time.perf_counter()
+    with pytest.raises(AnchorError, match="does not appear"):
+        find_anchor(page, "0 " * 450 + "1")
+    assert time.perf_counter() - began < 2
+
+
+def test_resolving_many_anchors_hashes_each_element_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "word " * 100_000
+    page = PageText.parse(f'<p id="bkmrk-a">{text}</p>')
+    refs = [f"bkmrk-a:{hash_text(text)}:{n}-{n + 4}" for n in range(0, 100, 5)]
+    hashed: list[int] = []
+    real = anchor_module.cyrb53
+    monkeypatch.setattr(anchor_module, "cyrb53", lambda t: hashed.append(len(t)) or real(t))
+    began = time.perf_counter()
+    assert {resolve(page, ref).status for ref in refs} == {"resolved"}
+    assert time.perf_counter() - began < 2  # 20 hashes of 0.5 MB took about 4 s
+    assert len(hashed) == 1

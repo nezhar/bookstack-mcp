@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from typing import Annotated, Any
 
@@ -9,7 +10,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.config import Toolset
-from bookstack_mcp.content.anchor import AnchorError, anchor_text, find_anchor
+from bookstack_mcp.content.anchor import Anchor, AnchorError, anchor_text, find_anchor
 from bookstack_mcp.content.comments import comment_html, comment_tree, walk
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -125,7 +126,8 @@ async def add_comment(
     anchored: str | None = None
     if quote is not None:
         try:
-            anchor = find_anchor(anchor_text(page, scoped=deps.scope.active), quote)
+            # Parsing a large page takes a while: keep it off the event loop.
+            anchor = await asyncio.to_thread(_anchor, page, quote, deps.scope.active)
         except AnchorError as exc:
             raise ToolError(str(exc)) from exc
         body["content_ref"] = anchor.content_ref
@@ -152,6 +154,10 @@ async def add_comment(
         written=True,
         notes=notes,
     )
+
+
+def _anchor(page: Mapping[str, Any], quote: str, scoped: bool) -> Anchor:
+    return find_anchor(anchor_text(page, scoped=scoped), quote)
 
 
 async def _archive(
