@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,11 +14,26 @@ from fastmcp import Client
 from bookstack_mcp.client import BookStackClient, parse_version
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.create_page import NAME_MAX_CHARS, create_page
+from bookstack_mcp.tools.create_page import DEFAULT_CHANGELOG, NAME_MAX_CHARS, create_page
 
-from .conftest import BookStackInstance, Credentials, api
+from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
 
 pytestmark = pytest.mark.integration
+
+# A role that may create pages but not change the page editor ("editor-change").
+AUTHOR = Credentials("bsmcp-it-author-000000000000000", "bsmcp-it-author-secret-00000000")
+AUTHOR_EMAIL = "author@example.test"
+AUTHOR_ROLE = "MCP Author without editor-change"
+AUTHOR_PERMISSIONS = [
+    "access-api",
+    "bookshelf-view-all",
+    "book-view-all",
+    "chapter-view-all",
+    "page-view-all",
+    "page-create-all",
+]
+INITIAL_REVISION = "Initial publish"
+"""BookStack's own revision note for a new page (`entities.pages_initial_revision`)."""
 
 
 @asynccontextmanager
@@ -40,6 +56,43 @@ async def _mcp(bookstack: BookStackInstance, credentials: Credentials) -> AsyncI
 async def admin_mcp(bookstack: BookStackInstance) -> AsyncIterator[Client]:
     async with _mcp(bookstack, bookstack.admin) as mcp:
         yield mcp
+
+
+@pytest.fixture(scope="module")
+def author(admin_client: httpx2.Client) -> Credentials:
+    """A user whose role lacks "editor-change", with an API token."""
+    roles = api(admin_client, "GET", "/roles", params={"filter[display_name]": AUTHOR_ROLE})
+    found = _expect(roles, 200)["data"]
+    if found:
+        role_id = found[0]["id"]
+    else:
+        body = {"display_name": AUTHOR_ROLE, "permissions": AUTHOR_PERMISSIONS}
+        role_id = _expect(api(admin_client, "POST", "/roles", json=body), 200)["id"]
+    users = api(admin_client, "GET", "/users", params={"filter[email]": AUTHOR_EMAIL})
+    if not _expect(users, 200)["data"]:
+        body = {
+            "name": "MCP Author",
+            "email": AUTHOR_EMAIL,
+            "password": secrets.token_urlsafe(18),
+            "roles": [role_id],
+        }
+        _expect(api(admin_client, "POST", "/users", json=body), 200)
+    _provision_token(AUTHOR_EMAIL, AUTHOR)
+    return AUTHOR
+
+
+def _has_changelog(admin_client: httpx2.Client) -> bool:
+    version = api(admin_client, "GET", "/system").json()["version"]
+    return parse_version(version) >= (26, 9, 0)
+
+
+def _revision_summary(tinker: Callable[[str], str], page_id: int) -> str:
+    output = tinker(
+        "echo \\BookStack\\Entities\\Models\\PageRevision::query()"
+        f'->where("page_id", {page_id})->where("type", "version")'
+        '->orderByDesc("id")->value("summary");'
+    )
+    return output.strip().splitlines()[-1]
 
 
 async def _create(mcp: Client, **args: Any) -> dict[str, Any]:
@@ -120,18 +173,55 @@ async def test_changelog_is_the_revision_summary(
     sandbox_book: int,
     tinker: Callable[[str], str],
 ) -> None:
-    version = api(admin_client, "GET", "/system").json()["version"]
-    if parse_version(version) < (26, 9, 0):
-        pytest.skip("revision notes need BookStack 26.09")
     created = await _create(
         admin_mcp, name="Noted", book_id=sandbox_book, markdown="x", changelog="First draft"
     )
-    output = tinker(
-        "echo \\BookStack\\Entities\\Models\\PageRevision::query()"
-        f'->where("page_id", {created["page_id"]})->where("type", "version")'
-        '->orderByDesc("id")->value("summary");'
-    )
-    assert output.strip().splitlines()[-1] == "First draft"
+    summary = _revision_summary(tinker, created["page_id"])
+    if _has_changelog(admin_client):
+        assert created["notes"] == []
+        assert summary == "First draft"
+    else:
+        # BookStack 26.05 has no changelog field: the page is created, and the result says
+        # the note was not saved.
+        [note] = created["notes"]
+        assert "26.09" in note
+        assert summary == INITIAL_REVISION
+    assert _read(admin_client, created["page_id"])["markdown"] == "x"
+
+
+async def test_default_revision_note(
+    admin_mcp: Client,
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    tinker: Callable[[str], str],
+) -> None:
+    created = await _create(admin_mcp, name="Unnoted", book_id=sandbox_book, markdown="x")
+    assert created["notes"] == []
+    expected = DEFAULT_CHANGELOG if _has_changelog(admin_client) else INITIAL_REVISION
+    assert _revision_summary(tinker, created["page_id"]) == expected
+
+
+async def test_markdown_without_editor_change_permission_is_noted(
+    bookstack: BookStackInstance,
+    admin_mcp: Client,
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    author: Credentials,
+) -> None:
+    async with _mcp(bookstack, author) as mcp:
+        created = await _create(mcp, name="Author page", book_id=sandbox_book, markdown="# Hi")
+    page = _read(admin_client, created["page_id"])
+    # BookStack stores the markdown but keeps its default editor for this role.
+    assert page["markdown"] == "# Hi"
+    assert created["editor"] == page["editor"] == "wysiwyg"
+    assert created["source_field"] == "markdown"
+    [note] = created["notes"]
+    assert "editor-change" in note
+    assert "WYSIWYG" in note
+
+    admins = await _create(admin_mcp, name="Admin page", book_id=sandbox_book, markdown="# Hi")
+    assert admins["editor"] == "markdown"
+    assert admins["notes"] == []
 
 
 async def test_viewer_gets_a_permission_error(
