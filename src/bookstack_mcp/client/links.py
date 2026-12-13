@@ -28,6 +28,10 @@ class Links:
     def shelf(self, shelf_slug: str) -> str:
         return f"{self.base_url}/shelves/{shelf_slug}"
 
+    def attachment(self, attachment_id: int) -> str:
+        """Where BookStack serves an attachment: the file, or a redirect to a link's target."""
+        return f"{self.base_url}/attachments/{attachment_id}"
+
     @staticmethod
     def prefer(item: Any, fallback: str) -> str:
         """The item's own non-empty ``url`` if it has one, else ``fallback``."""
