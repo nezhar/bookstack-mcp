@@ -438,8 +438,10 @@ class _Builder(HTMLParser):
             if node.index is not None:
                 self.elements[node.index][4] = False
         # PageIncludeParser moves a tag nested deeper inside a <p> to before or after it
-        # (moveTagNodeToBesideParent): nothing in the <p> is above the include.
-        for node in reversed(self._stack):
+        # (moveTagNodeToBesideParent): nothing in the <p> is above the include. A <p> can hold
+        # another (through a <template> or <button>), and a later tag in the outer one moves
+        # before that: the outermost <p> counts.
+        for node in self._stack:
             if node.tag == "p":
                 self.include_at = min(at, node.start)
                 for element in self.elements[node.first :]:

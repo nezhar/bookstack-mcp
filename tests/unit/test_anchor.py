@@ -494,6 +494,22 @@ def test_nothing_in_the_paragraph_holding_an_include_is_above_it(holder: str) ->
         find_anchor(page, "Alice earns 70000")
 
 
+# A <p> nests in a <p> through these. With the first include in the inner one, a later include
+# in the outer one moves before the outer <p>, with its ids.
+@pytest.mark.parametrize("between", ["template", "button", "object", "marquee"])
+def test_nothing_in_the_outermost_paragraph_holding_an_include_is_above_it(between: str) -> None:
+    raw = (
+        '<p id="bkmrk-a">Above it.</p>'
+        f'<p id="bkmrk-outer"><span id="bkmrk-x">Alice own text</span> '
+        f"<{between}><p>{{{{@90}}}}</p></{between}> <span>{{{{@91}}}}</span>{PAD}</p>"
+    )
+    page = scoped(raw)
+    assert page.limit == page.text.index("Alice")
+    assert find_anchor(page, "Above it").element_id == "bkmrk-a"
+    with pytest.raises(AnchorError, match="first page include"):
+        find_anchor(page, "Alice own text")
+
+
 # libxml2, which BookStack parses pages with, keeps these inside an open <p>, where the HTML
 # parsing rules close the <p> first: where the include lands cannot be told from the source.
 @pytest.mark.parametrize(
