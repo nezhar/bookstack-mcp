@@ -141,12 +141,17 @@ _SKIP_FIRST_NEWLINE = frozenset({"pre", "listing", "textarea"})
 
 @dataclass(frozen=True)
 class Element:
-    """An element with an id: its text content is `PageText.text[start:end]`."""
+    """An element with an id: its text content is `PageText.text[start:end]`.
+
+    `before_include` is false for an element that holds the page's first include tag or comes
+    after it in the document.
+    """
 
     id: str
     start: int
     end: int
     depth: int
+    before_include: bool = True
 
 
 class _Builder(HTMLParser):
@@ -156,13 +161,14 @@ class _Builder(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.length = 0
-        self.elements: list[list[Any]] = []  # [id, start, end, depth], ends filled on close
+        # [id, start, end, depth, before_include]; ends are filled in on close
+        self.elements: list[list[Any]] = []
         self._stack: list[tuple[str, int | None]] = []  # tag, index in elements
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
-        self._inert_start = 0
-        self._inert_parts: list[str] = []
-        self.template_include: int | None = None  # where the first template holding one starts
+        self.include_at: int | None = None  # text offset of the first include tag
+        self._tail = ""  # the text's last characters, for a tag split between data chunks
+        self._inert_tail = ""
 
     def add_text(self, text: str) -> None:
         self.parts.append(text)
@@ -172,12 +178,6 @@ class _Builder(HTMLParser):
         tag, index = self._stack.pop()
         if tag == "template":
             self._inert -= 1
-            if (
-                not self._inert
-                and self.template_include is None
-                and INCLUDE_MARK in "".join(self._inert_parts)
-            ):
-                self.template_include = self._inert_start
         if index is not None:
             self.elements[index][2] = self.length
 
@@ -204,13 +204,14 @@ class _Builder(HTMLParser):
         index = None
         if element_id is not None and not self._inert:
             index = len(self.elements)
-            self.elements.append([element_id, self.length, self.length, len(self._stack)])
+            before = self.include_at is None
+            self.elements.append([element_id, self.length, self.length, len(self._stack), before])
         if tag in _VOID:
             return
         self._stack.append((tag, index))
         if tag == "template":
             if not self._inert:
-                self._inert_start, self._inert_parts = self.length, []
+                self._inert_tail = ""
             self._inert += 1
         self._skip_newline = tag in _SKIP_FIRST_NEWLINE
 
@@ -228,9 +229,25 @@ class _Builder(HTMLParser):
             data = data[1:]
         self._skip_newline = False
         if self._inert:
-            self._inert_parts.append(data)
+            window = self._inert_tail + data
+            if INCLUDE_MARK in window:
+                self._include_found(self.length)
+            self._inert_tail = window[-2:]
         else:
+            window = self._tail + data
+            if INCLUDE_MARK in window:
+                self._include_found(self.length - len(self._tail) + window.index(INCLUDE_MARK))
+            self._tail = window[-2:]
             self.add_text(data)
+
+    def _include_found(self, at: int) -> None:
+        """The first include tag, at text offset `at` (a template's, for one inside it)."""
+        if self.include_at is not None:
+            return
+        self.include_at = at
+        for _, index in self._stack:  # the elements around it hold it
+            if index is not None:
+                self.elements[index][4] = False
 
     def finish(self) -> None:
         self.close()
@@ -246,7 +263,15 @@ class PageText:
     content from `content_start` on. `first_include` is where the first page include tag is:
     its offset in `text`, or for a tag inside a `<template>` (whose content is not text, but
     which BookStack resolves all the same) where the template is. `limit`, when set, is where
-    anchors must end: elements that reach past it cannot be anchored to.
+    anchors must end: only elements that end there at the latest and close before the first
+    include tag (`Element.before_include`) can be anchored to.
+
+    `rendered`, set for a page read from its stored source, is the page as rendered. An element
+    above `limit` counts only if the rendered element with its id holds the same text:
+    BookStack's content filters remove some elements (buttons, form fields, scripts,
+    `javascript:` links) and repair invalid HTML, which changes the text the page view hashes.
+    That rendered element is always the page's own: content an include adds comes after it, and
+    BookStack renames an included element whose id an earlier element has.
     """
 
     text: str
@@ -254,21 +279,20 @@ class PageText:
     content_start: int
     limit: int | None = None
     first_include: int | None = None
+    rendered: PageText | None = None
 
     @classmethod
     def parse(cls, html: str, *, title: str = "") -> PageText:
         builder = _Builder()
-        builder.elements.append([TITLE_ID, 0, len(title), 0])
+        builder.elements.append([TITLE_ID, 0, len(title), 0, True])
         builder.add_text(title + "\n")
         content_start = builder.length
         # The HTML parser reads every CR LF and lone CR as LF before anything else.
         builder.feed(html.replace("\r\n", "\n").replace("\r", "\n"))
         builder.finish()
-        elements = tuple(Element(e[0], e[1], e[2], e[3]) for e in builder.elements)
+        elements = tuple(Element(*e) for e in builder.elements)
         text = "".join(builder.parts)
-        found = [text.find(INCLUDE_MARK, content_start), builder.template_include]
-        first_include = min((at for at in found if at is not None and at >= 0), default=None)
-        return cls(text, elements, content_start, first_include=first_include)
+        return cls(text, elements, content_start, first_include=builder.include_at)
 
     def element_text(self, element: Element) -> str:
         return self.text[element.start : element.end]
@@ -284,14 +308,36 @@ class PageText:
         """The first element with this id, as `document.getElementById` finds it."""
         return self._first_by_id.get(element_id)
 
-    def anchorable(self, element: Element) -> bool:
-        """Whether a ref to `element` would be stored by BookStack and lead back to it."""
+    def refers_to(self, element: Element) -> bool:
+        """Whether a ref with `element`'s id would be stored by BookStack and lead back to it."""
         return (
             element.id.startswith("bkmrk-")
             and ":" not in element.id
             and _WS_ANY.search(element.id) is None
-            and (self.limit is None or element.end <= self.limit)
             and self.by_id(element.id) is element
+        )
+
+    def above_limit(self, element: Element) -> bool:
+        return self.limit is None or (element.end <= self.limit and element.before_include)
+
+    def renders_as_stored(self, element: Element) -> bool:
+        """For an element above `limit`: whether the rendered page shows its text unchanged.
+
+        Never compares an element below `limit`, whose id may be on included content.
+        """
+        if self.rendered is None:
+            return True
+        if not self.above_limit(element):
+            return False
+        shown = self.rendered.by_id(element.id)
+        return shown is not None and self.rendered.element_text(shown) == self.element_text(element)
+
+    def anchorable(self, element: Element) -> bool:
+        """Whether a new anchor may lead to `element`."""
+        return (
+            self.refers_to(element)
+            and self.above_limit(element)
+            and self.renders_as_stored(element)
         )
 
 
@@ -317,7 +363,9 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
             stored = PageText.parse(raw if isinstance(raw, str) else "", title=title)
             first = stored.first_include
             limit = stored.content_start if first is None else max(first, stored.content_start)
-            return replace(stored, limit=limit)
+            rendered = page.get("html") if isinstance(raw, str) else None
+            shown = PageText.parse(rendered, title=title) if isinstance(rendered, str) else None
+            return replace(stored, limit=limit, rendered=shown)
     rendered = page.get("html")
     return PageText.parse(rendered if isinstance(rendered, str) else "", title=title)
 
@@ -374,11 +422,21 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
             "only once."
         )
     start, end = matches[0]
-    around = [e for e in page.elements if e.start <= start and end <= e.end and page.anchorable(e)]
+    containing = [e for e in page.elements if e.start <= start and end <= e.end]
+    around = [e for e in containing if page.anchorable(e)]
     if not around:
-        if page.limit is not None and any(
-            e.start <= start and end <= e.end and e.end > page.limit for e in page.elements
+        if any(
+            page.refers_to(e) and page.above_limit(e) and not page.renders_as_stored(e)
+            for e in containing
         ):
+            raise AnchorError(
+                "The quote is in a part of the page that BookStack shows differently from its "
+                "stored source: it removes buttons, form fields, scripts and javascript: links "
+                "and repairs invalid HTML. With BOOKSTACK_MCP_SCOPE set, a page with includes "
+                "is anchored by its stored source, so an anchor there would show as outdated at "
+                "once; quote another passage, or leave out quote."
+            )
+        if not all(page.above_limit(e) for e in containing):
             raise AnchorError(
                 "The quote is not above the page's first page include ({{@...}}). With "
                 "BOOKSTACK_MCP_SCOPE set, a comment on a page with includes can only be anchored "
@@ -429,7 +487,8 @@ def resolve(page: PageText, content_ref: str) -> Resolved:
     """The text a stored `content_ref` points at, as the page view finds it.
 
     - `missing`: no element has the ref's id.
-    - `outdated`: the element's text changed since the comment was made (its hash differs).
+    - `outdated`: the element's text changed since the comment was made (its hash differs), or
+      it is shown differently from its stored source (see `PageText.rendered`).
     - `resolved`: the quote is the text in the ref's range, or the whole element's text when the
       ref has no range; whitespace runs become single spaces, and long quotes are cut.
     """
@@ -440,7 +499,9 @@ def resolve(page: PageText, content_ref: str) -> Resolved:
     if element is None:
         return Resolved("missing")
     text = page.element_text(element)
-    if hash_text(text) != ref_hash:
+    if hash_text(text) != ref_hash or (
+        page.above_limit(element) and not page.renders_as_stored(element)
+    ):
         return Resolved("outdated")
     units = text.encode("utf-16-le")
     span = _range(spec, len(units) // 2)

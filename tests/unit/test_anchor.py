@@ -316,7 +316,8 @@ def test_refs_longer_than_bookstack_stores_are_refused() -> None:
 
 def test_limit_refuses_quotes_past_it() -> None:
     html = '<p id="bkmrk-a">Above</p><p id="bkmrk-b">Tag {{@5}} here</p><p id="bkmrk-c">Below</p>'
-    page = anchor_text({"name": "P", "html": "", "raw_html": html}, scoped=True)
+    rendered = '<p id="bkmrk-a">Above</p><p id="bkmrk-b">Tag  here</p><p id="bkmrk-c">Below</p>'
+    page = anchor_text({"name": "P", "html": rendered, "raw_html": html}, scoped=True)
     assert find_anchor(page, "Above").element_id == "bkmrk-a"
     for quote in ("Tag", "{{@5}}", "Below"):
         with pytest.raises(AnchorError, match="first page include"):
@@ -407,6 +408,28 @@ def test_an_include_inside_a_template_counts() -> None:
     assert resolve(page, f"bkmrk-salary:{hash_text('Alice earns 85000')}:0-17").quote is None
 
 
+def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() -> None:
+    html = (
+        '<p id="bkmrk-a">Hi</p><input id="bkmrk-x" type="checkbox">'
+        '<div id="bkmrk-d">Text<template>{{@90}}</template></div>'
+        '<ul><li id="bkmrk-li"><input id="bkmrk-b" type="checkbox"></li></ul>'
+    )
+    parsed = PageText.parse(html)
+    before = {e.id: e.before_include for e in parsed.elements}
+    assert before == {
+        TITLE_ID: True,
+        "bkmrk-a": True,
+        "bkmrk-x": True,
+        "bkmrk-d": False,  # holds the template, though no text of it follows the include
+        "bkmrk-li": False,
+        "bkmrk-b": False,  # empty, at the include's offset, but after it
+    }
+    page = anchor_text({"name": "P", "raw_html": html, "html": html}, scoped=True)
+    assert find_anchor(page, "Hi").element_id == "bkmrk-a"
+    with pytest.raises(AnchorError, match="first page include"):
+        find_anchor(page, "Text")
+
+
 @pytest.mark.parametrize(
     ("raw_html", "markdown"),
     [
@@ -428,6 +451,52 @@ def test_include_tags_are_found_in_the_whole_stored_source(
         assert text.limit == text.content_start
         with pytest.raises(AnchorError, match="first page include"):
             find_anchor(text, "Own text")
+
+
+# Pages as BookStack 26.09 stores and renders them with the default APP_CONTENT_FILTERING (jhfa),
+# where page 90 (outside the scope) is '<p id="bkmrk-salary">Alice earns 85000</p>'.
+FILTERED_PAGE = {
+    "name": "Guide",
+    "raw_html": (
+        '<p id="bkmrk-a">Press <button>OK</button> to go on.</p>'
+        '<p id="bkmrk-b">See <a href="javascript:void(0)">the help</a> for more.</p>'
+        '<p id="bkmrk-c">Plain text.</p><p id="bkmrk-inc">{{@90}}</p>'
+    ),
+    "html": (
+        '<p id="bkmrk-a">Press  to go on.</p><p id="bkmrk-b">See  for more.</p>'
+        '<p id="bkmrk-c">Plain text.</p><p id="bkmrk-salary">Alice earns 85000</p>'
+    ),
+}
+
+
+def test_text_the_page_view_shows_differently_is_not_anchored() -> None:
+    page = anchor_text(FILTERED_PAGE, scoped=True)
+    for quote in ("to go on", "for more", "OK"):
+        with pytest.raises(AnchorError, match="shows differently from its stored source"):
+            find_anchor(page, quote)
+    anchor = find_anchor(page, "Plain text")
+    assert anchor.content_ref == f"bkmrk-c:{hash_text('Plain text.')}:0-10"
+    # A comment made before on the stored text would show as outdated in the page view.
+    stored_ref = f"bkmrk-a:{hash_text('Press OK to go on.')}:9-17"
+    assert resolve(page, stored_ref).status == "outdated"
+    assert resolve(page, anchor.content_ref).status == "resolved"
+
+
+@pytest.mark.parametrize("guess", ["Alice earns 85000", "Alice earns 70000"])
+def test_comparing_with_the_rendered_page_tells_nothing_about_includes(guess: str) -> None:
+    # The button is removed, and BookStack renames the included paragraph whose id it had.
+    page = {
+        "name": "Guide",
+        "raw_html": (
+            f'<p id="bkmrk-own">Note <button id="bkmrk-salary">{guess}</button> here.</p>'
+            '<p id="bkmrk-inc">{{@90}}</p>'
+        ),
+        "html": (
+            '<p id="bkmrk-own">Note  here.</p><p id="bkmrk-alice-earns-85000">Alice earns 85000</p>'
+        ),
+    }
+    with pytest.raises(AnchorError, match="shows differently from its stored source"):
+        find_anchor(anchor_text(page, scoped=True), guess)
 
 
 # -- resolving refs --------------------------------------------------------------------

@@ -360,3 +360,16 @@ async def test_quotes_never_match_includes_inside_a_template(
     assert hit == await error(srv, page_id=5, text="x", quote="salary tablet")
     assert hit.startswith("The quote does not appear in the page.")
     assert writes(bookstack) == []
+
+
+async def test_quotes_in_text_bookstack_filters_out_are_refused(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    # Under a scope a page with includes is anchored by its stored source; the page view hashes
+    # the rendered text, from which BookStack removed the button.
+    stored = '<p id="bkmrk-a">Press <button>OK</button> to go on.</p><p id="bkmrk-inc">{{@90}}</p>'
+    rendered = f'<p id="bkmrk-a">Press  to go on.</p><p id="bkmrk-secret">{SECRET}</p>'
+    bookstack.add("GET", "/api/pages/5", page(html=rendered, raw_html=stored))
+    message = await error(server(make_server, scope=SCOPE), page_id=5, text="x", quote="to go on")
+    assert "shows differently from its stored source" in message
+    assert writes(bookstack) == []
