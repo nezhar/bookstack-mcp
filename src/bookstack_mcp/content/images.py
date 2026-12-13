@@ -7,14 +7,16 @@ an absolute URL under the instance's or the storage URL's `uploads/images/`, in 
 It reads the file whichever page the image belongs to, and its regular expression also takes
 `<img ... src=...>` written inside attribute values or text. The PDF engine then embeds what is
 left: dompdf reads files under `public/` for an `<img>` or a CSS `url()` (with CSS comments
-removed), and resolves `.`, `..` and `//` in the path itself, so `uploads/./images/...` reaches
-the same file; with untrusted server fetching on, it also fetches URLs, which the web server
-percent-decodes.
+removed, and in a `content: url()` with CSS escapes such as `\\6f ` decoded), and resolves `.`,
+`..` and `//` in the path itself, so `uploads/./images/...` reaches the same file; with
+untrusted server fetching on, it also fetches URLs, which the web server percent-decodes.
 
 `find_images` therefore takes every `uploads` followed by `/`, `\\` or `%`, in any letter case, as
 a reference into BookStack's storage. It looks for them in the content as stored and with
-character references decoded, each also without markup, without CSS comments, without tabs and
-line breaks, and percent-decoded. Each one must be a plain gallery or drawing path,
+character references decoded, each also without markup, without CSS comments, with CSS escapes
+decoded, without tabs and line breaks, and percent-decoded. dompdf decodes CSS escapes twice
+over (`\\\\6f` becomes `o`), so a `url()` that keeps a backslash once they are decoded makes the
+content unreadable. Each reference must be a plain gallery or drawing path,
 `uploads/images/gallery/<year>-<month>/<file>` or `.../drawio/...`, possibly in a `thumbs-` or
 `scaled-` folder, followed by a quote, and before it only an `http(s)://host` and plain path
 segments; it then names the image stored at that path without the folder, as BookStack's own
@@ -50,6 +52,14 @@ _MARKUP = re.compile(r"<!--.*?-->|<[^>]*>", re.DOTALL)
 _CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 # URL parsers (WHATWG, as in WebKit) drop tabs and line breaks anywhere in a URL.
 _URL_WHITESPACE = re.compile(r"[\t\n\r]")
+# A CSS escape: one to six hex digits and one optional whitespace character (dompdf takes any
+# `\s`), or a backslash and any other character.
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f\v])?|(.))", re.DOTALL)
+# A CSS `url(` and its argument, up to the parenthesis that closes it.
+_CSS_URL = re.compile(
+    r"""url\((?:\\.|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|[^"'\\)])*""",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +75,10 @@ class Images:
 def find_images(content: str) -> Images:
     """The images in `uploads/images` that `content`, stored HTML, refers to."""
     paths: set[str] = set()
-    for view in _views(content):
+    texts = _texts(content)
+    if any(_unsettled(text) for text in texts):
+        return Images(frozenset(paths), unreadable=True)
+    for view in _views(texts):
         decoded = _percent_decoded(view)
         if len(_STORAGE.findall(decoded)) > len(_STORAGE.findall(view)):
             return Images(frozenset(paths), unreadable=True)  # spelled with percent escapes
@@ -78,16 +91,44 @@ def find_images(content: str) -> Images:
     return Images(frozenset(paths), unreadable=False)
 
 
-def _views(content: str) -> set[str]:
-    """Each reading of `content`, also without markup, each of those also without CSS comments,
-    and each of those also without tabs and line breaks."""
-    views: set[str] = set()
+def _texts(content: str) -> set[str]:
+    """Each reading of `content`, also without markup, and each of those also without CSS
+    comments."""
+    texts: set[str] = set()
     for reading in readings(content):
         for text in (reading, _MARKUP.sub("", reading)):
-            for css in (text, _CSS_COMMENT.sub("", text)):
-                views.add(css)
-                views.add(_URL_WHITESPACE.sub("", css))
+            texts.add(text)
+            texts.add(_CSS_COMMENT.sub("", text))
+    return texts
+
+
+def _views(texts: set[str]) -> set[str]:
+    """Each of `texts`, also with CSS escapes decoded, and each of those also without tabs and
+    line breaks."""
+    views: set[str] = set()
+    for text in texts:
+        for css in (text, _css_unescaped(text)):
+            views.add(css)
+            views.add(_URL_WHITESPACE.sub("", css))
     return views
+
+
+def _css_unescaped(text: str) -> str:
+    """`text` with CSS escapes decoded once."""
+    return _CSS_ESCAPE.sub(_css_character, text)
+
+
+def _css_character(escape: re.Match[str]) -> str:
+    digits, character = escape.groups()
+    if digits is None:
+        return str(character)
+    code = int(digits, 16)
+    return "\ufffd" if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF else chr(code)
+
+
+def _unsettled(text: str) -> bool:
+    """Whether a CSS `url()` in `text` keeps a backslash once its escapes are decoded."""
+    return any("\\" in _css_unescaped(found[0]) for found in _CSS_URL.finditer(text))
 
 
 def _percent_decoded(text: str) -> str:

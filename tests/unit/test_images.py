@@ -117,10 +117,59 @@ def test_storage_paths_hidden_from_the_plain_text_are_unreadable(content: str) -
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        # dompdf decodes CSS escapes in a `content: url()`, and embeds the image.
+        f"upl\\6f ads/images/{HIDDEN}",
+        f"upl\\6F ads/images/{HIDDEN}",
+        f"upl\\00006fads/images/{HIDDEN}",
+        f"\\75 ploads/images/{HIDDEN}",
+        f"upl\\oads/images/{HIDDEN}",
+        f"upl\\6f\tads/images/{HIDDEN}",
+        f"upl\\6f\nads/images/{HIDDEN}",
+        f"upl\\6f\r\nads/images/{HIDDEN}",
+        f"upl\\6f\x0bads/images/{HIDDEN}",
+        f"upl\\6/**/f ads/images/{HIDDEN}",
+        f"/upl\\6f ads/images/{HIDDEN}",
+        f"https://docs.example.com/upl\\6f ads/images/{HIDDEN}",
+        # A line break escaped: dompdf keeps it, other engines drop it.
+        f"upl\\\noads/images/{HIDDEN}",
+    ],
+)
+def test_css_escapes_are_decoded(url: str) -> None:
+    found = find_images(f'<style>p::before{{content:url("{url}")}}</style><p>x</p>')
+    assert (found.paths, found.unreadable) == ({f"/uploads/images/{HIDDEN}"}, False)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # dompdf decodes escapes twice over: "\\\\6f " becomes "o".
+        f'<style>p::before{{content:url("upl\\\\6f ads/images/{HIDDEN}")}}</style>',
+        f"<style>p::before{{content:url('upl\\\\6f ads/images/{HIDDEN}')}}</style>",
+        f"<style>p::before{{content:url(upl\\\\6f ads/images/{HIDDEN})}}</style>",
+        f'<style>p::before{{content:url("upl\\/**/\\6f ads/images/{HIDDEN}")}}</style>',
+        f'<style>p::before{{content:URL("upl\\\\6f ads/images/{HIDDEN}")}}</style>',
+        f'<p style="background:url(&quot;upl\\\\6f ads/images/{HIDDEN}&quot;)">x</p>',
+        # A path escaped into storage, then a dot segment or no quote.
+        f'<style>p::before{{content:url("upl\\6f ads/./images/{HIDDEN}")}}</style>',
+        f"<style>p::before{{content:url(upl\\6f ads/images/{HIDDEN})}}</style>",
+        # A path the escapes leave unclear is unreadable, even outside storage.
+        '<style>p{background:url("C:\\\\images\\\\x.png")}</style>',
+    ],
+)
+def test_css_escapes_that_leave_a_backslash_are_unreadable(content: str) -> None:
+    assert find_images(content).unreadable
+
+
+@pytest.mark.parametrize(
     "content",
     [
         "",
         "<p>No images.</p>",
+        # Backslashes outside a url(), and escapes a url() settles.
+        '<pre>C:\\Users\\me\\uploads.txt and printf("\\\\n")</pre>',
+        '<style>p{background:url("a\\2e png")}</style>',
         '<img src="https://other.example.com/logo.png">',
         "<img src=x>",
         # The word alone, not followed by a path, reaches no file.

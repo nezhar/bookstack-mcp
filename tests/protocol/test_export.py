@@ -728,6 +728,31 @@ async def test_unreadable_image_reference_is_refused_without_a_lookup(
     assert exports(library) == []
 
 
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+@pytest.mark.parametrize(
+    ("escaped", "looked_up"),
+    [
+        # dompdf decodes the escape in a `content: url()` and embeds the file.
+        pytest.param("upl\\6f ads", True, id="escape"),
+        # dompdf decodes escapes twice over; the path is unclear, so nothing is looked up.
+        pytest.param("upl\\\\6f ads", False, id="escaped-escape"),
+    ],
+)
+async def test_css_escapes_in_an_image_path_are_read(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str, escaped: str, looked_up: bool
+) -> None:
+    url = f"{escaped}/images/gallery/2026-12/photo.png"
+    includer(f'<style>p::before{{content:url("{url}")}}</style><p>x</p>', library)
+    library.add_image(PHOTO, uploaded_to=OUTSIDE)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    message = await error(server, kind="page", id=1, format=fmt)
+
+    assert message.startswith("Export refused: page 1 shows an image from BookStack's storage")
+    assert [r.url.params["filter[path]"] for r in galleries(library)] == [PHOTO] * looked_up
+    assert exports(library) == []
+
+
 async def test_plain_text_and_markdown_embed_no_images(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
