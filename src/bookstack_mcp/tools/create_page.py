@@ -38,6 +38,13 @@ class TagInput(BaseModel):
         return name
 
 
+class StoredTag(BaseModel):
+    """A tag as stored; the limits of `TagInput` apply to tags sent, not to tags read back."""
+
+    name: str
+    value: str
+
+
 class CreatedPage(BaseModel):
     page_id: int
     name: str

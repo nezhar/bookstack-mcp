@@ -13,7 +13,7 @@ from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
-from bookstack_mcp.tools.create_page import TagInput
+from bookstack_mcp.tools.create_page import StoredTag, TagInput
 
 ItemKind = Literal["book", "chapter", "shelf"]
 BookId = Annotated[int, Field(ge=1)]
@@ -24,13 +24,6 @@ class ShelfBook(BaseModel):
 
     id: int
     name: str
-
-
-class StoredTag(BaseModel):
-    """A tag as stored; the limits of `TagInput` apply to tags sent, not to tags read back."""
-
-    name: str
-    value: str
 
 
 class UpdatedItem(BaseModel):

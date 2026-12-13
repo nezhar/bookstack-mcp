@@ -17,7 +17,7 @@ from bookstack_mcp.editing.guards import check_stale
 from bookstack_mcp.editing.source import PageSource, SourceField
 from bookstack_mcp.editing.verify import Checks
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.create_page import TagInput
+from bookstack_mcp.tools.create_page import StoredTag, TagInput
 from bookstack_mcp.tools.page_write import (
     PageChange,
     PageWriteResult,
@@ -48,7 +48,7 @@ class UpdatedPage(BaseModel):
     location: PageLocation | None = Field(
         description="Where the page is after a move; null when it was not moved or on a dry run."
     )
-    tags: list[TagInput] | None = Field(
+    tags: list[StoredTag] | None = Field(
         description="The page's tags after the update; null when tags were not set."
     )
     dry_run: bool
@@ -315,7 +315,7 @@ def _result(
             )
         if "tags" in meta:
             tags = [
-                TagInput(name=str(t.get("name", "")), value=str(t.get("value") or ""))
+                StoredTag(name=str(t.get("name", "")), value=str(t.get("value") or ""))
                 for t in stored.get("tags") or []
             ]
     if written is None:

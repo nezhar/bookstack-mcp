@@ -310,6 +310,22 @@ async def test_empty_tag_list_clears_tags(
     assert result.structured_content["tags"] == []
 
 
+async def test_stored_tags_are_reported_as_stored(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    # The input limits on tags apply to what is sent, not to what is read back.
+    stored = [{"name": "team", "value": "v" * 250}]
+    add_page(fake_bookstack, 7, markdown="text", tags=stored)
+    fake_bookstack.ignore_meta = True
+    result = await call(
+        make_server(tools=[update_page]), page_id=7, tags=[{"name": "team", "value": "ops"}]
+    )
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["tags"] == stored
+    assert (data["written"], data["verified"]) == (True, False)
+
+
 async def test_unstored_metadata_is_unverified(
     make_server: MakeServer, fake_bookstack: MetaPageStore
 ) -> None:
