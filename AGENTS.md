@@ -17,7 +17,7 @@ All code lives under `src/bookstack_mcp/`:
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
-- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), and tells whether stored page content may hold a page include (`includes.py`).
+- `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), tells whether stored page content may hold a page include (`includes.py`), and finds the stored images HTML refers to (`images.py`).
 - `fetch/` is the SSRF-guarded URL fetcher.
 - `resources.py` holds the MCP resources (`bookstack://page/{page_id}`, `bookstack://book/{book_id}`, `bookstack://instance`), `prompts.py` the MCP prompts; `build_server` registers both.
 
@@ -208,6 +208,7 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 - Page content: if `markdown` is non-empty the page is stored as markdown, so patch and write `markdown`. Otherwise patch `raw_html` and write `html`. Never write back the rendered `html`, which has page includes expanded.
 - Page includes are resolved, as the API user, in the page's `html` field and in the HTML, PDF and plain-text exports. The markdown export of a page or chapter does not resolve them: it returns the stored markdown, or BookStack's conversion of the stored HTML. A book's markdown export does, for pages without markdown at the book's top level. Search previews come from the page's plain text, which leaves includes out.
 - Every export needs the role permission "Export content" (`content-export`); without it the export endpoints answer 403. Exports are labelled `application/octet-stream` whatever their format.
+- HTML and PDF exports embed every `<img>` whose URL maps into `uploads/images` as a data URL, whichever page the image belongs to (`ExportFormatter::containHtml`). `GET /api/image-gallery?filter[path]=/uploads/images/...` gives an image's page (`uploaded_to`); the filter ignores letter case.
 - An item that is missing or not visible gives a 404 whose message is `Page not found.` or `Shelf not found.` for pages and shelves, and `The requested resource could not be found.` for books and chapters (Eloquent's `ModelNotFoundException`). A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead. A search inside a book (26.09+) returns only that book's pages and chapters, one inside a chapter only its pages (`SearchRunner::searchBook`, `searchChapter`).
 - A page's `editor` field only changes when the API user's role has the `editor-change` permission.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.

@@ -26,6 +26,7 @@ MISSING = 9099
 SCOPE = "book:3=read"
 FILES = {"toolsets": "files"}
 UPDATED = "2026-12-01T10:00:00.000000Z"
+ABOUT = {"description_html": "<p>About.</p>", "updated_at": UPDATED}
 
 
 class FileFakeBookStack(FakeBookStack):
@@ -37,6 +38,7 @@ class FileFakeBookStack(FakeBookStack):
     def __init__(self) -> None:
         super().__init__()
         self.files: dict[tuple[str, str], bytes | Callable[[httpx2.Request], bytes]] = {}
+        self.images: list[dict[str, Any]] = []
 
     def add_file(self, path: str, body: bytes | str | Callable[[httpx2.Request], bytes]) -> None:
         self.files[("GET", path)] = body.encode() if isinstance(body, str) else body
@@ -53,19 +55,33 @@ class FileFakeBookStack(FakeBookStack):
             )
         return super().handler(request)
 
-    def list_pages(self, request: httpx2.Request) -> dict[str, Any]:
-        """`GET /api/pages`, from the page routes, with BookStack's `filter[...]` equality."""
-        rows = []
-        for (method, path), (status, body) in self.routes.items():
-            if method == "GET" and path.startswith("/api/pages/") and status == 200:
-                row = {k: body.get(k) for k in ("id", "book_id", "chapter_id", "updated_at")}
-                if all(
-                    str(row.get(key[7:-1])) == value
-                    for key, value in request.url.params.items()
-                    if key.startswith("filter[")
-                ):
-                    rows.append(row)
+    def list_items(self, request: httpx2.Request) -> dict[str, Any]:
+        """`GET /api/pages`, `/api/chapters` or `/api/books`, from the item routes, with
+        BookStack's `filter[...]` equality."""
+        prefix = request.url.path + "/"
+        fields = ("id", "book_id", "chapter_id", "updated_at")
+        items = [
+            {k: body.get(k) for k in fields if k in body}
+            for (method, path), (status, body) in self.routes.items()
+            if method == "GET" and path.startswith(prefix) and "/" not in path[len(prefix) :]
+            if status == 200 and isinstance(body, dict)
+        ]
+        rows = [row for row in items if matches(row, request)]
         return {"data": rows, "total": len(rows)}
+
+    def list_images(self, request: httpx2.Request) -> dict[str, Any]:
+        """`GET /api/image-gallery`; like BookStack's MySQL, `filter[path]` ignores case."""
+        wanted = request.url.params.get("filter[path]", "").lower()
+        rows = [row for row in self.images if row["path"].lower() == wanted]
+        return {"data": rows, "total": len(rows)}
+
+    def add_image(self, path: str, uploaded_to: int) -> None:
+        self.images.append({"id": len(self.images) + 1, "path": path, "uploaded_to": uploaded_to})
+
+
+def matches(row: dict[str, Any], request: httpx2.Request) -> bool:
+    filters = [(k[7:-1], v) for k, v in request.url.params.items() if k.startswith("filter[")]
+    return all(str(row.get(field)) == value for field, value in filters)
 
 
 @pytest.fixture
@@ -93,11 +109,13 @@ def page(page_id: int, book_id: int = 3, raw_html: str = "<p>Text</p>", **fields
 def library(fake_bookstack: FileFakeBookStack) -> FileFakeBookStack:
     """Page 1, chapter 5 and book 3 (all in book 3), page 9001 in book 9, page 9099 missing."""
     fake = fake_bookstack
-    fake.add("GET", "/api/pages", fake.list_pages)
+    for items in ("pages", "chapters", "books"):
+        fake.add("GET", f"/api/{items}", fake.list_items)
+    fake.add("GET", "/api/image-gallery", fake.list_images)
     fake.add("GET", "/api/pages/1", page(1, name="Guide", slug="guide"))
     chapter = {"id": 5, "book_id": 3, "name": "Ch", "slug": "ch", "book_slug": "manual"}
-    fake.add("GET", "/api/chapters/5", chapter)
-    fake.add("GET", "/api/books/3", {"id": 3, "name": "Manual", "slug": "manual"})
+    fake.add("GET", "/api/chapters/5", {**chapter, **ABOUT})
+    fake.add("GET", "/api/books/3", {"id": 3, "name": "Manual", "slug": "manual", **ABOUT})
     fake.add("GET", f"/api/pages/{OUTSIDE}", page(OUTSIDE, book_id=9, raw_html=f"<p>{SECRET}</p>"))
     fake.add("GET", f"/api/pages/{MISSING}", {"error": {"message": "Page not found."}}, 404)
     fake.add("GET", "/api/pages/99", {"error": {"message": "Page not found."}}, 404)
@@ -539,3 +557,137 @@ async def test_too_many_pages_to_check_are_refused_before_reading_them(
     assert message.startswith("Export refused: while BOOKSTACK_MCP_SCOPE is set")
     assert f"covers more than {SCOPE_CHECK_MAX_READS} pages" in message
     assert not [r for r in library.requests if r.url.path.startswith("/api/pages/")]
+
+
+# -- images in HTML and PDF exports ---------------------------------------------------------
+
+PHOTO = "/uploads/images/gallery/2026-12/photo.png"
+SHOWS_PHOTO = f'<p><img src="https://docs.example.com{PHOTO}"></p>'
+
+
+def galleries(fake: FileFakeBookStack) -> list[httpx2.Request]:
+    return [r for r in fake.requests if r.url.path == "/api/image-gallery"]
+
+
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+async def test_image_of_the_page_itself_is_allowed(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str
+) -> None:
+    includer(SHOWS_PHOTO, library)
+    library.add_image(PHOTO, uploaded_to=1)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    await call(server, kind="page", id=1, format=fmt)
+
+    [lookup] = galleries(library)
+    assert lookup.url.params["filter[path]"] == PHOTO
+    assert exports(library) == [f"/api/pages/1/export/{fmt}"]
+
+
+async def test_image_of_another_page_inside_the_scope_is_allowed(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    includer(SHOWS_PHOTO, library)
+    library.add("GET", "/api/pages/2", page(2))
+    library.add_image(PHOTO, uploaded_to=2)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    await call(server, kind="page", id=1, format="html")
+    assert "/api/pages/2" in [r.url.path for r in library.requests]
+
+
+@pytest.mark.parametrize("fmt", ["html", "pdf"])
+@pytest.mark.parametrize(
+    "images",
+    [
+        pytest.param([(PHOTO, OUTSIDE)], id="outside"),
+        pytest.param([(PHOTO, MISSING)], id="owner-missing"),
+        pytest.param([], id="not-in-the-gallery"),
+        pytest.param([(PHOTO.upper(), 1)], id="other-case-only"),
+        pytest.param([(PHOTO, 1), (PHOTO.replace("photo", "PHOTO"), OUTSIDE)], id="case-twin"),
+    ],
+)
+async def test_image_not_matched_to_a_page_inside_is_refused(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    fmt: str,
+    images: list[tuple[str, int]],
+) -> None:
+    includer(SHOWS_PHOTO, library)
+    for path, owner in images:
+        library.add_image(path, uploaded_to=owner)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    message = await error(server, kind="page", id=1, format=fmt)
+
+    assert message.startswith("Export refused: page 1 shows an image from BookStack's storage")
+    assert 'Use format "plaintext" or "markdown"' in message
+    assert str(OUTSIDE) not in message and SECRET not in message
+    assert exports(library) == []
+
+
+async def test_unreadable_image_reference_is_refused_without_a_lookup(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    includer(f'<p><img src="{PHOTO}?v=2"></p>', library)
+    library.add_image(PHOTO, uploaded_to=1)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: page 1 shows an image from BookStack's storage")
+    assert galleries(library) == []
+
+
+async def test_plain_text_and_markdown_embed_no_images(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    includer(SHOWS_PHOTO, library)
+    library.add_image(PHOTO, uploaded_to=OUTSIDE)
+    library.add("GET", "/api/pages/20", page(20, raw_html=SHOWS_PHOTO))
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    await call(server, kind="page", id=1, format="plaintext")
+    await call(server, kind="book", id=3, format="markdown")
+    assert galleries(library) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "described", "where"),
+    [
+        ("chapter", 5, "/api/chapters/5", "chapter 5"),
+        ("book", 3, "/api/books/3", "book 3"),
+        ("book", 3, "/api/chapters/5", "chapter 5"),
+    ],
+)
+async def test_images_in_descriptions_are_checked(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    described: str,
+    where: str,
+) -> None:
+    _status, body = library.routes[("GET", described)]
+    library.add("GET", described, {**body, "description_html": SHOWS_PHOTO})
+    library.add_image(PHOTO, uploaded_to=OUTSIDE)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    message = await error(server, kind=kind, id=item_id, format="html")
+
+    assert message.startswith(f"Export refused: {where} shows an image from BookStack's storage")
+    assert exports(library) == []
+
+
+async def test_description_changed_during_the_export_throws_it_away(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    def change() -> None:
+        later = {"description_html": SHOWS_PHOTO, "updated_at": "2026-12-01T10:00:01.000000Z"}
+        _status, body = library.routes[("GET", "/api/chapters/5")]
+        library.add("GET", "/api/chapters/5", {**body, **later})
+
+    edit_during_export(library, "/api/books/3/export/html", change)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    message = await error(server, kind="book", id=3, format="html")
+
+    assert message.startswith("Export refused: pages in this book changed while BookStack made")
+    relisted = [r.url.params for r in library.requests if r.url.path == "/api/chapters"]
+    assert [p.get("filter[book_id]") for p in relisted] == ["3", "3"]

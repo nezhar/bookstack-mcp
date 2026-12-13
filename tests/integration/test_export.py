@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import base64
 import re
+import struct
 import uuid
+import zlib
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -381,3 +383,72 @@ async def test_text_that_joins_into_an_include_is_refused(
         message = await error(mcp, kind="page", id=host["id"], format="html")
     assert message.startswith(f"Export refused: page {host['id']} may contain a page include")
     assert SECRET not in message
+
+
+def png() -> bytes:
+    """A valid PNG of one pixel."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(b"\x00\xff\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
+
+
+def upload(admin: httpx2.Client, page_id: int) -> dict[str, Any]:
+    """A gallery image uploaded to the page."""
+    response = api(
+        admin,
+        "POST",
+        "/image-gallery",
+        data={"type": "gallery", "uploaded_to": str(page_id)},
+        files={"image": ("dot.png", png(), "image/png")},
+    )
+    image: dict[str, Any] = _expect(response, 200)
+    return image
+
+
+async def test_image_of_a_page_outside_is_refused_in_html_and_pdf(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    image = upload(admin_client, books.outside_page)
+    url = image["url"]
+    page = create(
+        admin_client, "/pages", book_id=books.inside, name="Pictured",
+        html=f'<p><img src="{url}"></p>',
+    )  # fmt: skip
+    # BookStack embeds the image of the outside page in the HTML export of the inside one.
+    async with _mcp(bookstack) as plain:
+        html = (await out(plain, kind="page", id=page["id"], format="html"))["content"]
+    assert "data:image/png;base64," in html and url not in html
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        refusals = [
+            await error(mcp, kind="page", id=page["id"], format=fmt) for fmt in ("html", "pdf")
+        ]
+        text = await out(mcp, kind="page", id=page["id"], format="plaintext")
+    for message in refusals:
+        assert message.startswith(f"Export refused: page {page['id']} shows an image from ")
+        assert not re.search(rf"\b{books.outside_page}\b", message)
+    assert text["mime_type"] == "text/plain"
+
+
+async def test_image_of_a_page_inside_is_embedded(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    owner = create(admin_client, "/pages", book_id=books.inside, name="Owner", html="<p>x</p>")
+    image = upload(admin_client, owner["id"])
+    url = image["url"]
+    page = create(
+        admin_client, "/pages", book_id=books.inside, name="Borrower",
+        html=f'<p><img src="{url}"></p>',
+    )  # fmt: skip
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        html = (await out(mcp, kind="page", id=page["id"], format="html"))["content"]
+        pdf = await call(mcp, kind="page", id=page["id"], format="pdf")
+    assert "data:image/png;base64," in html and url not in html
+    assert pdf.structured_content["mime_type"] == "application/pdf"

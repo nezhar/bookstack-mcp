@@ -27,7 +27,7 @@ from __future__ import annotations
 import html
 import re
 
-__all__ = ["may_hold_include"]
+__all__ = ["may_hold_include", "readings"]
 
 # Numeric character references, with or without the closing semicolon, as libxml2 reads them.
 _NUMERIC_REFERENCE = re.compile(r"&#(?:([0-9]+)|[xX]([0-9a-fA-F]+));?")
@@ -39,7 +39,7 @@ _DROPPED = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 def may_hold_include(content: str) -> bool:
     """True when BookStack could find a page include tag in `content`, a page's stored HTML or
     markdown."""
-    return any(_suspicious(reading) for reading in _readings(content))
+    return any(_suspicious(reading) for reading in readings(content))
 
 
 def _suspicious(text: str) -> bool:
@@ -49,8 +49,9 @@ def _suspicious(text: str) -> bool:
     return before_markup >= 0 and text.find(">{", before_markup + 1) >= 0
 
 
-def _readings(content: str) -> set[str]:
-    """The content as stored and with references decoded, each also without dropped characters."""
+def readings(content: str) -> set[str]:
+    """Stored HTML as stored and with character references decoded, each also without the
+    characters libxml2 drops: every way BookStack's parse may read its text and attributes."""
     kept = _DROPPED.sub("", content)
     return {
         content,
