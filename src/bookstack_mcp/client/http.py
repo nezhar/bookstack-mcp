@@ -27,7 +27,9 @@ from pydantic import BaseModel, ConfigDict
 
 from bookstack_mcp import __version__
 from bookstack_mcp.client.errors import (
+    API_ACCESS_MESSAGE,
     BookStackError,
+    BookStackForbidden,
     BookStackResponseTooLarge,
     BookStackServerError,
     BookStackUnavailable,
@@ -505,8 +507,23 @@ class BookStackClient:
     # System.
 
     async def system(self) -> SystemInfo:
-        """``GET /api/system``: version, instance id, app name and logo, base URL."""
-        body = await self.get_json("/system")
+        """``GET /api/system``: version, instance id, app name and logo, base URL.
+
+        The endpoint needs nothing but API access, so BookStack refuses it (403) only when the
+        token has expired or its user lacks the "Access system API" permission. The hint names
+        both, whatever language BookStack's message is in; its English message says which.
+        """
+        try:
+            body = await self.get_json("/system")
+        except BookStackForbidden as exc:
+            if exc.code is None or API_ACCESS_MESSAGE in exc.message:
+                raise  # not BookStack's own answer (a proxy's), or one that says which
+            raise BookStackForbidden(
+                exc.message,
+                status=exc.status,
+                code=exc.code,
+                hint=BookStackForbidden.expired_or_api_access_hint,
+            ) from None
         try:
             return SystemInfo.model_validate(body)
         except ValueError:

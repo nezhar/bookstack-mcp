@@ -62,6 +62,14 @@ class BookStackForbidden(BookStackError):
 
     default_hint = "Give the API token's user a role with the permission this action needs."
     api_access_hint = 'Give the API token\'s user a role with the "Access system API" permission.'
+    expired_or_api_access_hint = (
+        'The API token has expired, or its user lacks a role with the "Access system API" '
+        "permission. Give the token a later expiry date in BookStack (or create a new token and "
+        "set BOOKSTACK_TOKEN_ID and BOOKSTACK_TOKEN_SECRET to it), or give its user that "
+        "permission."
+    )
+    """For a 403 on a request that needs nothing but API access, whatever language BookStack
+    answers in."""
 
 
 class BookStackNotFound(BookStackError):
@@ -244,7 +252,12 @@ def parse_retry_after(headers: Mapping[str, str], *, now: float | None = None) -
 
 API_ACCESS_MESSAGE = "does not have permission to make API calls"
 EXPIRED_MESSAGE = "The authorization token used has expired"
-"""BookStack's ``ApiTokenGuard`` sends this with a 403 (not a 401) for an expired token."""
+"""BookStack's ``ApiTokenGuard`` sends this with a 403 (not a 401) for an expired token.
+
+Both messages are BookStack's English ones: it translates them with ``APP_LANG``, and sends
+them like any other refusal (a 403 with ``code`` 403, no header to tell them apart). On an
+instance in another language, a 403 gets the hint for a missing permission, except from
+``BookStackClient.system``, whose endpoint can only refuse the token."""
 
 
 def error_for_status(status: int, headers: Mapping[str, str], content: bytes) -> BookStackError:

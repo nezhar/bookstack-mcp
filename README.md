@@ -162,4 +162,6 @@ Run `bookstack-mcp check` first: it shows BookStack's answer and a hint. Tool er
 | 404 | The item does not exist, or the assistant's user may not see it. | Check the id, and the view permissions of the assistant's role on that item. |
 | 429 | Rate limited by BookStack. | Lower `BOOKSTACK_MCP_REQUESTS_PER_MINUTE`, or raise `API_REQUESTS_PER_MIN` on the BookStack server. |
 
+BookStack writes its messages in the language of its `APP_LANG`, and answers an expired token and a missing "Access system API" permission like any other refusal: a 403 with nothing else to tell them apart. The server recognises the two by BookStack's English messages, so on an instance in another language a tool call refused for either reason gets the hint for a missing permission. `bookstack-mcp check` and the startup warning name both causes in any language: they ask for BookStack's version, which needs nothing but API access.
+
 Pages written as markdown that open in the WYSIWYG editor mean the role lacks "Change page editor".

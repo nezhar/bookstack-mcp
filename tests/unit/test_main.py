@@ -159,6 +159,20 @@ def test_check_fails_with_the_hint(
     assert "Hint: Check BOOKSTACK_TOKEN_ID" in captured.err
 
 
+def test_check_names_the_token_problems_in_another_language(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An expired token on an instance with APP_LANG=de.
+    expired = {
+        "error": {"code": 403, "message": "Das verwendete Autorisierungstoken ist abgelaufen"}
+    }
+    use_handler(monkeypatch, lambda _request: httpx2.Response(403, json=expired))
+    assert run_main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert "Check failed: Das verwendete Autorisierungstoken ist abgelaufen" in err
+    assert "Hint: The API token has expired" in err
+
+
 async def test_startup_retries_then_assumes_the_oldest_version(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
