@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import selectors
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -372,12 +373,37 @@ async def test_serve_logs_no_scope_when_unset(
     assert not hasattr(start, "scope")
 
 
-async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
+class VirtualTimeLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock moves only when the loop would wait, and then jumps to the
+    next timer at once: times come out exact, however busy the machine is."""
+
+    def __init__(self) -> None:
+        self.virtual_now = 0.0
+        super().__init__(JumpingSelector(self))
+
+    def time(self) -> float:
+        return self.virtual_now
+
+
+class JumpingSelector(selectors.DefaultSelector):  # type: ignore[misc,valid-type]
+    def __init__(self, loop: VirtualTimeLoop) -> None:
+        super().__init__()
+        self.loop = loop
+
+    def select(self, timeout: float | None = None) -> list[Any]:
+        events: list[Any] = super().select(0)
+        if not events:
+            if timeout is None:
+                raise RuntimeError("the loop would wait for ever")
+            self.loop.virtual_now += timeout
+        return events
+
+
+def test_serve_reads_the_version_and_the_scope_within_one_deadline(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # A silent BookStack holds up the handshake once, not once for the version and once more
     # for the scope's shelves.
-    monkeypatch.setattr(cli, "SYSTEM_DEADLINE_S", 0.5)
     ready: list[float] = []
     build_server = cli.build_server
 
@@ -403,10 +429,19 @@ async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
     monkeypatch.setattr(cli, "build_server", timed_build_server)
     scoped = settings().model_copy(update={"scope": parse_scope("shelf:3=read")})
 
-    begun = asyncio.get_running_loop().time()
-    await cli.serve(scoped)
+    async def serve() -> float:
+        begun = asyncio.get_running_loop().time()
+        await cli.serve(scoped)
+        return begun
 
-    assert ready[0] - begun < 0.8  # 0.5 s in all; a limit for each would take 1 s
+    loop = VirtualTimeLoop()
+    try:
+        begun = loop.run_until_complete(serve())
+    finally:
+        loop.close()
+
+    # The limit in all; a limit for each would take twice as long.
+    assert ready[0] - begun == pytest.approx(cli.SYSTEM_DEADLINE_S)
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert any("did not answer /api/system" in message for message in warnings)
     assert any("BOOKSTACK_MCP_SCOPE could not be read" in message for message in warnings)

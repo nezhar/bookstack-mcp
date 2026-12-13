@@ -1,5 +1,3 @@
-import time
-
 import pytest
 
 from bookstack_mcp.editing.append import insert, plain_text_to_html, prepare_content
@@ -133,16 +131,22 @@ def test_html_content_is_inserted_as_is() -> None:
 
 
 @pytest.mark.parametrize(
-    ("content", "expected"),
+    ("tail", "expected"),
     [
-        ("x<b " * 40_000, "<p>" + "x&lt;b " * 39_999 + "x&lt;b</p>"),  # tags that never close
-        ("x<b " * 40_000 + "<!-- note", "x<b " * 40_000 + "<!-- note"),  # a comment is HTML
+        ("", "<p>" + "x&lt;b " * 999 + "x&lt;b</p>"),  # tags that never close
+        ("<!-- note", "x<b " * 1000 + "<!-- note"),  # a comment is HTML
     ],
 )
-def test_html_content_is_told_from_plain_text_in_linear_time(content: str, expected: str) -> None:
-    started = time.perf_counter()
-    assert prepare_content(content, "html") == expected
-    assert time.perf_counter() - started < 1
+def test_html_content_is_told_from_plain_text_in_linear_time(tail: str, expected: str) -> None:
+    from .growth import assert_linear
+
+    def content(count: int) -> str:
+        return "x<b " * count + tail
+
+    assert prepare_content(content(1000), "html") == expected
+    assert_linear(
+        content, lambda text: prepare_content(text, "html"), size=1000, max_size=1_000_000
+    )
 
 
 def test_markdown_content_is_not_wrapped() -> None:

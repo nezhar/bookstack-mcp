@@ -1,5 +1,3 @@
-import time
-
 import pytest
 
 from bookstack_mcp.editing.append import insert, prepare_content
@@ -15,6 +13,8 @@ from bookstack_mcp.editing.verify import (
     normalise,
     verify,
 )
+
+from .growth import assert_linear
 
 
 def test_normalise() -> None:
@@ -524,28 +524,36 @@ def test_link_edit_that_changes_only_escaping_must_be_stored(old: str, new: str)
 
 
 @pytest.mark.parametrize(
-    "line",
+    ("start", "unit"),
     [
-        "![a](u) " * 1000,  # images without data, many per line
-        "![a](" + "](" * 1000,  # one image start, many closers
-        "![a](" + "data:image/" * 1000,  # many data URI starts that never complete
+        ("", "![a](u) "),  # images without data, many per line
+        ("![a](", "]("),  # one image start, many closers
+        ("![a](", "data:image/"),  # many data URI starts that never complete
     ],
 )
-def test_markdown_replacement_is_checked_in_linear_time(line: str) -> None:
-    sent = f"{line}\n![b](data:image/png;base64,AA==)"
-    stored = f"{line}\n![b]({UPLOAD})"
-    started = time.perf_counter()
-    result = verify(stored, "markdown", Checks([], [], must_equal=sent))
-    elapsed = time.perf_counter() - started
-    assert result.verified
-    # The pattern BookStack uses, run as a regular expression, took about 13 s here.
-    assert elapsed < 1
+def test_markdown_replacement_is_checked_in_linear_time(start: str, unit: str) -> None:
+    def page(count: int) -> tuple[str, str]:
+        line = start + unit * count
+        return f"{line}\n![b]({UPLOAD})", f"{line}\n![b](data:image/png;base64,AA==)"
+
+    def verified(stored_and_sent: tuple[str, str]) -> bool:
+        stored, sent = stored_and_sent
+        return verify(stored, "markdown", Checks([], [], must_equal=sent)).verified
+
+    assert verified(page(1000))
+    # The pattern BookStack uses, run as a regular expression, took about 13 s for 1000 here.
+    assert_linear(page, verified, size=100, max_size=1_000_000)
 
 
 def test_html_fragments_are_checked_in_linear_time() -> None:
-    fragment = "x<b " * 40_000  # tags that never close
-    stored = prepare_content(fragment, "html")  # plain text, as append_to_page writes it
-    started = time.perf_counter()
-    assert contains(stored, fragment, "html")
-    assert verify(stored, "html", checks_for_insert(fragment, "html", before="")).verified
-    assert time.perf_counter() - started < 1
+    def written(count: int) -> tuple[str, str]:
+        fragment = "x<b " * count  # tags that never close
+        return prepare_content(fragment, "html"), fragment  # plain text, as append_to_page does
+
+    def found(stored_and_fragment: tuple[str, str]) -> bool:
+        stored, fragment = stored_and_fragment
+        checks = checks_for_insert(fragment, "html", before="")
+        return contains(stored, fragment, "html") and verify(stored, "html", checks).verified
+
+    assert found(written(1000))
+    assert_linear(written, found, size=1000, max_size=1_000_000)
