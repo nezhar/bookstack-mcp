@@ -8,6 +8,7 @@ limiting belong there and nowhere else.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import ssl
@@ -49,6 +50,10 @@ MAX_ERROR_BODY_BYTES = 64 * 1024
 """How much of an error response is read to find BookStack's message."""
 
 DEFAULT_TIMEOUT = 30.0
+
+NOT_CHARSETS = frozenset({"idna", "punycode", "unicode-escape", "raw-unicode-escape"})
+"""Python codecs for domain names and string literals, which are not character sets for
+text: decoding a page with them gives mojibake, or no text at all."""
 
 ParamValue = str | int | float | bool | None
 FileContent = bytes | IO[bytes]
@@ -402,14 +407,17 @@ class BookStackClient:
     async def get_text(self, path: str, max_bytes: int) -> str:
         """A text response, such as a markdown, plain-text or HTML export, read up to
         ``max_bytes``. Decoded with the response's charset, or as UTF-8 when Python has no
-        codec of that name or the codec cannot decode the text."""
+        character set of that name or cannot decode the text with it."""
         if max_bytes < 0:
             raise ValueError("max_bytes must not be negative")
         raw = await self._request("GET", path, max_bytes=max_bytes)
         try:
-            return raw.content.decode(raw.charset, errors="replace")
-        except (LookupError, UnicodeError):  # unknown, or not usable for text
-            return raw.content.decode("utf-8", errors="replace")
+            codec = codecs.lookup(raw.charset).name
+            if codec not in NOT_CHARSETS:
+                return raw.content.decode(codec, errors="replace")
+        except (LookupError, UnicodeError):  # no such codec, or none for text (base64)
+            pass
+        return raw.content.decode("utf-8", errors="replace")
 
     async def get_bytes(self, path: str, max_bytes: int) -> bytes:
         """A binary response, such as a PDF export, read up to ``max_bytes``."""
