@@ -272,8 +272,9 @@ class BookStackClient:
         GET, HEAD and OPTIONS. An upload is retried only if every file stream can be rewound.
         The retry budget bounds the whole call from its first attempt: the attempts, the waits
         between them and the waits for a retry's token all count, no retry starts once it is
-        spent, and a retried read's timeout is cut to what is left of it (a retried write
-        keeps the full timeout, since it may be stored). Logs one line per attempt
+        spent, and a retried read without its own ``timeout`` gets only what is left of it (a
+        retried write keeps the full timeout, since it may be stored, and so does a call with
+        its own ``timeout``). Logs one line per attempt
         and one per retry. With ``max_bytes`` the body is streamed and the read stops with
         ``BookStackResponseTooLarge`` past the limit. ``timeout`` replaces the client's timeout
         for this request, retries included. With ``resend_slow=False`` a request that timed out
