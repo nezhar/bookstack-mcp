@@ -297,6 +297,48 @@ async def test_books_left_out_by_bookstack_are_noted(
     assert note.startswith("books: 99 are not on the shelf.")
 
 
+@pytest.mark.parametrize(
+    ("args", "sent"),
+    [({"add_books": [6]}, [5, 6]), ({"books": []}, []), ({"books": [6, 5]}, [6, 5])],
+)
+async def test_books_nobody_sent_are_noted(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, args: dict[str, Any], sent: list[int]
+) -> None:
+    store = ShelfStore(fake_bookstack, [5])
+
+    def put_then_someone_adds_8(request: httpx2.Request) -> dict[str, Any]:
+        answer = store.put(request)
+        store.books = [*store.books, 8]
+        return answer
+
+    fake_bookstack.add("PUT", "/api/shelves/7", put_then_someone_adds_8)
+    out = await _ok(_server(make_server), kind="shelf", id=7, **args)
+    assert _sent(fake_bookstack, "PUT") == [{"books": sent}]
+    assert [b["id"] for b in out["books"]] == [*sent, 8]
+    assert out["verified"] is False
+    assert out["notes"] == [
+        "books: 8 are on the shelf but were not sent; someone else may have added them."
+    ]
+
+
+async def test_books_in_another_order_are_noted(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    store = ShelfStore(fake_bookstack, [5, 6])
+
+    def put_reversed(request: httpx2.Request) -> dict[str, Any]:
+        answer = store.put(request)
+        store.books.reverse()
+        return answer
+
+    fake_bookstack.add("PUT", "/api/shelves/7", put_reversed)
+    out = await _ok(_server(make_server), kind="shelf", id=7, books=[5, 6])
+    assert (out["verified"], out["notes"]) == (
+        False,
+        ["books: the shelf's books are in another order than sent."],
+    )
+
+
 async def test_shelf_read_back_failure(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:

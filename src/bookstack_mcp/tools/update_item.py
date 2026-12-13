@@ -299,14 +299,22 @@ def _check(
             f"book_id: the chapter was to move to book {body['book_id']}, but it is in book "
             f"{stored.get('book_id')}."
         )
-    if shelf_books is not None:
-        on_shelf = _book_ids(stored)
-        if missing := [b for b in shelf_books if b not in on_shelf]:
+    # The API user's read-back lists exactly the books it can see, which are the ones sent.
+    on_shelf = _book_ids(stored)
+    if shelf_books is not None and on_shelf != shelf_books:
+        missing = [b for b in shelf_books if b not in on_shelf]
+        extra = [b for b in on_shelf if b not in shelf_books]
+        if missing:
             problems.append(
                 f"books: {_ids(missing)} are not on the shelf. BookStack leaves out books that do "
                 "not exist or that the API user cannot see."
             )
-        elif [b for b in on_shelf if b in shelf_books] != shelf_books:
+        if extra:
+            problems.append(
+                f"books: {_ids(extra)} are on the shelf but were not sent; someone else may have "
+                "added them."
+            )
+        if not missing and not extra:
             problems.append("books: the shelf's books are in another order than sent.")
     return problems
 
