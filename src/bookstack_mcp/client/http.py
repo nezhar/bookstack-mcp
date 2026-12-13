@@ -15,6 +15,8 @@ import ssl
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -76,6 +78,15 @@ class RawResponse:
     content: bytes
 
     @property
+    def date(self) -> datetime | None:
+        """The server's time when it answered (its ``Date`` header, to the second), if given."""
+        try:
+            date = parsedate_to_datetime(self.headers.get("date", ""))
+        except (TypeError, ValueError):
+            return None
+        return date if date.tzinfo is not None else date.replace(tzinfo=UTC)  # HTTP dates are GMT
+
+    @property
     def charset(self) -> str:
         content_type = self.headers.get("content-type", "")
         for part in content_type.split(";")[1:]:
@@ -91,6 +102,8 @@ class ListPage:
 
     data: list[dict[str, Any]] = field(default_factory=list)
     total: int = 0
+    date: datetime | None = None
+    """The server's time when it answered, from its ``Date`` header."""
 
 
 class SystemInfo(BaseModel):
@@ -476,7 +489,8 @@ class BookStackClient:
     ) -> ListPage:
         """One page of a list endpoint. ``filters={"draft": False}`` sends ``filter[draft]=0``."""
         params = list_params(count=count, offset=offset, sort=sort, filters=filters)
-        body = _json(await self._request("GET", path, params=params))
+        raw = await self._request("GET", path, params=params)
+        body = _json(raw)
         if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
             raise BookStackError(
                 f"GET {_api_path(path)} did not return a list.",
@@ -484,7 +498,7 @@ class BookStackClient:
             )
         items = [item for item in body["data"] if isinstance(item, dict)]
         total = body.get("total")
-        return ListPage(items, total if isinstance(total, int) else len(items))
+        return ListPage(items, total if isinstance(total, int) else len(items), raw.date)
 
     # System.
 

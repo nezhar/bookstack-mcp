@@ -6,6 +6,7 @@ These tests check what the client sends, never how BookStack answers.
 import json
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
@@ -107,6 +108,23 @@ async def test_list_page_query() -> None:
         "filter[book_id]": "3",
     }
     assert b"true" not in rec.last.url.query
+
+
+@pytest.mark.parametrize(
+    ("date", "expected"),
+    [
+        ("Tue, 01 Dec 2026 10:00:00 GMT", datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)),
+        ("Tue, 01 Dec 2026 10:00:00", datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)),
+        ("yesterday", None),
+        (None, None),
+    ],
+)
+async def test_list_page_tells_the_server_time(date: str | None, expected: datetime | None) -> None:
+    headers = {"Date": date} if date is not None else {}
+    rec = Recorder(httpx2.Response(200, json={"data": [], "total": 0}, headers=headers))
+    async with make_client(rec) as client:
+        listed = await client.list_page("/pages")
+    assert listed.date == expected
 
 
 async def test_get_json_encodes_booleans() -> None:

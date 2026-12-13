@@ -39,6 +39,8 @@ class FileFakeBookStack(FakeBookStack):
         super().__init__()
         self.files: dict[tuple[str, str], bytes | Callable[[httpx2.Request], bytes]] = {}
         self.images: list[dict[str, Any]] = []
+        self.date: str | None = None
+        """The `Date` header of list answers, BookStack's time when it answered."""
 
     def add_file(self, path: str, body: bytes | str | Callable[[httpx2.Request], bytes]) -> None:
         self.files[("GET", path)] = body.encode() if isinstance(body, str) else body
@@ -53,7 +55,10 @@ class FileFakeBookStack(FakeBookStack):
                 content=body(request) if callable(body) else body,
                 headers={"Content-Type": "application/octet-stream"},
             )
-        return super().handler(request)
+        response = super().handler(request)
+        if self.date and request.url.path in ("/api/pages", "/api/chapters", "/api/books"):
+            response.headers["Date"] = self.date
+        return response
 
     def list_items(self, request: httpx2.Request) -> dict[str, Any]:
         """`GET /api/pages`, `/api/chapters` or `/api/books`, from the item routes, with
@@ -374,7 +379,7 @@ async def test_rendered_export_of_a_page_that_may_include_is_refused(
     assert 'Use format "markdown" for a page or chapter' in message
     assert str(OUTSIDE) not in message and SECRET not in message
     # No included page is read: the content alone decides.
-    assert [r.url.path for r in library.requests] == ["/api/pages/1"]
+    assert [r.url.path for r in library.requests] == ["/api/pages/1", "/api/pages", "/api/pages/1"]
 
 
 async def test_page_without_stored_content_is_refused(
@@ -396,12 +401,16 @@ async def test_rendered_export_without_includes_is_allowed(
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     result = await call(server, kind="page", id=1, format="html")
     assert result.structured_content["content"] == "html of /api/pages/1"
-    # After the export the page is listed again, to see that it did not change meanwhile.
+    # The page is listed, then read; after the export it is listed again, to see that it did
+    # not change meanwhile.
     assert [r.url.path for r in library.requests] == [
+        "/api/pages/1",
+        "/api/pages",
         "/api/pages/1",
         "/api/pages/1/export/html",
         "/api/pages",
     ]
+    assert library.requests[1].url.params["filter[id]"] == "1"
     assert library.requests[-1].url.params["filter[id]"] == "1"
 
 
@@ -480,7 +489,61 @@ async def test_pages_without_an_update_time_are_not_trusted(
     includer("<p>Text</p>", library, updated_at=None)
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     message = await error(server, kind="page", id=1, format="html")
-    assert message.startswith("Export refused: this page changed while BookStack made the export")
+    assert message.startswith("Export refused: BookStack did not say when page 1 last changed")
+    assert exports(library) == []
+
+
+# BookStack's time on the list answer: the second in which every page was last updated.
+SAME_SECOND = "Tue, 01 Dec 2026 10:00:00 GMT"
+NEXT_SECOND = "Tue, 01 Dec 2026 10:00:01 GMT"
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "fmt", "where"),
+    [
+        ("page", 1, "html", "page 1"),
+        ("page", 1, "plaintext", "page 1"),
+        ("chapter", 5, "pdf", "page 20"),
+        ("book", 3, "markdown", "page 1"),
+    ],
+)
+async def test_page_updated_in_the_second_it_is_read_is_refused(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    fmt: str,
+    where: str,
+) -> None:
+    # A second edit within the same second would keep updated_at, so the check after the
+    # export could not see it.
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5))
+    library.date = SAME_SECOND
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind=kind, id=item_id, format=fmt)
+    assert message.startswith(f"Export refused: {where} changed a moment ago")
+    assert "Try again in a few seconds." in message
+    assert exports(library) == []
+
+
+async def test_description_updated_in_the_second_it_is_read_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5, updated_at="2026-11-30T08:00:00Z"))
+    library.date = SAME_SECOND
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="chapter", id=5, format="html")
+    assert message.startswith("Export refused: chapter 5 changed a moment ago")
+    assert exports(library) == []
+
+
+async def test_page_updated_before_the_second_it_is_read_is_exported(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    library.date = NEXT_SECOND
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    result = await call(server, kind="page", id=1, format="html")
+    assert result.structured_content["content"] == "html of /api/pages/1"
 
 
 async def test_markdown_export_of_a_page_or_chapter_is_not_checked(
