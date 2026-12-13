@@ -51,7 +51,8 @@ Which tools a running server offers depends on the configuration (see the
   entry allows writing.
 - Tools that need a newer BookStack than the connected one are hidden.
 
-`bookstack-mcp check` prints the tools a configuration ends up with.
+`bookstack-mcp check` prints the tools a configuration ends up with. The resources and
+prompts are in the `core` toolset; a prompt names only the tools the configuration offers.
 """
 
 
@@ -203,6 +204,21 @@ def _tool_section(spec: ToolSpec, tool: Any) -> list[str]:
     return lines
 
 
+def _prompt_section(prompt: Any) -> list[str]:
+    lines = [f"### `{prompt.name}`", ""]
+    if prompt.title:
+        lines += [f"**{_escape(prompt.title)}**", ""]
+    lines += [_escape((prompt.description or "").strip()), ""]
+    if not prompt.arguments:
+        return [*lines, "No arguments.", ""]
+    lines += ["| Argument | Required | Description |", "| --- | --- | --- |"]
+    for arg in prompt.arguments:
+        # FastMCP appends a JSON schema note after a blank line; the first paragraph is ours.
+        description = (arg.description or "").split("\n\n")[0]
+        lines.append(f"| `{arg.name}` | {'yes' if arg.required else 'no'} | {_cell(description)} |")
+    return [*lines, ""]
+
+
 class _DocSettings(Settings):
     """Settings from the arguments alone: the reference never depends on the environment."""
 
@@ -256,16 +272,22 @@ async def render() -> str:
 
     lines += ["## Resources", ""]
     if resources or templates:
+        lines += ["| URI | Type | Description |", "| --- | --- | --- |"]
         for res in resources:
-            lines.append(f"- `{res.uri}`: {_cell(res.description or res.name)}")
+            lines.append(
+                f"| `{res.uri}` | `{res.mime_type}` | {_cell(res.description or res.name)} |"
+            )
         for tpl in templates:
-            lines.append(f"- `{tpl.uri_template}`: {_cell(tpl.description or tpl.name)}")
+            lines.append(
+                f"| `{tpl.uri_template}` | `{tpl.mime_type}` "
+                f"| {_cell(tpl.description or tpl.name)} |"
+            )
     else:
         lines.append("None yet.")
     lines += ["", "## Prompts", ""]
     if prompts:
         for prompt in prompts:
-            lines.append(f"- `{prompt.name}`: {_cell(prompt.description or '')}")
+            lines += _prompt_section(prompt)
     else:
         lines.append("None yet.")
     return "\n".join(lines).rstrip() + "\n"

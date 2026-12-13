@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -169,22 +170,12 @@ async def read_page(
     name = str(page.get("name") or "")
     notes: list[str] = []
 
-    if grep is not None or format != "markdown" or source.field == "markdown":
+    if grep is not None or format != "markdown":
         text, field = source.text, source.field
     else:
-        try:
-            export = await deps.client.get_text(
-                f"/pages/{page_id}/export/markdown", max_bytes=MAX_EXPORT_BYTES
-            )
-        except BookStackForbidden:  # the role can view the page but not export it
-            text, field = source.text, source.field
-            notes.append(EXPORT_DENIED_NOTE)
-        except BookStackResponseTooLarge:  # the source is in hand already
-            text, field = source.text, source.field
-            notes.append(EXPORT_TOO_LARGE_NOTE)
-        else:
-            text, field = strip_export_title(export, name), "markdown"
-            notes.append(HTML_ANCHOR_NOTE)
+        view = await markdown_view(deps, page_id, name, source)
+        text, field = view.text, view.field
+        notes += view.notes
 
     heading: Heading | None = None
     section_name: str | None = None
@@ -257,6 +248,37 @@ async def read_page(
         truncated=truncated,
         notes=notes,
     )
+
+
+@dataclass(frozen=True)
+class MarkdownView:
+    """A page's markdown view, where it came from, and notes for the reader."""
+
+    text: str
+    field: SourceField
+    """`markdown` for markdown, `html` when it is the stored HTML (no export permission, or
+    an export too large)."""
+    notes: list[str]
+
+
+async def markdown_view(deps: Deps, page_id: int, name: str, source: PageSource) -> MarkdownView:
+    """The page's own markdown, or BookStack's markdown export of its stored HTML.
+
+    Neither resolves page includes: they stay as written, so no page outside the scope can
+    be pulled in. An HTML page gives its stored HTML instead without the "Export content"
+    permission, or when the export is larger than `MAX_EXPORT_BYTES`.
+    """
+    if source.field == "markdown":
+        return MarkdownView(source.text, source.field, [])
+    try:
+        export = await deps.client.get_text(
+            f"/pages/{page_id}/export/markdown", max_bytes=MAX_EXPORT_BYTES
+        )
+    except BookStackForbidden:  # the role can view the page but not export it
+        return MarkdownView(source.text, source.field, [EXPORT_DENIED_NOTE])
+    except BookStackResponseTooLarge:  # the source is in hand already
+        return MarkdownView(source.text, source.field, [EXPORT_TOO_LARGE_NOTE])
+    return MarkdownView(strip_export_title(export, name), "markdown", [HTML_ANCHOR_NOTE])
 
 
 def _find_section(

@@ -20,6 +20,7 @@ __all__ = [
     "ContentNode",
     "Tag",
     "browse",
+    "browse_book",
     "escape_like",
 ]
 
@@ -216,7 +217,8 @@ async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
     )
 
 
-async def _book(deps: Deps, book_id: int) -> BrowseResult:
+async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
+    """The book level of `browse`: the book's tags, chapters and pages, after the scope check."""
     await deps.scope.require(book_id)
     book = await deps.client.get_json(f"/books/{book_id}")
     slug = str(book.get("slug", ""))
@@ -311,7 +313,7 @@ async def browse(
     if shelf_id is not None:
         return await _shelf(deps, shelf_id)
     if book_id is not None:
-        return await _book(deps, book_id)
+        return await browse_book(deps, book_id)
     if chapter_id is not None:
         return await _chapter(deps, chapter_id)
     return await _library(deps, name_contains, offset, count)

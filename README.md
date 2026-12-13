@@ -6,6 +6,7 @@ What an assistant can do with it:
 
 - **Find:** full-text search with BookStack's query syntax (tags, filters, scoped to a book or chapter), browse shelves, books and chapters, list tags and recently changed pages.
 - **Read:** pages as markdown, as a heading outline or as their stored source, in chunks, by section, or grep for exact text.
+- **Resources and prompts:** a page as markdown (`bookstack://page/{page_id}`), a book's table of contents (`bookstack://book/{book_id}`) and facts about the instance (`bookstack://instance`); prompts to draft a page, review a page, summarize a book and find stale pages.
 - **Write:** create pages, change part of a page by exact find-and-replace, append to a page or a section, rename, move, retag or replace a page. Every edit can be previewed with a dry run, refuses to shrink a page by more than half unless told to, and re-reads the page to verify the write. Passing the `updated_at` from the read as `expected_updated_at` makes an edit refuse a page that changed since; this is a check before the write, not a lock, because BookStack has no conditional update.
 - **Organise** (toolset `structure`, off by default): create books and chapters; rename, describe or retag books, chapters and shelves; move chapters between books; add, remove or reorder a shelf's books. A new book list for a shelf replaces only the books the API user can see; BookStack keeps the others on the shelf, after the new list. Adding or removing a few books reads the shelf and sends its whole new list; calls to this server wait for each other, but a change someone else makes to the shelf in between is undone. As with page edits, reading first is a check, not a lock, because BookStack has no conditional update.
 
@@ -127,7 +128,7 @@ Ids are in the BookStack API's answers (`GET /api/shelves`, `GET /api/books`) an
 - A book entry decides for its book, whatever shelves the book is on. A book on several listed shelves can be written when any of them says `write`.
 - Pages and chapters belong to their book, attachments to their page's book. A shelf itself is only shown when it is listed.
 - `BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `read`.
-- An invalid entry stops the server at startup with a message naming the entry's position. So does a set but empty value, such as `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset: unset the variable for no limit. The startup log line shows the entries as ids and modes only.
+- An invalid entry stops the server at startup with a message naming the entry's position. So does a set but empty value, such as `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset: unset the variable for no limit. The startup log line and the `bookstack://instance` resource show the entries as ids and modes only.
 
 What a client of the server sees:
 
@@ -135,7 +136,7 @@ What a client of the server sees:
 - Editing a page needs `write` on the page's book, creating one needs `write` on the book or on the chapter's book, and moving one needs `write` on both books. A write to a `read` book fails before anything is written, with an error saying that the book is read-only for this server.
 - Changing a book or chapter, or creating a chapter, needs `write` on its book; moving a chapter needs `write` on both books. Changing a shelf needs a `write` entry for that shelf, and every book that joins or leaves the shelf needs `write` already, because a book on a shelf entry gets that entry's mode; the server reads the shelf again right after the change. `create_book` is hidden while a scope is set, because the new book would be outside it.
 - Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
-- Page includes (`{{@<page id>}}`) stay as written: `read_page` returns the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
+- Page includes (`{{@<page id>}}`) stay as written: `read_page` and the page resource return the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
 - `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them. When there is more than that, a note in the answer says what was left unchecked and how to narrow the request. A search with `book_id` or `chapter_id` inside the scope pages through BookStack's results as without a scope.
 
 The scope is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.
