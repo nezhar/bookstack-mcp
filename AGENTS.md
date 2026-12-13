@@ -214,6 +214,7 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.
 - The default API rate limit is 180 requests per minute per user (`API_REQUESTS_PER_MIN`).
 - A page's permanent link is `{base_url}/link/{page_id}`.
+- Comments (`/api/comments`, 25.11+) have a page-wide `id` and a `local_id` numbering them on their page; `reply_to` and `parent_id` take the parent's `local_id`, and an unknown `reply_to` silently starts a new thread. `GET /api/pages/{id}` lists the page's comments as `active` and `archived` trees. Only top-level comments can be archived. `content_ref` is stored only when it matches `^bkmrk-(.*?):\d+:(\d*-\d*)?$`; `content/anchor.py` describes the format.
 - Images may be JPEG, PNG, GIF, WebP or AVIF, up to `FILE_UPLOAD_SIZE_LIMIT` MB (default 50).
 
 ## Testing rules
