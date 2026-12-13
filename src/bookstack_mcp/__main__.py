@@ -24,6 +24,7 @@ from bookstack_mcp.client.errors import (
 )
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.logs import setup_logging
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
 
 logger = logging.getLogger("bookstack_mcp")
@@ -148,21 +149,40 @@ async def startup_system(settings: Settings, client: BookStackClient) -> SystemI
     return system
 
 
+async def startup_scope(settings: Settings, client: BookStackClient) -> Scope:
+    """The configured scope, with its shelves read once if BookStack answers in time.
+
+    A shelf that is not read here covers no books until a later check reads it.
+    """
+    scope = Scope.from_settings(settings, client)
+    if scope.shelf_ids:
+        try:
+            async with asyncio.timeout(SYSTEM_DEADLINE_S):
+                await scope.refresh()
+        except TimeoutError:
+            logger.warning(
+                f"the shelves in BOOKSTACK_MCP_SCOPE could not be read within "
+                f"{SYSTEM_DEADLINE_S:g} s; they cover no books until a later check reads them"
+            )
+    return scope
+
+
 async def serve(settings: Settings) -> None:
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
     async with make_client(settings, timeout=timeout, retry=_NO_RETRY) as probe:
         system = await startup_system(settings, probe)
     async with make_client(settings) as client:
-        mcp = build_server(settings, client, system)
-        logger.info(
-            "starting the MCP server over stdio",
-            extra={
-                "version": system.version,
-                "toolsets": sorted(settings.toolsets),
-                "read_only": settings.read_only,
-                "allow_delete": settings.allow_delete,
-            },
-        )
+        scope = await startup_scope(settings, client)
+        mcp = build_server(settings, client, system, scope=scope)
+        extra: dict[str, object] = {
+            "version": system.version,
+            "toolsets": sorted(settings.toolsets),
+            "read_only": settings.read_only,
+            "allow_delete": settings.allow_delete,
+        }
+        if scope.active:
+            extra["scope"] = scope.describe()
+        logger.info("starting the MCP server over stdio", extra=extra)
         await mcp.run_stdio_async(show_banner=False)
 
 
@@ -181,16 +201,26 @@ async def check(settings: Settings) -> int:
             out(f"Check failed: {exc.message}")
             out(f"Hint: {exc.hint}")
             return 1
-        mcp = build_server(settings, client, system)
+        scope = Scope.from_settings(settings, client)
+        shelves = {status.shelf_id: status for status in await scope.refresh()}
+        mcp = build_server(settings, client, system, scope=scope)
         tools = sorted(t.name for t in await mcp.list_tools())
     out(f"BookStack version: {system.version}")
     out(f"BookStack URL: {settings.url}")
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
+    if scope.active:
+        out(f"Scope: {', '.join(scope.describe())}")
+    for shelf_id, status in shelves.items():
+        books = "could not be read" if status.books is None else f"{status.books} book(s)"
+        out(f"Scope shelf {shelf_id}: {books}")
     out(f"Tools ({len(tools)}): {', '.join(tools) or 'none'}")
     if system.version_tuple < (26, 5, 0):
         out(f"Warning: supported BookStack versions are {SUPPORTED_VERSIONS}")
-    return 0
+    failed = [status for status in shelves.values() if status.error is not None]
+    for status in failed:
+        out(f"Check failed: shelf {status.shelf_id} in BOOKSTACK_MCP_SCOPE: {status.error}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

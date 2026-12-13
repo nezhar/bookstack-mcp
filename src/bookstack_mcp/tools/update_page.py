@@ -164,6 +164,13 @@ async def update_page(
             "Nothing to update: give at least one of name, markdown, html, tags, book_id, "
             "chapter_id or priority."
         )
+    if deps.scope.active:
+        # A move needs write on the target's book here, and on the page's own book, which
+        # both write paths below check after reading the page.
+        if book_id is not None:
+            await deps.scope.require(book_id, write=True)
+        if chapter_id is not None:
+            await deps.scope.chapter(chapter_id, write=True)
 
     changed = [k for k in ("name",) if k in meta]
     if content_field is not None:
@@ -238,8 +245,9 @@ async def update_page(
     # The same per-page lock as write_page: a guarded update sees an earlier one's write.
     async with deps.page_locks(page_id):
         page: Mapping[str, Any] | None = None
-        if expected_updated_at is not None or dry_run:
+        if expected_updated_at is not None or dry_run or deps.scope.active:
             page = await deps.client.get_json(f"/pages/{page_id}")
+            await deps.scope.require(page.get("book_id"), write=True, via="page")
             try:
                 check_stale(str(page.get("updated_at")), expected_updated_at)
             except PageStale as exc:

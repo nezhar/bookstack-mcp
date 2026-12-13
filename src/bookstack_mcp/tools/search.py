@@ -13,6 +13,10 @@ from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 PREVIEW_MAX_CHARS = 300
+SCOPED_PAGE_SIZE = 100
+"""BookStack's largest search page, used to read results for filtering by the scope."""
+SCOPED_MAX_REQUESTS = 5
+"""Most search requests one call sends to fill a page while the scope drops results."""
 
 _TAG = re.compile(r"<[^>]*>")
 _SPACE = re.compile(r"\s+")
@@ -137,14 +141,60 @@ async def search(
     else:
         path = "/search"
 
+    if deps.scope.active:
+        if book_id is not None and not await deps.scope.can_read(book_id):
+            # What BookStack answers for a book that does not exist.
+            return SearchResults(total=0, page=page, count=0, has_more=False, results=[])
+        return await _scoped_search(deps, path, query, page, count)
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
-    items = body.get("data") or [] if isinstance(body, dict) else []
-    total = int(body.get("total") or 0) if isinstance(body, dict) else 0
-    results = [_result(item, deps) for item in items if isinstance(item, dict) and "id" in item]
+    items, total = _hits(body)
+    results = [_result(item, deps) for item in items]
     return SearchResults(
         total=total,
         page=page,
         count=len(results),
         has_more=page * count < total,
+        results=results,
+    )
+
+
+def _hits(body: Any) -> tuple[list[dict[str, Any]], int]:
+    """The usable hits of a search response, and its total."""
+    if not isinstance(body, dict):
+        return [], 0
+    items = body.get("data") or []
+    hits = [item for item in items if isinstance(item, dict) and "id" in item]
+    return hits, int(body.get("total") or 0)
+
+
+async def _scoped_search(deps: Deps, path: str, query: str, page: int, count: int) -> SearchResults:
+    """Search with `BOOKSTACK_MCP_SCOPE` set: results outside the scope are left out.
+
+    `page` and `count` page the results inside the scope. They are found by reading
+    BookStack's results from the start, 100 at a time, until the requested page is full and
+    one more result shows there is more, or BookStack has no more, or after
+    `SCOPED_MAX_REQUESTS` requests. `total` counts the results inside the scope found so
+    far: exact when BookStack had no more results, a lower bound when the reading stopped
+    early. A book or chapter outside the scope gives no results, as a missing one does.
+    """
+    readable = await deps.scope.readable_books()
+    wanted = page * count
+    kept: list[dict[str, Any]] = []
+    for raw_page in range(1, SCOPED_MAX_REQUESTS + 1):
+        body = await deps.client.get_json(
+            path, {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
+        )
+        items, raw_total = _hits(body)
+        kept += [item for item in items if deps.scope.search_hit_in_scope(item, readable)]
+        if len(kept) > wanted:
+            break
+        if len(items) < SCOPED_PAGE_SIZE or raw_page * SCOPED_PAGE_SIZE >= raw_total:
+            break
+    results = [_result(item, deps) for item in kept[wanted - count : wanted]]
+    return SearchResults(
+        total=len(kept),
+        page=page,
+        count=len(results),
+        has_more=len(kept) > wanted,
         results=results,
     )

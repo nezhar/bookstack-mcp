@@ -1,4 +1,4 @@
-"""The FastMCP app: tool registration, toolsets, read-only mode and version gating.
+"""The FastMCP app: tool registration, toolsets, read-only mode, scope and version gating.
 
 `build_server` registers every `ToolSpec` (from `bookstack_mcp.tools`, or the ones passed in)
 through `register_tool`, then hides tools with FastMCP's server-level visibility filters,
@@ -7,7 +7,9 @@ in this order (a later filter wins):
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
 3. `mcp.disable(tags={"destructive"})` unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
-4. `mcp.disable(names=...)` for tools whose `needs` the BookStack version lacks.
+4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
+   `mcp.disable(tags={"write"})` when no entry allows writing.
+5. `mcp.disable(names=...)` for tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
 the lifespan context and `CurrentDeps()` injects.
@@ -28,6 +30,7 @@ from fastmcp.tools import Tool, ToolResult
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Settings
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools import Deps, ToolSpec, discover_tools, tool_call
 from bookstack_mcp.tools._base import DEPS_KEY
 
@@ -68,13 +71,17 @@ def build_server(
     system_info: SystemInfo,
     *,
     tools: Sequence[ToolSpec] | None = None,
+    scope: Scope | None = None,
 ) -> FastMCP[dict[str, Any]]:
-    """Build the server. `tools` defaults to every tool in `bookstack_mcp.tools`.
+    """Build the server. `tools` defaults to every tool in `bookstack_mcp.tools`, `scope` to
+    the one `settings` configure (pass one to read its shelves first, or to set its clock).
 
     The caller owns `client` and closes it after the server stops.
     """
     specs = discover_tools() if tools is None else list(tools)
-    deps = Deps(settings=settings, client=client, system=system_info)
+    if scope is None:
+        scope = Scope.from_settings(settings, client)
+    deps = Deps(settings=settings, client=client, system=system_info, scope=scope)
 
     @asynccontextmanager
     async def lifespan(server: FastMCP[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
@@ -99,6 +106,12 @@ def build_server(
         mcp.disable(tags={"write"})
     if not settings.allow_delete:
         mcp.disable(tags={"destructive"})
+    if scope.active:
+        instance_wide = {spec.name for spec in specs if spec.instance_wide}
+        if instance_wide:
+            mcp.disable(names=instance_wide)
+        if not scope.grants_write:
+            mcp.disable(tags={"write"})
 
     features = system_info.features
     gated = sorted(spec.name for spec in specs if spec.missing_features(features))

@@ -1,0 +1,385 @@
+"""BOOKSTACK_MCP_SCOPE: parsing the setting, and which books the scope lets the server reach.
+
+Shelves are read through a real `BookStackClient` on a mock transport; what BookStack's shelf
+endpoint returns is proven in tests/integration/test_scope.py.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+
+from bookstack_mcp.client import BookStackClient, BookStackNotFound, RetryPolicy
+from bookstack_mcp.config import ConfigError, ScopeEntry, Settings, parse_scope
+from bookstack_mcp.scope import SHELF_REFRESH_S, SHELF_RETRY_S, Scope, ScopeError
+
+BASE_URL = "https://docs.example.com"
+
+# -- parsing ---------------------------------------------------------------------------
+
+
+def entry(kind: str, item_id: int, mode: str) -> ScopeEntry:
+    return ScopeEntry.model_validate({"kind": kind, "id": item_id, "mode": mode})
+
+
+def test_parse_scope_reads_shelves_and_books() -> None:
+    assert parse_scope("shelf:3=read,book:12=write") == (
+        entry("shelf", 3, "read"),
+        entry("book", 12, "write"),
+    )
+
+
+def test_parse_scope_ignores_case_spaces_and_empty_items() -> None:
+    assert parse_scope(" Shelf : 3 = READ , ,book:012=Write, ") == (
+        entry("shelf", 3, "read"),
+        entry("book", 12, "write"),
+    )
+
+
+def test_entries_print_as_ids_and_modes() -> None:
+    assert [str(e) for e in parse_scope("shelf:3=read,book:12=write")] == [
+        "shelf:3=read",
+        "book:12=write",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (" , ", "must list at least one entry"),
+        ("shelf3=read", "entry 1 is not of the form shelf:<id>=read|write"),
+        ("book:12", "entry 1 is not of the form"),
+        ("book:-1=read", "entry 1 is not of the form"),
+        ("book:1.5=read", "entry 1 is not of the form"),
+        ("book:12=write,page:4=read", "entry 2 must start with shelf or book"),
+        ("bookshelf:4=read", "entry 1 must start with shelf or book"),
+        ("book:0=read", "entry 1 needs an id that is a whole number from 1 up"),
+        ("book:" + "9" * 19 + "=read", "entry 1 needs an id"),
+        ("book:" + "0" * 5000 + "=read", "entry 1 needs an id"),
+        ("book:12=admin", "entry 1 must end in =read or =write"),
+        ("book:12=read,shelf:12=read,book:12=write", "entries 1 and 3 name the same book"),
+    ],
+)
+def test_parse_scope_rejects(raw: str, message: str) -> None:
+    with pytest.raises(ValueError, match="^.*" + message.replace("|", r"\|")):
+        parse_scope(raw)
+
+
+def test_parse_scope_lists_every_problem() -> None:
+    with pytest.raises(ValueError) as info:
+        parse_scope("book:1=read,nope,book:2=maybe")
+    assert str(info.value) == (
+        "entry 2 is not of the form shelf:<id>=read|write or book:<id>=read|write; "
+        "entry 3 must end in =read or =write"
+    )
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in list(os.environ):
+        if name.startswith("BOOKSTACK_"):
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOOKSTACK_URL", BASE_URL)
+    monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_SECRET", "secret")
+
+
+@pytest.mark.usefixtures("env")
+def test_setting_is_unset_by_default() -> None:
+    assert Settings.load().scope is None
+
+
+@pytest.mark.usefixtures("env")
+def test_setting_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "shelf:3=read,book:12=write")
+    assert Settings.load().scope == (entry("shelf", 3, "read"), entry("book", 12, "write"))
+
+
+@pytest.mark.usefixtures("env")
+def test_invalid_setting_stops_startup_without_its_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:4242=read,shelf:4243=everything")
+    with pytest.raises(ConfigError) as info:
+        Settings.load()
+    message = str(info.value)
+    assert message == (
+        "invalid configuration: BOOKSTACK_MCP_SCOPE: entry 2 must end in =read or =write"
+    )
+    assert "4243" not in message and "everything" not in message
+
+
+# -- resolution ------------------------------------------------------------------------
+
+
+class Shelves:
+    """A fake `GET /api/shelves/{id}`: the books per shelf, or an error status."""
+
+    def __init__(self, **shelves: list[int] | int) -> None:
+        self.shelves: dict[int, list[int] | int] = {
+            int(k.removeprefix("s")): v for k, v in shelves.items()
+        }
+        self.requests: list[str] = []
+
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request.url.path)
+        shelf_id = int(request.url.path.rsplit("/", 1)[1])
+        books = self.shelves.get(shelf_id, 404)
+        if isinstance(books, int):
+            return httpx2.Response(books, json={"error": {"code": books, "message": "No"}})
+        return httpx2.Response(
+            200,
+            json={
+                "id": shelf_id,
+                "books": [{"id": b, "name": f"B{b}", "slug": "b"} for b in books],
+            },
+        )
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+async def make_scope() -> AsyncIterator[Callable[..., Scope]]:
+    clients: list[BookStackClient] = []
+
+    def factory(raw: str | None, shelves: Shelves | None = None, **kwargs: Any) -> Scope:
+        fake = shelves or Shelves()
+        client = BookStackClient(
+            BASE_URL,
+            "id",
+            "secret",
+            transport=httpx2.MockTransport(fake.handler),
+            retry=RetryPolicy(max_attempts=1),
+        )
+        clients.append(client)
+        entries = parse_scope(raw) if raw is not None else None
+        return Scope(entries, client, **kwargs)
+
+    yield factory
+    for client in clients:
+        await client.aclose()
+
+
+async def test_no_scope_allows_everything_without_requests(make_scope: Any) -> None:
+    shelves = Shelves()
+    scope = make_scope(None, shelves)
+    assert not scope.active
+    assert scope.grants_write
+    assert await scope.mode(5) == "write"
+    await scope.require(5, write=True)
+    await scope.require(None, write=True, via="page")
+    scope.require_shelf(9)
+    assert await scope.refresh() == []
+    assert shelves.requests == []
+
+
+async def test_book_entries(make_scope: Any) -> None:
+    scope = make_scope("book:1=read,book:2=write")
+    assert scope.active
+    assert [await scope.mode(b) for b in (1, 2, 3)] == ["read", "write", None]
+    assert await scope.can_read(1) and not await scope.can_write(1)
+    assert await scope.can_write(2)
+    assert not await scope.can_read(3)
+    assert await scope.readable_books() == {1, 2}
+
+
+async def test_odd_book_ids_are_outside(make_scope: Any) -> None:
+    scope = make_scope("book:1=write")
+    for odd in (None, "1", True, 1.0):
+        assert await scope.mode(odd) is None
+
+
+async def test_shelf_covers_its_books(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=read", Shelves(s7=[1, 2]))
+    assert [await scope.mode(b) for b in (1, 2, 3)] == ["read", "read", None]
+    assert await scope.readable_books() == {1, 2}
+    assert scope.shelf_ids == {7}
+
+
+async def test_book_entry_wins_over_shelf_entry(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1, 2], s8=[3, 4])
+    scope = make_scope("shelf:7=write,book:1=read,shelf:8=read,book:3=write", shelves)
+    assert [await scope.mode(b) for b in (1, 2, 3, 4)] == ["read", "write", "write", "read"]
+
+
+async def test_write_wins_between_shelves(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=read,shelf:8=write", Shelves(s7=[1, 2], s8=[2]))
+    assert await scope.mode(1) == "read"
+    assert await scope.mode(2) == "write"
+
+
+async def test_read_only_turns_every_entry_into_read(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=write,book:2=write", Shelves(s7=[1]), read_only=True)
+    assert scope.describe() == ["shelf:7=read", "book:2=read"]
+    assert not scope.grants_write
+    assert await scope.mode(1) == "read"
+    assert await scope.mode(2) == "read"
+
+
+async def test_grants_write(make_scope: Any) -> None:
+    assert not make_scope("shelf:7=read,book:1=read").grants_write
+    assert make_scope("shelf:7=read,book:1=write").grants_write
+    assert make_scope("shelf:7=write").grants_write
+
+
+async def test_shelves_are_read_again_after_the_interval(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1])
+    clock = Clock()
+    scope = make_scope("shelf:7=read", shelves, clock=clock)
+    assert not await scope.can_read(2)
+    shelves.shelves[7] = [1, 2]  # a book is added to the shelf
+    clock.now += SHELF_REFRESH_S - 1
+    assert not await scope.can_read(2)
+    assert shelves.requests == ["/api/shelves/7"]
+    clock.now += 1
+    assert await scope.can_read(2)
+    assert shelves.requests == ["/api/shelves/7"] * 2
+
+
+async def test_refresh_interval_is_injectable(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1])
+    scope = make_scope("shelf:7=read", shelves, refresh_s=0)
+    await scope.mode(1)
+    await scope.mode(1)
+    assert len(shelves.requests) == 2
+
+
+async def test_book_entries_need_no_shelf_request(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1])
+    scope = make_scope("shelf:7=read,book:2=write", shelves)
+    assert await scope.mode(2) == "write"
+    assert shelves.requests == []
+
+
+async def test_unreadable_shelf_covers_no_books_and_is_retried_soon(
+    make_scope: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    shelves = Shelves(s7=[1], s8=503)
+    clock = Clock()
+    scope = make_scope("shelf:7=read,shelf:8=write", shelves, clock=clock)
+    statuses = await scope.refresh()
+    assert [(s.shelf_id, s.books) for s in statuses] == [(7, 1), (8, None)]
+    assert "HTTP 503" in (statuses[1].error or "")
+    assert await scope.mode(1) == "read"
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.shelf_id == 8  # type: ignore[attr-defined]
+
+    shelves.shelves[8] = [1]
+    clock.now += SHELF_RETRY_S
+    assert await scope.mode(1) == "write"
+
+
+async def test_failed_refresh_drops_the_books_it_had(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1])
+    clock = Clock()
+    scope = make_scope("shelf:7=write", shelves, clock=clock)
+    assert await scope.can_write(1)
+    shelves.shelves[7] = 404
+    clock.now += SHELF_REFRESH_S
+    assert not await scope.can_read(1)
+
+
+async def test_concurrent_checks_read_the_shelves_once(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1], s8=[2])
+    scope = make_scope("shelf:7=read,shelf:8=read", shelves)
+    await asyncio.gather(*(scope.mode(1) for _ in range(5)))
+    assert sorted(shelves.requests) == ["/api/shelves/7", "/api/shelves/8"]
+
+
+async def test_require_outside_looks_missing(make_scope: Any) -> None:
+    scope = make_scope("book:1=read")
+    for via, message in (("page", "Page not found."), ("chapter", "Chapter not found.")):
+        for write in (False, True):
+            with pytest.raises(BookStackNotFound) as info:
+                await scope.require(9, write=write, via=via)
+            assert (info.value.message, info.value.status, info.value.code) == (message, 404, 404)
+    with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Book not found\. Hint"):
+        await scope.require(9)
+
+
+async def test_require_write_on_a_book_named_outside_the_scope(make_scope: Any) -> None:
+    scope = make_scope("book:1=write")
+    with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's scope"):
+        await scope.require(9, write=True)
+
+
+async def test_require_write_on_a_read_book(make_scope: Any) -> None:
+    scope = make_scope("book:1=read,book:2=write")
+    await scope.require(1)
+    await scope.require(2, write=True, via="page")
+    with pytest.raises(ScopeError, match=r"^Book 1 is read-only for this server"):
+        await scope.require(1, write=True, via="page")
+
+
+async def test_require_shelf(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=read,book:1=write")
+    scope.require_shelf(7)
+    with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Shelf not found\. Hint"):
+        scope.require_shelf(8)
+
+
+async def test_search_hits(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=read,book:1=write", Shelves(s7=[2]))
+    readable = await scope.readable_books()
+    assert readable == {1, 2}
+
+    def hit(kind: str, item_id: int, **fields: Any) -> dict[str, Any]:
+        return {"type": kind, "id": item_id, **fields}
+
+    kept = [
+        hit("page", 10, book_id=2),
+        hit("page", 11, book={"id": 1, "name": "B"}),
+        hit("chapter", 12, book_id=1),
+        hit("book", 2),
+        hit("bookshelf", 7),
+    ]
+    dropped = [
+        hit("page", 20, book_id=3),
+        hit("page", 21),
+        hit("chapter", 22, book_id=3),
+        hit("book", 3),
+        hit("bookshelf", 8),
+        hit("attachment", 1, book_id=1),
+    ]
+    assert all(scope.search_hit_in_scope(h, readable) for h in kept)
+    assert not any(scope.search_hit_in_scope(h, readable) for h in dropped)
+
+
+async def test_page_and_chapter_are_read_and_checked() -> None:
+    items = {
+        "/api/pages/10": {"id": 10, "book_id": 1, "name": "Read"},
+        "/api/pages/20": {"id": 20, "book_id": 2, "name": "Write"},
+        "/api/pages/90": {"id": 90, "book_id": 9, "name": "Outside"},
+        "/api/chapters/91": {"id": 91, "book_id": 9, "name": "Outside"},
+        "/api/chapters/11": {"id": 11, "book_id": 1, "name": "Read"},
+    }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=items[request.url.path])
+
+    async with BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(handler)
+    ) as client:
+        scope = Scope(parse_scope("book:1=read,book:2=write"), client)
+        assert (await scope.page(10))["name"] == "Read"
+        assert (await scope.page(20, write=True))["name"] == "Write"
+        assert (await scope.chapter(11))["name"] == "Read"
+        with pytest.raises(ScopeError, match=r"^Book 1 is read-only"):
+            await scope.page(10, write=True)
+        with pytest.raises(ScopeError, match=r"^Book 1 is read-only"):
+            await scope.chapter(11, write=True)
+        with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Page not found\. "):
+            await scope.page(90)
+        with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Chapter not found\. "):
+            await scope.chapter(91, write=True)

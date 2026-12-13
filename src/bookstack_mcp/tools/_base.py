@@ -31,6 +31,7 @@ from bookstack_mcp.config import Settings, Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import EditingError
 from bookstack_mcp.logs import request_scope
+from bookstack_mcp.scope import Scope, ScopeError
 
 __all__ = [
     "FEATURE_NAMES",
@@ -82,6 +83,8 @@ class Deps:
     client: BookStackClient
     system: SystemInfo
     """`/api/system` as read at startup (or the fallback when BookStack was unreachable)."""
+    scope: Scope
+    """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
     """Serialises page writes (`tools.page_write.write_page`) within this process."""
 
@@ -115,7 +118,7 @@ def to_tool_error(exc: Exception) -> ToolError | None:
     """The `ToolError` for an expected failure, or `None` for an unexpected one.
 
     BookStack errors keep the status, BookStack's message, its field errors and the hint.
-    Editing and chunk errors already say what is wrong and how to fix it.
+    Editing, chunk and scope errors already say what is wrong and how to fix it.
     """
     if isinstance(exc, BookStackError):
         status = f" (HTTP {exc.status})" if exc.status is not None else ""
@@ -125,7 +128,7 @@ def to_tool_error(exc: Exception) -> ToolError | None:
             parts.append(f"Field errors: {fields}.")
         parts.append(f"Hint: {exc.hint}")
         return ToolError(" ".join(parts), log_level=logging.WARNING)
-    if isinstance(exc, EditingError | InvalidChunkRequest):
+    if isinstance(exc, EditingError | InvalidChunkRequest | ScopeError):
         return ToolError(str(exc), log_level=logging.WARNING)
     return None
 
@@ -185,6 +188,7 @@ class ToolSpec:
     open_world: bool
     needs: frozenset[str]
     title: str | None
+    instance_wide: bool = False
 
     @property
     def tags(self) -> set[str]:
@@ -219,6 +223,7 @@ def tool(
     idempotent: bool = False,
     open_world: bool = False,
     needs: Iterable[str] = (),
+    instance_wide: bool = False,
     name: str | None = None,
     title: str | None = None,
 ) -> Callable[[ToolFn], ToolSpec]:
@@ -232,6 +237,9 @@ def tool(
       (read-only tools always are).
     - `open_world`: the tool reaches beyond BookStack, such as fetching a URL.
     - `needs`: `Features` field names the tool requires; on an older BookStack it is hidden.
+    - `instance_wide`: the tool returns data about the whole instance that the scope cannot
+      narrow to its books (such as every tag in use); it is hidden while
+      `BOOKSTACK_MCP_SCOPE` is set.
     """
     needed = frozenset(needs)
     unknown = needed - FEATURE_NAMES
@@ -253,6 +261,7 @@ def tool(
             open_world=open_world,
             needs=needed,
             title=title,
+            instance_wide=instance_wide,
         )
 
     return decorate

@@ -26,7 +26,7 @@ The assistant acts as a BookStack user, so it sees and changes exactly what that
    - View permissions on the shelves, books, chapters and pages it may read.
    - Create and update permissions only where it may write. Leave them out entirely for a read-only assistant, and leave delete permissions out.
 
-   Asset permissions on the role apply everywhere; to limit the assistant to some books, grant them on those books' own permissions instead.
+   Asset permissions on the role apply everywhere; to limit the assistant to some books, grant them on those books' own permissions instead. [`BOOKSTACK_MCP_SCOPE`](#limiting-the-server-to-some-shelves-and-books) can narrow the server further, but it is an extra layer, not a replacement for these permissions.
 2. **Create a user** for the assistant (Settings, Users, Add New User) and give it only that role.
 3. **Create an API token** on that user: Settings, Users, the user, API Tokens, Create Token. BookStack shows the token secret only once; copy the token ID and the secret.
 
@@ -101,6 +101,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. All current tools are in `core`; the tool reference shows each tool's toolset. |
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | `true` shows destructive (delete) tools; they stay hidden otherwise, and always in read-only mode. |
+| `BOOKSTACK_MCP_SCOPE` | unset | Limits the server to some shelves and books, each read-only or writable: comma-separated `shelf:<id>=read` or `=write` and `book:<id>=read` or `=write` entries, such as `shelf:3=read,book:12=write`. Unset: everything the API user may reach. See [Limiting the server to some shelves and books](#limiting-the-server-to-some-shelves-and-books). |
 | `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends per minute (1 to 10000). Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
@@ -109,6 +110,32 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
 
 Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left.
+
+### Limiting the server to some shelves and books
+
+`BOOKSTACK_MCP_SCOPE` lists the shelves and books the server may reach by id, each `read` (read only) or `write` (read and write):
+
+```sh
+BOOKSTACK_MCP_SCOPE=shelf:3=read,book:12=write
+```
+
+Ids are in the BookStack API's answers (`GET /api/shelves`, `GET /api/books`) and in the results of `browse` and `search`.
+
+- A shelf entry covers the books on the shelf. The server reads the shelf at startup and again every five minutes, so a book added to the shelf is covered within about five minutes. A shelf the server cannot read covers no books until it can read it, and `bookstack-mcp check` fails.
+- A book entry decides for its book, whatever shelves the book is on. A book on several listed shelves can be written when any of them says `write`.
+- Pages and chapters belong to their book. A shelf itself is only shown when it is listed.
+- `BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `read`.
+- An invalid entry stops the server at startup with a message naming the entry's position. The startup log line shows the entries as ids and modes only.
+
+What a client of the server sees:
+
+- Nothing outside the scope: `search`, `browse` and `recent_changes` leave it out, and reading an item outside it by id fails exactly like reading a missing item.
+- Editing a page needs `write` on the page's book, creating one needs `write` on the book or on the chapter's book, and moving one needs `write` on both books. A write to a `read` book fails before anything is written, with an error saying that the book is read-only for this server.
+- Without any `write` entry the write tools are hidden, as in read-only mode. `list_tags` is hidden while a scope is set, because it counts tags across the whole instance.
+- Page includes (`{{@<page id>}}`) stay as written: `read_page` returns the stored source or BookStack's markdown export, which keep the include tags, never the rendered page, so an include cannot pull in a page from outside the scope.
+- `search` reads up to 500 of BookStack's results per call to fill the requested count; its `total` counts the results inside the scope found so far. `browse` and `recent_changes` read up to 5000 items of a list and filter them.
+
+The scope is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.
 
 ## Troubleshooting
 

@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from bookstack_mcp.client import Links
+from bookstack_mcp.client import Links, ListPage
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -122,12 +122,39 @@ def _content_node(links: Links, raw: dict[str, Any], book_slug: str) -> ContentN
     return None
 
 
+async def _scoped_list(
+    deps: Deps, path: str, ids: frozenset[int], offset: int, count: int, filters: Any
+) -> ListPage:
+    """One page of `path` (sorted by name) with only the rows whose id is in `ids`."""
+    if not ids:
+        return ListPage([], 0)
+    found = await deps.scope.scan_list(
+        path,
+        keep=lambda row: isinstance(row.get("id"), int) and row["id"] in ids,
+        sort="name",
+        filters=filters,
+    )
+    return ListPage(found.rows[offset : offset + count], len(found.rows))
+
+
 async def _library(deps: Deps, name_contains: str | None, offset: int, count: int) -> BrowseResult:
     filters = {"name:like": f"%{escape_like(name_contains)}%"} if name_contains else None
-    shelves, books = await asyncio.gather(
-        deps.client.list_page("/shelves", count=count, offset=offset, sort="name", filters=filters),
-        deps.client.list_page("/books", count=count, offset=offset, sort="name", filters=filters),
-    )
+    if deps.scope.active:
+        # BookStack cannot filter a list by a set of ids: read the lists and keep the scope.
+        readable = await deps.scope.readable_books()
+        shelves, books = await asyncio.gather(
+            _scoped_list(deps, "/shelves", deps.scope.shelf_ids, offset, count, filters),
+            _scoped_list(deps, "/books", readable, offset, count, filters),
+        )
+    else:
+        shelves, books = await asyncio.gather(
+            deps.client.list_page(
+                "/shelves", count=count, offset=offset, sort="name", filters=filters
+            ),
+            deps.client.list_page(
+                "/books", count=count, offset=offset, sort="name", filters=filters
+            ),
+        )
     links = deps.links
     next_steps = [
         "Call browse with shelf_id for a shelf's books, or with book_id for a book's "
@@ -156,9 +183,14 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
 
 
 async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
+    deps.scope.require_shelf(shelf_id)
     shelf = await deps.client.get_json(f"/shelves/{shelf_id}")
     links = deps.links
-    books = [_item(b, _book_url(links, b)) for b in _dicts(shelf.get("books"))]
+    rows = _dicts(shelf.get("books"))
+    if deps.scope.active:
+        readable = await deps.scope.readable_books()
+        rows = [b for b in rows if b.get("id") in readable]
+    books = [_item(b, _book_url(links, b)) for b in rows]
     return BrowseResult(
         level="shelf",
         id=int(shelf["id"]),
@@ -170,6 +202,7 @@ async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
 
 
 async def _book(deps: Deps, book_id: int) -> BrowseResult:
+    await deps.scope.require(book_id)
     book = await deps.client.get_json(f"/books/{book_id}")
     slug = str(book.get("slug", ""))
     contents = [
@@ -195,6 +228,7 @@ async def _book(deps: Deps, book_id: int) -> BrowseResult:
 
 async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
     chapter = await deps.client.get_json(f"/chapters/{chapter_id}")
+    await deps.scope.require(chapter.get("book_id"), via="chapter")
     links = deps.links
     pages = [
         _item(p, links.page(int(p["id"])))

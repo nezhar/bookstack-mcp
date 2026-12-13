@@ -8,6 +8,7 @@ from typing import Annotated
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client import ListPage
 from bookstack_mcp.client.http import ParamValue
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -87,9 +88,14 @@ async def recent_changes(
         "draft": False,
         "book_id": book_id,
     }
-    result = await deps.client.list_page(
-        "/pages", count=count, offset=offset, sort="-updated_at", filters=filters
-    )
+    if deps.scope.active and book_id is None:
+        result = await _scoped_pages(deps, filters, count, offset)
+    elif book_id is not None and not await deps.scope.can_read(book_id):
+        result = ListPage([], 0)  # what BookStack lists for a book that does not exist
+    else:
+        result = await deps.client.list_page(
+            "/pages", count=count, offset=offset, sort="-updated_at", filters=filters
+        )
     pages = [
         ChangedPage(
             page_id=row["id"],
@@ -109,3 +115,19 @@ async def recent_changes(
         total=result.total,
         offset=offset,
     )
+
+
+async def _scoped_pages(
+    deps: Deps, filters: dict[str, ParamValue], count: int, offset: int
+) -> ListPage:
+    """The pages matching `filters` in books inside the scope, newest first, paged here."""
+    readable = await deps.scope.readable_books()
+    if not readable:
+        return ListPage([], 0)
+    found = await deps.scope.scan_list(
+        "/pages",
+        keep=lambda row: row.get("book_id") in readable,
+        sort="-updated_at",
+        filters=filters,
+    )
+    return ListPage(found.rows[offset : offset + count], len(found.rows))

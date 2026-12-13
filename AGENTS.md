@@ -10,8 +10,9 @@ An MCP server for a self-hosted [BookStack](https://www.bookstackapp.com/), buil
 
 All code lives under `src/bookstack_mcp/`:
 
-- `server.py` builds the FastMCP app: toolsets, read-only mode, version gating.
+- `server.py` builds the FastMCP app: toolsets, read-only mode, scope, version gating.
 - `config.py` reads settings from environment variables (see `.env.example`).
+- `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read or write.
 - `logs.py` writes JSON logs to stderr.
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
@@ -96,13 +97,38 @@ async def rename_page(
     tools reaching beyond BookStack).
   - `needs` lists `Features` field names (`client/version.py`); on an instance without them
     the tool is hidden and listed in one startup log line.
+  - `instance_wide=True` for a tool returning data about the whole instance that the scope
+    cannot narrow to its books (such as `list_tags`); it is hidden while a scope is set.
   - The function name is the tool name (override with `name=`); a docstring is required.
 - Visibility, applied by `build_server` in this order: only the configured toolsets
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`
-  unless deletes are allowed, minus tools the BookStack version cannot serve.
+  unless deletes are allowed, minus `instance_wide` tools while a scope is set and `write`
+  when no scope entry allows writing, minus tools the BookStack version cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
-  (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup), `features` and
-  `links`. FastMCP hides the parameter from the schema. Never use module globals for these.
+  (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup), `scope`, `features`
+  and `links`. FastMCP hides the parameter from the schema. Never use module globals for these.
+- Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
+  them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
+  it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
+  false and every check passes without a request.
+  - After reading an item, check its book: `await deps.scope.require(page["book_id"],
+    via="page")`, with `write=True` before a write. With only an id, `await
+    deps.scope.page(page_id, write=...)` or `deps.scope.chapter(...)` reads the item, checks
+    it and returns it. For a book id the caller gave, `await deps.scope.require(book_id,
+    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id)`.
+  - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
+    BookStack gives for a missing item of that kind, so the caller learns nothing about it.
+    A write to a `read` book, or to a book id the caller named outside the scope, raises
+    `ScopeError`, which says so; check before the first write request.
+  - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
+    `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
+    `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
+    Where a missing id gives an empty list in BookStack, an id outside the scope does too.
+  - Never return rendered content while a scope is set: the page's `html` field and the
+    HTML, PDF and plain-text exports have page includes (`{{@id}}`, `{{@id#section}}`)
+    resolved by BookStack as the API user, pages outside the scope included (up to three
+    levels deep). The stored source (`markdown`, `raw_html`) and the markdown export keep
+    include tags as written. A tool that must render checks every included page first.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns
@@ -140,6 +166,8 @@ async def test_rename_page_hidden_when_read_only(make_server):
 
 Use `raise_on_error=False` on `call_tool` to inspect an error result. These tests prove MCP
 behaviour and error mapping only; what BookStack does is proven by integration tests.
+Pass `scope="book:1=write"` (any settings field) to `make_server` to test a tool under a
+scope; `tests/protocol/test_scope.py` shows the patterns.
 
 ### Commits
 
@@ -159,6 +187,8 @@ behaviour and error mapping only; what BookStack does is proven by integration t
 - Shelves live at `/api/shelves`, never `/api/bookshelves`.
 - File uploads that update something go as multipart `POST` with the field `_method=PUT`, because PHP ignores form bodies on PUT.
 - Page content: if `markdown` is non-empty the page is stored as markdown, so patch and write `markdown`. Otherwise patch `raw_html` and write `html`. Never write back the rendered `html`, which has page includes expanded.
+- Page includes are resolved, as the API user, in the page's `html` field and in the HTML, PDF and plain-text exports. The markdown export does not resolve them: it returns the stored markdown, or BookStack's conversion of the stored HTML. Search previews come from the page's plain text, which leaves includes out.
+- An item that is missing or not visible gives a 404 whose message is `Page not found.`, `Chapter not found.`, `Book not found.` or `Shelf not found.`. A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead.
 - A page's `editor` field only changes when the API user's role has the `editor-change` permission.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.
 - The default API rate limit is 180 requests per minute per user (`API_REQUESTS_PER_MIN`).

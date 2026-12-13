@@ -7,15 +7,24 @@ variable name automatically.
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-__all__ = ["ConfigError", "LogLevel", "Settings", "Toolset"]
+__all__ = [
+    "AccessMode",
+    "ConfigError",
+    "LogLevel",
+    "ScopeEntry",
+    "Settings",
+    "Toolset",
+    "parse_scope",
+]
 
 
 class ConfigError(Exception):
@@ -33,6 +42,70 @@ class Toolset(StrEnum):
 
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+
+AccessMode = Literal["read", "write"]
+"""What a `BOOKSTACK_MCP_SCOPE` entry allows: reading only, or reading and writing."""
+
+
+class ScopeEntry(BaseModel, frozen=True):
+    """One `BOOKSTACK_MCP_SCOPE` entry, such as `shelf:3=read`."""
+
+    kind: Literal["shelf", "book"]
+    id: int
+    mode: AccessMode
+
+    def __str__(self) -> str:
+        return f"{self.kind}:{self.id}={self.mode}"
+
+
+_SCOPE_ENTRY = re.compile(r"(?P<kind>[a-z]+)\s*:\s*(?P<id>[0-9]+)\s*=\s*(?P<mode>[a-z]+)")
+_SCOPE_FORM = "shelf:<id>=read|write or book:<id>=read|write"
+_MAX_ID_DIGITS = 18
+
+
+def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
+    """Parse `BOOKSTACK_MCP_SCOPE`, such as `shelf:3=read,book:12=write`.
+
+    Kinds and modes are case-insensitive and spaces around the separators are ignored.
+    Raises `ValueError` naming every broken entry by its position, never by its value.
+    """
+    parts = [part.strip() for part in value.split(",")]
+    parts = [part for part in parts if part]
+    if not parts:
+        raise ValueError(
+            f"must list at least one entry of the form {_SCOPE_FORM}; leave it unset to "
+            "reach everything the API token's user can"
+        )
+    problems: list[str] = []
+    entries: list[ScopeEntry] = []
+    seen: dict[tuple[str, int], int] = {}
+    for number, part in enumerate(parts, 1):
+        match = _SCOPE_ENTRY.fullmatch(part.lower())
+        if match is None:
+            problems.append(f"entry {number} is not of the form {_SCOPE_FORM}")
+            continue
+        kind, digits, mode = match["kind"], match["id"].lstrip("0"), match["mode"]
+        if kind not in ("shelf", "book"):
+            problems.append(f"entry {number} must start with shelf or book")
+            continue
+        if not digits or len(digits) > _MAX_ID_DIGITS:
+            problems.append(f"entry {number} needs an id that is a whole number from 1 up")
+            continue
+        if mode not in ("read", "write"):
+            problems.append(f"entry {number} must end in =read or =write")
+            continue
+        key = (kind, int(digits))
+        if key in seen:
+            problems.append(
+                f"entries {seen[key]} and {number} name the same {kind}; list each one once"
+            )
+            continue
+        seen[key] = number
+        entries.append(ScopeEntry.model_validate({"kind": kind, "id": key[1], "mode": mode}))
+    if problems:
+        raise ValueError("; ".join(problems))
+    return tuple(entries)
+
 
 # Secrets that also accept a `<NAME>_FILE` variable holding a path (Docker secrets).
 _SECRET_VARS = ("BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET")
@@ -76,6 +149,10 @@ class Settings(BaseSettings):
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
+    scope: Annotated[tuple[ScopeEntry, ...] | None, NoDecode] = Field(
+        default=None, validation_alias="BOOKSTACK_MCP_SCOPE"
+    )
+    """The shelves and books the server may reach, or `None` for no limit."""
 
     @classmethod
     def load(cls, env_file: str | Path | None = ".env") -> Self:
@@ -170,6 +247,11 @@ class Settings(BaseSettings):
                     allowed = ", ".join(t.value for t in Toolset)
                     raise ValueError(f"only these toolsets exist: {allowed}")
         return value
+
+    @field_validator("scope", mode="before")
+    @classmethod
+    def _parse_scope(cls, value: Any) -> Any:
+        return parse_scope(value) if isinstance(value, str) else value
 
     @field_validator("log_level", mode="before")
     @classmethod

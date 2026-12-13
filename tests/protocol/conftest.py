@@ -48,7 +48,10 @@ def make_settings(**overrides: Any) -> Settings:
 
 @dataclass
 class FakeBookStack:
-    """Canned responses by `(method, path)`; unknown routes answer 404 like BookStack."""
+    """Canned responses by `(method, path)`; unknown routes answer 404 like BookStack.
+
+    A callable body is called with the request, for answers that depend on its query.
+    """
 
     routes: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
     requests: list[httpx2.Request] = field(default_factory=list)
@@ -62,6 +65,8 @@ class FakeBookStack:
             (request.method, request.url.path),
             (404, {"error": {"code": 404, "message": "Not found"}}),
         )
+        if callable(body):
+            body = body(request)
         return httpx2.Response(status, json=body)
 
 
