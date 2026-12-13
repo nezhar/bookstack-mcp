@@ -1,9 +1,10 @@
 """The page checks take time in proportion to the content, whatever an editor stores.
 
-Each check runs on a repeated piece of content, long enough to take two milliseconds, and on
-content eight times as long; the time may grow about eight times, not sixty-four, as it would if
-every opening `<`, `<!--` or `/*` scanned to the end of the text. Comparing the two sizes,
-rather than holding to a fixed limit, keeps this independent of the machine's speed.
+Each check runs on a repeated piece of content, long enough to take two milliseconds of the
+thread's CPU time, and on content eight times as long; the time may grow about eight times, not
+sixty-four, as it would if every opening `<`, `<!--` or `/*` scanned to the end of the text.
+Comparing the two sizes, rather than holding to a fixed limit, keeps this independent of the
+machine's speed, and CPU time leaves out the other processes of a busy machine.
 """
 
 from __future__ import annotations
@@ -24,9 +25,9 @@ ALLOWED = 24  # times longer, for content GROWTH times as long
 
 
 def _seconds(check: Callable[[str], object], content: str) -> float:
-    started = time.perf_counter()
+    started = time.thread_time()
     check(content)
-    return time.perf_counter() - started
+    return time.thread_time() - started
 
 
 def _fastest(check: Callable[[str], object], content: str) -> float:
