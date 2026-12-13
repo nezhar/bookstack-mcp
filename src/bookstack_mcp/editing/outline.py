@@ -94,8 +94,9 @@ class Heading:
     runs to the next heading of the same or a higher level, or to the end.
     ``heading_length`` covers the heading itself: its line, its lines down to a setext
     underline, or the element up to ``</hN>``, without a line break after it.
-    ``indent`` is the content column of the markdown list item holding the heading (0 at
-    the top level, and in HTML): content indented by it stays in the item.
+    ``list_items`` are the markdown list items holding the heading, outermost first: each
+    one's content column and the offset of the line that ends it (the text's length when
+    none does). Content indented by a column stays in that item.
     """
 
     level: int
@@ -105,7 +106,7 @@ class Heading:
     length: int
     section_length: int
     heading_length: int
-    indent: int = 0
+    list_items: tuple[tuple[int, int], ...] = ()
 
 
 def build_outline(text: str, field: SourceField) -> list[Heading]:
@@ -120,7 +121,7 @@ def build_outline(text: str, field: SourceField) -> list[Heading]:
             section_ends[open_sections.pop()] = offset
         open_sections.append(i)
     headings: list[Heading] = []
-    for i, (level, title, anchor, offset, end, indent) in enumerate(raw):
+    for i, (level, title, anchor, offset, end, list_items) in enumerate(raw):
         next_any = raw[i + 1][3] if i + 1 < len(raw) else len(text)
         headings.append(
             Heading(
@@ -131,7 +132,7 @@ def build_outline(text: str, field: SourceField) -> list[Heading]:
                 next_any - offset,
                 section_ends[i] - offset,
                 end - offset,
-                indent,
+                list_items,
             )
         )
     return headings
@@ -195,9 +196,11 @@ def _path_key(path: str) -> str:
     return _PATH_SEP.join(part.strip() for part in path.split(">")).casefold()
 
 
-# (level, text, anchor, offset, end, indent): where the heading starts and where it ends,
-# and the content column of the list item holding it.
-_RawHeading = tuple[int, str, str | None, int, int, int]
+# (level, text, anchor, offset, end, list items): where the heading starts and where it
+# ends, and the list items holding it, as (content column, end).
+_RawHeading = tuple[int, str, str | None, int, int, tuple[tuple[int, int], ...]]
+# While parsing, a list item's end is a cell, filled in when the item ends.
+_OpenHeading = tuple[int, str, str | None, int, int, list[tuple[int, list[int]]]]
 
 
 @dataclass(slots=True)
@@ -225,8 +228,9 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
 
     The offset of a heading is the start of its first line, its end the end of its last.
     """
-    found: list[_RawHeading] = []
+    found: list[_OpenHeading] = []
     lists: list[int] = []  # content columns of the open list items, innermost last
+    item_ends: list[list[int]] = []  # for each open list item, the cell for its end
     empty_item = False  # whether the innermost list item has no content yet
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
@@ -257,6 +261,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             para = table = None
             if empty_item:  # a list item may start with at most one blank line
                 lists.pop()
+                item_ends.pop()[0] = here
                 empty_item = False
             continue
 
@@ -279,13 +284,16 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             # indented for (or quoted like) it, and cannot underline it.
             para.lines.append(rest.strip(" \t"))
             continue
-        del lists[depth:]
+        for ended in item_ends[depth:]:
+            ended[0] = here
+        del lists[depth:], item_ends[depth:]
         empty_item = False
         if para is not None and here_para:
             if underline := _MD_SETEXT.match(rest):
                 level = 1 if underline.group(1)[0] == "=" else 2
                 title = _heading_text("\n".join(para.lines))
-                found.append((level, title, None, para.offset, here + len(line), para.column))
+                items = list(zip(lists, item_ends, strict=True))
+                found.append((level, title, None, para.offset, here + len(line), items))
                 para = None
                 continue
             columns = _table_columns(rest)
@@ -310,6 +318,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 column = start + gap
                 rest = _dedent(after, gap, start)
             lists.append(column)
+            item_ends.append([len(text)])
             empty_item = not rest.strip(" \t")
             kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
         if kind == "fence":
@@ -325,7 +334,8 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
         elif kind == "atx":
             if heading := _MD_HEADING.match(rest):
                 title = _heading_text(heading.group(2))
-                found.append((len(heading.group(1)), title, None, here, here + len(line), column))
+                items = list(zip(lists, item_ends, strict=True))
+                found.append((len(heading.group(1)), title, None, here, here + len(line), items))
         elif kind == "quote":
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
@@ -334,7 +344,10 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
         elif kind is None and rest.strip(" \t"):
             para = _Paragraph([rest.strip(" \t")], here, column)
-    return found
+    return [
+        (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
+        for level, title, anchor, start, end, items in found
+    ]
 
 
 def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) -> str | None:
@@ -460,6 +473,6 @@ def _html_headings(text: str) -> list[_RawHeading]:
         anchor = next((g for g in id_match.groups() if g is not None), None) if id_match else None
         title = _HTML_COMMENT.sub("", text[match.start(3) : match.end(3)])
         found.append(
-            (int(match.group(1)), plain_text(title), anchor, match.start(), match.end(), 0)
+            (int(match.group(1)), plain_text(title), anchor, match.start(), match.end(), ())
         )
     return found

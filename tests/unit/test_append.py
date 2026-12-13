@@ -291,6 +291,21 @@ def test_after_heading_in_a_list_item_stays_in_the_item(
             "- ## Install\n  Existing.\n\nAfter the list.\n# Next\n",
             "- ## Install\n  Existing.\n\nAfter the list.\n\nNew.\n```\n<b>\n```\n# Next\n",
         ),
+        # ... also when it ends in an item of another list, indented like the heading's.
+        (
+            "- ## Install\n  text\n\nPara\n\n- other\n  continued\n",
+            "- ## Install\n  text\n\nPara\n\n- other\n  continued\n\nNew.\n```\n<b>\n```\n",
+        ),
+        # A lazy continuation line keeps the item open.
+        (
+            "- ## Install\n  text\nlazy\n",
+            "- ## Install\n  text\nlazy\n\n  New.\n  ```\n  <b>\n  ```\n",
+        ),
+        # The heading's item has closed, the item around it has not: the content goes there.
+        (
+            "1. a\n   1. ## Install\n      text\n\n   more a\n",
+            "1. a\n   1. ## Install\n      text\n\n   more a\n\n   New.\n   ```\n   <b>\n   ```\n",
+        ),
     ],
 )
 def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str) -> None:
