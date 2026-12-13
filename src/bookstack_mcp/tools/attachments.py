@@ -45,6 +45,10 @@ METADATA_ALLOWANCE = 64 * 1024
 MAX_LINK_CHARS = 2000
 """BookStack's longest attachment link."""
 
+_BASE64_WHITESPACE = " \t\r\n\v\f"
+"""What encoders put between base64 characters, such as line breaks; dropped before decoding."""
+_DROP_WHITESPACE = str.maketrans("", "", _BASE64_WHITESPACE)
+
 _MIME_TYPES = mimetypes.MimeTypes()
 """Python's built-in table only, so the guess does not depend on the host's mime.types."""
 
@@ -378,7 +382,7 @@ async def add_attachment(
             raise ToolError("filename only applies to file_base64; leave it out for a link.")
         link = _check_link(link)
     else:
-        upload = _check_file(
+        upload = check_upload(
             file_base64 or "", filename or _plain_name(name), deps.settings.max_upload_bytes
         )
 
@@ -429,7 +433,7 @@ def _check_link(link: str) -> str:
     return parts.scheme + link[len(parts.scheme) :]
 
 
-def _check_file(file_base64: str, filename: str, limit: int) -> tuple[str, bytes]:
+def check_upload(file_base64: str, filename: str, limit: int) -> tuple[str, bytes]:
     """The upload's file name and bytes, or a `ToolError` for bad input or a file over `limit`."""
     filename = filename.strip()
     if (
@@ -440,9 +444,12 @@ def _check_file(file_base64: str, filename: str, limit: int) -> tuple[str, bytes
         or any(ord(char) < 32 for char in filename)
     ):
         raise ToolError("filename must be a plain file name with its extension, such as notes.md.")
-    encoded = "".join(file_base64.split())
-    if len(encoded) // 4 * 3 > limit + 2:  # over the limit by its length alone
+    # Count the base64 characters without copying the input: a file within the limit has at
+    # most 4 * ceil(limit / 3) of them. Only then copy it once, without the whitespace.
+    whitespace = sum(file_base64.count(char) for char in _BASE64_WHITESPACE)
+    if len(file_base64) - whitespace > 4 * ((limit + 2) // 3):
         raise _too_big(limit)
+    encoded = file_base64.translate(_DROP_WHITESPACE)
     try:
         data = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
