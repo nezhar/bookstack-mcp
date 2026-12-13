@@ -447,3 +447,19 @@ def test_after_heading_joins_the_list_below_the_heading(
     text: str, content: str, expected: str
 ) -> None:
     assert insert(text, content, "markdown", position="after_heading", section="H") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (
+            MD,
+            "No section matches 'Nope'. Available headings: 'Title', 'Setup', 'Details', 'Usage'.",
+        ),
+        ("Just text.\n", "No section matches 'Nope'. The page has no headings."),
+    ],
+)
+def test_unknown_section_message_is_a_sentence(text: str, message: str) -> None:
+    with pytest.raises(SectionNotFound) as err:
+        insert(text, "x", "markdown", position="section_end", section="Nope")
+    assert str(err.value) == message

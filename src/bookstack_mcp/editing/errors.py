@@ -17,8 +17,12 @@ class SectionNotFound(EditingError, LookupError):
     def __init__(self, name: str, available: Sequence[str]) -> None:
         self.name = name
         self.available = list(available)
-        listing = ", ".join(repr(h) for h in self.available) or "none (the page has no headings)"
-        super().__init__(f"No section matches {name!r}. Available headings: {listing}")
+        if self.available:
+            listing = ", ".join(repr(h) for h in self.available)
+            detail = f"Available headings: {listing}."
+        else:
+            detail = "The page has no headings."
+        super().__init__(f"No section matches {name!r}. {detail}")
 
 
 class SectionAmbiguous(EditingError, LookupError):

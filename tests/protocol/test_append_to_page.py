@@ -192,6 +192,27 @@ async def test_bad_section_lists_headings_and_points_to_the_outline(
     assert fake_bookstack.puts == []
 
 
+@pytest.mark.parametrize("position", ["section_end", "after_heading"])
+async def test_section_on_a_page_without_headings_points_to_the_end(
+    make_server: MakeServer, fake_bookstack: PageStore, position: str
+) -> None:
+    fake_bookstack.page(7, markdown="Just text.")
+    result = await call(
+        make_server(tools=[append_to_page]),
+        page_id=7,
+        content="x",
+        position=position,
+        section="Usage",
+    )
+    assert result.is_error
+    message = result.content[0].text
+    assert message == (
+        "No section matches 'Usage'. The page has no headings. Use position=\"end\" to add "
+        "the content at the end of the page."
+    )
+    assert fake_bookstack.puts == []
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [

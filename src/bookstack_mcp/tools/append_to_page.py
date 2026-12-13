@@ -20,6 +20,7 @@ DEFAULT_CHANGELOG = "Appended via bookstack-mcp"
 CONTEXT_RADIUS = 120
 INSERTED_SHOWN = 240
 OUTLINE_HINT = 'Call read_page with format="outline" to see the headings, then retry.'
+END_HINT = 'Use position="end" to add the content at the end of the page.'
 
 
 class AppendResult(PageWriteResult):
@@ -118,7 +119,8 @@ async def append_to_page(
                 separator=separator,
             )
         except (SectionNotFound, SectionAmbiguous) as exc:
-            raise ToolError(f"{exc} {OUTLINE_HINT}") from exc
+            no_headings = isinstance(exc, SectionNotFound) and not exc.available
+            raise ToolError(f"{exc} {END_HINT if no_headings else OUTLINE_HINT}") from exc
         landed = _landing_context(source.text, text)
         checks = checks_for_insert(content, source.field, before=source.text)
         return PageChange(text, checks, [landed])
