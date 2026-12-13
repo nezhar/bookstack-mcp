@@ -763,6 +763,8 @@ async def test_unreadable_image_reference_is_refused_without_a_lookup(
         pytest.param("upl\\6f ads", True, id="escape"),
         # dompdf decodes escapes twice over; the path is unclear, so nothing is looked up.
         pytest.param("upl\\\\6f ads", False, id="escaped-escape"),
+        # dompdf drops an escape past U+10FFFF; other engines replace it.
+        pytest.param("upl\\110000 oads", False, id="escape-past-unicode"),
     ],
 )
 async def test_css_escapes_in_an_image_path_are_read(

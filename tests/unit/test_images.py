@@ -156,10 +156,21 @@ def test_css_escapes_are_decoded(url: str) -> None:
         f"<style>p::before{{content:url(upl\\6f ads/images/{HIDDEN})}}</style>",
         # A path the escapes leave unclear is unreadable, even outside storage.
         '<style>p{background:url("C:\\\\images\\\\x.png")}</style>',
+        # dompdf drops an escape for a surrogate or past U+10FFFF; other engines replace it.
+        f'<style>p::before{{content:url("upl\\110000 oads/images/{HIDDEN}")}}</style>',
+        f'<style>p::before{{content:url("upl\\FFFFFFoads/images/{HIDDEN}")}}</style>',
+        f'<style>p::before{{content:url("upl\\D800 oads/images/{HIDDEN}")}}</style>',
+        f"<style>p::before{{content:url(upl\\dfff oads/images/{HIDDEN})}}</style>",
     ],
 )
-def test_css_escapes_that_leave_a_backslash_are_unreadable(content: str) -> None:
+def test_css_escapes_engines_read_differently_are_unreadable(content: str) -> None:
     assert find_images(content).unreadable
+
+
+def test_css_escapes_dompdf_drops_are_dropped() -> None:
+    # dompdf does not take u\72l( for url(, but it reads every escape this way.
+    content = f'<style>p::before{{content:u\\72l("upl\\D800 oads/images/{HIDDEN}")}}</style>'
+    assert find_images(content).paths == {f"/uploads/images/{HIDDEN}"}
 
 
 @pytest.mark.parametrize(

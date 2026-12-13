@@ -15,8 +15,9 @@ untrusted server fetching on, it also fetches URLs, which the web server percent
 a reference into BookStack's storage. It looks for them in the content as stored and with
 character references decoded, each also without markup, without CSS comments, with CSS escapes
 decoded, without tabs and line breaks, and percent-decoded. dompdf decodes CSS escapes twice
-over (`\\\\6f` becomes `o`), so a `url()` that keeps a backslash once they are decoded makes the
-content unreadable. Each reference must be a plain gallery or drawing path,
+over (`\\\\6f` becomes `o`) and drops an escape for a surrogate or past U+10FFFF, so a `url()`
+that keeps a backslash once they are decoded, or has such an escape, makes the content
+unreadable. Each reference must be a plain gallery or drawing path,
 `uploads/images/gallery/<year>-<month>/<file>` or `.../drawio/...`, possibly in a `thumbs-` or
 `scaled-` folder, followed by a quote, and before it only an `http(s)://host` and plain path
 segments; it then names the image stored at that path without the folder, as BookStack's own
@@ -119,16 +120,32 @@ def _css_unescaped(text: str) -> str:
 
 
 def _css_character(escape: re.Match[str]) -> str:
+    """The character a CSS escape stands for, as dompdf reads it: `mb_chr` makes nothing of a
+    surrogate or of a code past U+10FFFF."""
     digits, character = escape.groups()
     if digits is None:
         return str(character)
     code = int(digits, 16)
-    return "\ufffd" if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF else chr(code)
+    if _beyond_unicode(code):
+        return ""
+    return "\ufffd" if code == 0 else chr(code)
+
+
+def _beyond_unicode(code: int) -> bool:
+    return code > 0x10FFFF or 0xD800 <= code <= 0xDFFF
 
 
 def _unsettled(text: str) -> bool:
-    """Whether a CSS `url()` in `text` keeps a backslash once its escapes are decoded."""
-    return any("\\" in _css_unescaped(found[0]) for found in _CSS_URL.finditer(text))
+    """Whether a CSS `url()` in `text` reads differently in different engines: it keeps a
+    backslash once its escapes are decoded, or has an escape for a surrogate or a code past
+    U+10FFFF, which dompdf drops and other engines replace."""
+    for found in _CSS_URL.finditer(text):
+        if "\\" in _css_unescaped(found[0]):
+            return True
+        for escape in _CSS_ESCAPE.finditer(found[0]):
+            if escape[1] is not None and _beyond_unicode(int(escape[1], 16)):
+                return True
+    return False
 
 
 def _percent_decoded(text: str) -> str:
