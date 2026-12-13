@@ -139,9 +139,9 @@ def tool_call(name: str, fn: ToolFn) -> ToolFn:
     """Wrap a tool function: map errors to `ToolError` and log one line per call.
 
     The line has `tool`, a random `request_id` (also set on every log line made during the
-    call, such as the client's request lines), `duration_ms` and `outcome` (`ok` or the
-    error class). Argument values are never logged. Unexpected exceptions are re-raised;
-    FastMCP turns them into a masked error.
+    call, such as the client's request lines), `duration_ms` and `outcome` (`ok`,
+    `cancelled` or the error class). Argument values are never logged. Unexpected exceptions
+    and cancellation are re-raised; FastMCP turns the exceptions into a masked error.
     """
 
     @functools.wraps(fn)
@@ -152,6 +152,9 @@ def tool_call(name: str, fn: ToolFn) -> ToolFn:
         with request_scope(request_id):
             try:
                 return await fn(*args, **kwargs)
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
             except ToolError:
                 outcome = "ToolError"
                 raise
