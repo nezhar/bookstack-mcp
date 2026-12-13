@@ -15,12 +15,14 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import TypeGuard
 
-_TOKEN = re.compile(
-    r"(?P<comment><!--.*?(?:-->|\Z))"
-    r"|(?P<declaration><[!?][^>]*>)"
-    r"|<(?P<end>/?)(?P<name>[A-Za-z][^\s/>]*)(?P<attributes>(?:\"[^\"]*\"|'[^']*'|[^>\"'])*)>",
-    re.DOTALL,
+# A start or end tag. A quote opens a value only right after `=`, and that value must close;
+# elsewhere it is a character. Possessive and atomic parts keep a failed match linear.
+_TAG = re.compile(
+    r"<(?P<end>/?)(?P<name>[A-Za-z][^\s/>]*+)"
+    r"(?P<attributes>(?>[^>=\"']++|=\s*+(?>\"[^\"]*+\"|'[^']*+')|=(?!\s*[\"'])|[\"'])*+)>"
 )
+# What may start markup after a `<`: anything else leaves the `<` as text.
+_MARKUP_START = re.compile(r"<(?:[A-Za-z]|/[A-Za-z]|!|\?)")
 _ATTRIBUTE = re.compile(r"([^\s/>\"'=][^\s/>\"'=]*)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))?")
 # Character references as libxml2 decodes them: named ones only with their semicolon.
 _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
@@ -205,31 +207,48 @@ def _without_src(tag: _Start) -> _Start:
 
 
 def _tokens(text: str) -> list[_Token]:
+    """Split ``text`` into tags, comments, declarations, raw text and text, in one pass.
+
+    Markup left open at the end (a tag without its ``>``, a quoted value without its quote)
+    turns the rest of the text into text: no later ``<`` is tried, so the pass stays linear.
+    """
     tokens: list[_Token] = []
     at = 0
-    while at < len(text):
-        match = _TOKEN.search(text, at)
-        end = len(text) if match is None else match.start()
-        if end > at:
-            tokens.append(_Text(_text(text[at:end])))
-        if match is None:
-            break
-        at = match.end()
-        if match["name"] is None:
-            tokens.append(_Verbatim(match.group(0)))
+    while (start := _MARKUP_START.search(text, at)) is not None:
+        lt = start.start()
+        if lt > at:
+            tokens.append(_Text(_text(text[at:lt])))
+        at = lt
+        if text.startswith("<!--", lt):
+            close = text.find("-->", lt + 4)
+            at = len(text) if close == -1 else close + 3
+            tokens.append(_Verbatim(text[lt:at]))
             continue
-        name = match["name"].lower()
-        if match["end"]:
+        if text[lt + 1] in "!?":
+            close = text.find(">", lt + 2)
+            if close == -1:
+                break
+            at = close + 1
+            tokens.append(_Verbatim(text[lt:at]))
+            continue
+        tag = _TAG.match(text, lt)
+        if tag is None:
+            break
+        at = tag.end()
+        name = tag["name"].lower()
+        if tag["end"]:
             tokens.append(_End(name))
             continue
-        attributes, closed = _attributes(name, match["attributes"])
+        attributes, closed = _attributes(name, tag["attributes"])
         tokens.append(_Start(name, attributes, closed))
         if name in _RAW_TEXT and not closed:
-            close = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at)
-            content_end = len(text) if close is None else close.start()
+            close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at)
+            content_end = len(text) if close_tag is None else close_tag.start()
             if content_end > at:
                 tokens.append(_Verbatim(text[at:content_end]))
             at = content_end
+    if at < len(text):
+        tokens.append(_Text(_text(text[at:])))
     return tokens
 
 

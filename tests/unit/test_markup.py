@@ -1,5 +1,7 @@
 """HTML compared the way BookStack stores it."""
 
+import time
+
 import pytest
 
 from bookstack_mcp.editing._markup import markup, same_page
@@ -142,3 +144,38 @@ def test_url_escaping_of_any_libxml2_version_is_undone(stored: str) -> None:
 )
 def test_links_to_ids_bookstack_escaped_keep_their_target(stored: str, sent: str) -> None:
     assert same_page(stored, sent)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x<b " * 10_000,  # tags that never close
+        "<a" * 10_000,
+        '<a title="' * 10_000,  # quoted values that never close
+        "<!x " * 10_000,  # declarations that never close
+        "<p>" + "<a href='x' " * 10_000,
+    ],
+)
+def test_html_is_tokenized_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    markup(text + "!")
+    same_page(text, text + "!")
+    elapsed = time.perf_counter() - started
+    # Retrying the tag pattern at every `<` took over 20 s per input here.
+    assert elapsed < 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A tag left open at the end is text, from its `<` on.
+        ("<p>a</p><b class='x", "<p>a</p><b class='x"),
+        ('<p>a</p><a title="x <b>y</b>', '<p>a</p><a title="x <b>y</b>'),
+        ("<p>a</p><!DOCTYPE", "<p>a</p><!DOCTYPE"),
+        ("<p>a</p><!-- open", "<p>a</p><!-- open"),
+        # A quote inside an unquoted value or a name is a character, not a quoted value.
+        ("<p title=it's>x</p>", '<p title="it\'s">x</p>'),
+    ],
+)
+def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
+    assert markup(text) == expected
