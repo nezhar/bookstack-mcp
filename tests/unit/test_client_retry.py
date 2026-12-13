@@ -54,6 +54,19 @@ class GatedTime(FakeTime):
         await self.gate.wait()
 
 
+class JumpyTime(FakeTime):
+    """Sleeps may overrun, as when the machine is suspended: each sleep moves the clock on by
+    the next of `overruns` on top of what was asked."""
+
+    def __init__(self, *overruns: float) -> None:
+        super().__init__()
+        self.overruns = list(overruns)
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds + (self.overruns.pop(0) if self.overruns else 0.0)
+
+
 class Script:
     """Answers with the given responses in order (the last one repeats) and records requests."""
 
@@ -581,3 +594,108 @@ async def test_a_bounded_token_wait_counts_the_requests_queued_ahead() -> None:
     gated.gate.set()
     assert await asyncio.gather(*queued) == [pytest.approx(1.0), pytest.approx(2.0)]
     assert await patient == pytest.approx(3.0)
+
+
+async def test_cancelled_waiters_give_their_slots_back() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(150, clock=gated.clock, sleep=gated.sleep)
+    for _ in range(10):
+        assert await bucket.acquire() == 0
+    waiters = [asyncio.create_task(bucket.acquire()) for _ in range(25)]
+    await asyncio.sleep(0)  # all 25 wait for their slots
+    for waiter in waiters:
+        waiter.cancel()
+    await asyncio.gather(*waiters, return_exceptions=True)
+    gated.gate.set()
+    # As if they had never queued: the next request waits one interval, not 26.
+    assert await bucket.acquire() == pytest.approx(0.4)
+
+
+async def test_a_slot_freed_inside_the_queue_goes_to_the_next_request() -> None:
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
+    await asyncio.sleep(0)  # slots in 1, 2 and 3 s
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+    late = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)
+    gated.gate.set()
+    # The late request takes the cancelled slot in 2 s instead of a new one in 4 s.
+    assert await asyncio.gather(first, third, late) == [
+        pytest.approx(1.0),
+        pytest.approx(3.0),
+        pytest.approx(2.0),
+    ]
+
+
+async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
+    gated = GatedTime()
+    script = Script(OK)
+    async with make_client(script, gated) as client:
+        for _ in range(10):
+            await client.get_json("/books")  # the burst
+        call = asyncio.gather(*(client.get_json("/books") for _ in range(30)))
+        await asyncio.sleep(0)  # all 30 wait for their slots
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        gated.gate.set()
+        gated.sleeps.clear()
+        await client.get_json("/books/1")
+    assert gated.sleeps == [pytest.approx(0.4)]
+    assert len(script.requests) == 11
+
+
+async def test_a_retry_slot_dropped_past_the_budget_is_given_back() -> None:
+    # The retry's token wait overruns by 30 s, past the budget, so the retry is not sent;
+    # its slot must not count against the minute.
+    fake = JumpyTime(0.0, 30.0)  # the backoff, then the retry's token wait
+    script = Script(*[OK] * 9, status(503), OK)
+    async with make_client(script, fake, requests_per_minute=11) as client:
+        for _ in range(9):
+            await client.get_json("/pages/1")
+        with pytest.raises(BookStackServerError):
+            await client.get_json("/pages/2")
+        assert len(fake.sleeps) == 2
+        # 10 of the minute's 11 requests went out, so the next one goes at once.
+        await client.get_json("/pages/3")
+    assert len(fake.sleeps) == 2
+    assert len(script.requests) == 11
+
+
+@pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
+async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> None:
+    # Requests arrive faster than the rate; a third of the waiting ones are cancelled at
+    # random. Whatever is given back and taken again, the requests that go out stay within
+    # the burst, the rate and the cap on any 60 s.
+    rng = random.Random(rpm * 100 + burst)  # noqa: S311 - test data, not crypto
+    now = [0.0]
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    bucket = TokenBucket(rpm, burst=burst, clock=lambda: now[0], sleep=no_sleep)
+    waiting: list[Any] = []
+    sent: list[float] = []
+    for _ in range(3000):
+        now[0] += rng.expovariate(rpm / 60 * 2)
+        for slot in sorted((s for s in waiting if s.at <= now[0]), key=lambda s: s.at):
+            waiting.remove(slot)
+            bucket.use(slot)
+            sent.append(slot.at)
+        waiting.append(await bucket.reserve())
+        if rng.random() < 0.3:
+            cancelled = rng.choice(waiting)
+            waiting.remove(cancelled)
+            bucket.release(cancelled)
+    sent.sort()
+    assert len(sent) > 1000
+    assert all(b - a >= 60.0 - 1e-6 for a, b in zip(sent, sent[rpm:], strict=False))
+    tokens, last = float(burst), 0.0
+    for at in sent:
+        tokens = min(float(burst), tokens + (at - last) * rpm / 60)
+        tokens -= 1
+        assert tokens >= -1e-6
+        last = at

@@ -292,13 +292,15 @@ class BookStackClient:
                 logger.info("bookstack retry", extra=extra)
                 await self._sleep(delay)
                 waited_s += delay
-                took = await self._limiter.acquire(max_wait=self._retry.budget_s - spent_s())
-                if took is None:  # the token would come after the budget is spent
+                slot = await self._limiter.reserve(max_wait=self._retry.budget_s - spent_s())
+                if slot is None:  # the token would come after the budget is spent
                     raise
-                waited_s += took
+                waited_s += slot.wait
                 left = self._retry.budget_s - spent_s()
-                if left <= 0:
+                if left <= 0:  # the wait overran the budget: the retry is not sent
+                    self._limiter.release(slot)
                     raise
+                self._limiter.use(slot)
                 if method.upper() in IDEMPOTENT_METHODS:
                     # A retried write (after a 429) may be stored; cutting its timeout could
                     # report a stored write as failed, so it keeps the full timeout.
