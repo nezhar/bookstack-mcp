@@ -18,8 +18,10 @@ SENT = (
     "<h2 id=\"intro\" class='lead'>Intro</h2>\n"
     "<p>Line<br/>break &amp; caf&eacute;, 10&nbsp;EUR, 1 &lt; 2, <b>bold</b> and "
     "&lt;b&gt;escaped&lt;/b&gt;.</p>\n"
-    '<p><a href="#intro">Back to the intro</a>, <a href="/files/a%2Fb?q=a%26b">file</a></p>\n'
-    '<ul><li><input type="checkbox" checked="checked" disabled> Done</li></ul>\n'
+    '<p><a href="#intro">Back to the intro</a>, <a href="/files/a%2Fb?q=a%26b">file</a>, '
+    '<a href="intro">again</a>, <a href="##intro">once more</a>, '
+    '<a href="bkmrk-list">list</a></p>\n'
+    '<ul id="bkmrk-list"><li><input type="checkbox" checked="checked" disabled> Done</li></ul>\n'
     "<pre>def f():\n    return  1</pre>\n\n"
     '<p><img src="a b.png" alt=""/></p>'
 )
@@ -38,7 +40,11 @@ def test_html_is_stored_with_only_the_rewrites_verification_undoes(
     assert [tag for tag, _ in top_level] == ["h2", "p", "p", "ul", "pre", "p"]
     assert all(re.search(r'\sid="bkmrk-', attributes) for _, attributes in top_level)
     assert 'id="intro"' not in stored
-    assert 'href="#bkmrk-intro"' in stored
+    # Every link to the replaced id follows it, whatever `#` come before; a link to an id
+    # BookStack keeps is only one that starts with a single `#`.
+    assert stored.count('href="#bkmrk-intro"') == 3
+    assert 'id="bkmrk-list"' in stored
+    assert 'href="bkmrk-list"' in stored
     assert "/>" not in stored
     assert 'class="lead"' in stored
     assert re.search(r"<input[^>]*\schecked\b", stored)
@@ -58,3 +64,4 @@ def test_html_is_stored_with_only_the_rewrites_verification_undoes(
     # Escaped reserved characters in a URL stay escaped.
     assert 'href="/files/a%2Fb?q=a%26b"' in stored
     assert not same_page(stored, SENT.replace("a%2Fb?q=a%26b", "a/b?q=a&amp;b"))
+    assert not same_page(stored, SENT.replace('href="bkmrk-list"', 'href="#bkmrk-list"'))

@@ -195,8 +195,15 @@ def _page(text: str) -> tuple[_Token, ...]:
 
 
 def _link(value: str, targets: dict[str, int]) -> str:
-    """Point an in-page link at its target's position, which BookStack keeps."""
-    target = targets.get(value.lstrip("#"))
+    """Point an in-page link at its target's position, which BookStack keeps.
+
+    ``#`` and an id link to that element. BookStack also points a link at an element whose
+    id it replaces (one not starting with ``bkmrk``) when the link is the id after any
+    number of ``#``, such as ``intro`` or ``##intro``; other links stay as they are.
+    """
+    target = targets.get(value[1:]) if value.startswith("#") else None
+    if target is None and not (replaced := value.lstrip("#")).startswith("bkmrk"):
+        target = targets.get(replaced)
     return value if target is None else f"{_LINK_TARGET}{target}"
 
 

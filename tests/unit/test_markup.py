@@ -5,6 +5,7 @@ import time
 import pytest
 
 from bookstack_mcp.editing._markup import markup, same_page
+from bookstack_mcp.editing.verify import Checks, verify
 
 
 @pytest.mark.parametrize(
@@ -144,6 +145,35 @@ def test_url_escaping_of_any_libxml2_version_is_undone(stored: str) -> None:
 )
 def test_links_to_ids_bookstack_escaped_keep_their_target(stored: str, sent: str) -> None:
     assert same_page(stored, sent)
+
+
+_KEPT = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-x"><a href="{}">x</a></p>'
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        # Only `#` and the id link to an element BookStack keeps: `bkmrk-intro` is a relative
+        # URL, and BookStack does not touch it or `##bkmrk-intro`.
+        ("#bkmrk-intro", "bkmrk-intro"),
+        ("bkmrk-intro", "#bkmrk-intro"),
+        ("#bkmrk-intro", "##bkmrk-intro"),
+        ("##bkmrk-intro", "#bkmrk-intro"),
+    ],
+)
+def test_only_a_fragment_links_to_an_id_bookstack_keeps(stored: str, sent: str) -> None:
+    assert not same_page(_KEPT.format(stored), _KEPT.format(sent))
+    assert not verify(
+        _KEPT.format(stored), "html", Checks([], [], must_equal=_KEPT.format(sent))
+    ).verified
+
+
+@pytest.mark.parametrize("sent", ["#intro", "intro", "##intro"])
+def test_any_link_to_an_id_bookstack_replaces_follows_it(sent: str) -> None:
+    # BookStack points a link at a replaced id whatever `#` come before it (PageContent's
+    # updateLinks trims them all).
+    stored = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-x"><a href="#bkmrk-intro">x</a></p>'
+    assert same_page(stored, f'<h2 id="intro">Intro</h2><p><a href="{sent}">x</a></p>')
 
 
 @pytest.mark.parametrize(
