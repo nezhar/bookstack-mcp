@@ -32,8 +32,8 @@ READ_TOOLS = {"browse", "read_page", "recent_changes", "search"}
 # (read), book 9 is outside the scope.
 SCOPE = "book:1=read,book:2=write,shelf:7=read"
 MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
-MISSING_CHAPTER = {"error": {"code": 404, "message": "Chapter not found."}}
-MISSING_BOOK = {"error": {"code": 404, "message": "Book not found."}}
+MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_BOOK = {"error": {"code": 404, "message": "The requested resource could not be found."}}
 MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
 SECRET = "Quarterly salaries"  # noqa: S105 - page text that must not leak
 

@@ -299,12 +299,17 @@ async def test_concurrent_checks_read_the_shelves_once(make_scope: Any) -> None:
 
 async def test_require_outside_looks_missing(make_scope: Any) -> None:
     scope = make_scope("book:1=read")
-    for via, message in (("page", "Page not found."), ("chapter", "Chapter not found.")):
+    for via, message in (
+        ("page", "Page not found."),
+        ("chapter", "The requested resource could not be found."),
+    ):
         for write in (False, True):
             with pytest.raises(BookStackNotFound) as info:
                 await scope.require(9, write=write, via=via)
             assert (info.value.message, info.value.status, info.value.code) == (message, 404, 404)
-    with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Book not found\. Hint"):
+    with pytest.raises(
+        BookStackNotFound, match=r"^HTTP 404: The requested resource could not be found\. Hint"
+    ):
         await scope.require(9)
 
 
@@ -381,5 +386,7 @@ async def test_page_and_chapter_are_read_and_checked() -> None:
             await scope.chapter(11, write=True)
         with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Page not found\. "):
             await scope.page(90)
-        with pytest.raises(BookStackNotFound, match=r"^HTTP 404: Chapter not found\. "):
+        with pytest.raises(
+            BookStackNotFound, match=r"^HTTP 404: The requested resource could not be found\. "
+        ):
             await scope.chapter(91, write=True)

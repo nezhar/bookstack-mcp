@@ -57,14 +57,18 @@ SCAN_MAX_REQUESTS = 10
 
 ItemKind = Literal["page", "chapter", "book", "shelf"]
 
+_MODEL_NOT_FOUND = "The requested resource could not be found."
+
 NOT_FOUND_MESSAGES: Mapping[ItemKind, str] = {
     "page": "Page not found.",
-    "chapter": "Chapter not found.",
-    "book": "Book not found.",
+    "chapter": _MODEL_NOT_FOUND,
+    "book": _MODEL_NOT_FOUND,
     "shelf": "Shelf not found.",
 }
-"""BookStack's API messages for a missing item (`lang/en/errors.php` plus the period
-`PrettyException::getMessageForApi` adds), in 26.05 and 26.09 alike."""
+"""BookStack's API messages for a missing item, in 26.05 and 26.09 alike. Pages and shelves
+raise `NotFoundException` (`lang/en/errors.php` plus the period
+`PrettyException::getMessageForApi` adds); books and chapters raise Eloquent's
+`ModelNotFoundException`, which `Handler::renderApiException` answers with a fixed text."""
 
 
 class ScopeError(Exception):
