@@ -84,7 +84,8 @@ class Deps:
     settings: Settings
     client: BookStackClient
     system: SystemInfo
-    """`/api/system` as read at startup (or the fallback when BookStack was unreachable)."""
+    """`/api/system` as read at startup, or the fallback when BookStack did not answer in
+    time; a later answer replaces the fallback (see `switch_system`)."""
     scope: Scope
     """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
@@ -100,6 +101,12 @@ class Deps:
     def links(self) -> Links:
         """Links on the instance's own base URL (its APP_URL), as users open them."""
         return self.system.links
+
+    def switch_system(self, system: SystemInfo) -> None:
+        """Work with `system` from now on: the server calls this when BookStack reports its
+        version after startup. Tools read `system`, `features` and `links` when they use
+        them, so the next call works with the new version."""
+        object.__setattr__(self, "system", system)
 
 
 def get_deps() -> Deps:

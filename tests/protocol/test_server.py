@@ -13,16 +13,18 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
-from mcp_types import EmbeddedResource, TextResourceContents
+from mcp_types import EmbeddedResource, TextResourceContents, ToolListChangedNotification
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.__main__ import fallback_system
+from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
-from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME
+from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, build_server
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, make_settings, system_info
 
 
 class BookName(BaseModel):
@@ -371,3 +373,172 @@ async def test_a_cancelled_call_is_logged_as_cancelled(json_logs: Any) -> None:
     [line] = [r for r in json_logs() if r["msg"] == "tool call"]
     assert line["tool"] == "hangs"
     assert line["outcome"] == "cancelled"
+
+
+# -- a version read after startup ----------------------------------------------------------
+
+
+@tool(Toolset.CORE, write=True, needs={"changelog"})
+async def note_page(page_id: int, note: str) -> str:
+    """Leave a revision note on a page."""
+    return note
+
+
+@tool(Toolset.CORE, needs={"changelog"}, instance_wide=True)
+async def list_notes() -> list[str]:
+    """List revision notes."""
+    return []
+
+
+@tool(Toolset.CORE)
+async def bookstack_version(deps: Deps = CurrentDeps()) -> str:
+    """The BookStack version the server works with."""
+    return deps.system.version
+
+
+class LateVersion:
+    """Stands in for asking BookStack for its version after startup; answers once the test
+    says so."""
+
+    def __init__(self, version: str = "v26.09.2") -> None:
+        self.version = version
+        self.answer = asyncio.Event()
+
+    async def __call__(self) -> SystemInfo | None:
+        await self.answer.wait()
+        return system_info(self.version)
+
+
+class ToolListChanges:
+    """Counts the `notifications/tools/list_changed` a client receives."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.seen = asyncio.Event()
+
+    async def __call__(self, message: Any) -> None:
+        if isinstance(message, ToolListChangedNotification):
+            self.count += 1
+            self.seen.set()
+
+
+def started_without_version(
+    client: BookStackClient, tools: list[Any], late: LateVersion, **overrides: Any
+) -> Any:
+    """The server as it runs when BookStack did not answer /api/system at startup."""
+    settings = make_settings(**overrides)
+    return build_server(settings, client, fallback_system(settings), tools=tools, late_system=late)
+
+
+async def tool_names(mcp: Client[Any]) -> set[str]:
+    return {t.name for t in await mcp.list_tools()}
+
+
+async def until_version(mcp: Client[Any], version: str) -> None:
+    while (await mcp.call_tool("bookstack_version", {})).data != version:
+        await asyncio.sleep(0.01)
+
+
+async def test_a_version_read_after_the_handshake_shows_the_tools_it_allows(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    # The handshake does not wait for the version: it comes only when the test says so.
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        assert "search_in_book" not in await tool_names(mcp)
+        with pytest.raises(ToolError, match="search_in_book"):
+            await mcp.call_tool("search_in_book", {"book_id": 1, "query": "x"})
+        late.answer.set()
+        await changes.seen.wait()
+        assert "search_in_book" in await tool_names(mcp)
+        result = await mcp.call_tool("search_in_book", {"book_id": 1, "query": "x"})
+    assert result.structured_content == {"result": ["x"]}
+    assert changes.count == 1
+
+
+@pytest.mark.parametrize(
+    ("settings", "shown", "hidden"),
+    [
+        ({"read_only": True}, {"search_in_book", "list_notes"}, {"note_page"}),
+        ({"scope": "book:1=read"}, {"search_in_book"}, {"note_page", "list_notes"}),
+    ],
+    ids=["read-only", "scope"],
+)
+async def test_a_version_read_after_the_handshake_keeps_the_other_rules(
+    bookstack_client: BookStackClient,
+    settings: dict[str, Any],
+    shown: set[str],
+    hidden: set[str],
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    tools = [search_in_book, note_page, list_notes, bookstack_version]
+    server = started_without_version(bookstack_client, tools, late, **settings)
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        assert not (shown | hidden) & await tool_names(mcp)
+        late.answer.set()
+        await changes.seen.wait()
+        names = await tool_names(mcp)
+    assert shown <= names
+    assert not hidden & names
+
+
+async def test_a_version_read_after_the_handshake_that_changes_no_tool_sends_nothing(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    tools = [note_page, bookstack_version]
+    server = started_without_version(bookstack_client, tools, late, read_only=True)
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        await asyncio.sleep(0.1)
+    assert changes.count == 0
+
+
+async def test_a_version_read_later_reaches_a_client_without_a_handshake(
+    bookstack_client: BookStackClient,
+) -> None:
+    # A 2026-07-28 client has no handshake and no list_changed notifications; it sees the
+    # tools at its next listing.
+    late = LateVersion()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    async with asyncio.timeout(5), Client(server) as mcp:
+        assert "search_in_book" not in await tool_names(mcp)
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        assert "search_in_book" in await tool_names(mcp)
+
+
+async def test_a_version_that_cannot_be_read_later_changes_nothing(
+    bookstack_client: BookStackClient,
+) -> None:
+    async def unread() -> SystemInfo | None:
+        return None
+
+    changes = ToolListChanges()
+    settings = make_settings()
+    server = build_server(
+        settings,
+        bookstack_client,
+        fallback_system(settings),
+        tools=[*ALL, bookstack_version],
+        late_system=unread,
+    )
+    async with Client(server, mode="legacy", message_handler=changes) as mcp:
+        await asyncio.sleep(0.1)
+        assert (await mcp.call_tool("bookstack_version", {})).data == "v26.05.0"
+        assert "search_in_book" not in await tool_names(mcp)
+    assert changes.count == 0
