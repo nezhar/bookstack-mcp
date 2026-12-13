@@ -167,6 +167,19 @@ async def test_get_text_decodes_charset() -> None:
         assert await client.get_text("/pages/1/export/plaintext") == "Grüße"
 
 
+@pytest.mark.parametrize("charset", ["x-unknown", "base64"])
+async def test_get_text_falls_back_to_utf8_for_an_unusable_charset(charset: str) -> None:
+    # "base64" is a codec Python knows, but not a text encoding.
+    body = "Grüße".encode()
+    rec = Recorder(
+        httpx2.Response(
+            200, content=body, headers={"content-type": f"text/plain; charset={charset}"}
+        )
+    )
+    async with make_client(rec) as client:
+        assert await client.get_text("/pages/1/export/plaintext") == "Grüße"
+
+
 async def test_get_bytes_within_limit() -> None:
     rec = Recorder(httpx2.Response(200, content=b"%PDF-1234"))
     async with make_client(rec) as client:

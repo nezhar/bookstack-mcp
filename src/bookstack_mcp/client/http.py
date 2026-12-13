@@ -370,9 +370,13 @@ class BookStackClient:
     # Exports and binary data.
 
     async def get_text(self, path: str) -> str:
-        """A text response, such as a markdown, plain-text or HTML export."""
+        """A text response, such as a markdown, plain-text or HTML export. Decoded with the
+        response's charset, or UTF-8 when it names no text encoding Python knows."""
         raw = await self._request("GET", path)
-        return raw.content.decode(raw.charset, errors="replace")
+        try:
+            return raw.content.decode(raw.charset, errors="replace")
+        except LookupError:
+            return raw.content.decode("utf-8", errors="replace")
 
     async def get_bytes(self, path: str, max_bytes: int) -> bytes:
         """A binary response, such as a PDF export, read up to ``max_bytes``."""
