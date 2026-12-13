@@ -117,6 +117,7 @@ async def write_page(
     extra_body: Mapping[str, Any] | None = None,
     rebuild: str = "change",
     on_reread: Callable[[Mapping[str, Any]], None] | None = None,
+    changelog_given: bool = True,
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
@@ -135,6 +136,9 @@ async def write_page(
     of them cannot both read the old page and overwrite each other's change. A save from
     elsewhere between the read and the write cannot be prevented (the API has no
     conditional update); when the revision count shows one, the result says so.
+
+    `changelog_given=False` when `changelog` is the caller's default rather than a note the
+    model gave: then no note says it was not sent to a BookStack before 26.09.
 
     `rebuild` names what the caller must redo after a stale refusal ("anchors" for
     edit_page). `on_reread` is called with the page as read back after the write, for
@@ -190,7 +194,7 @@ async def write_page(
         body[write_field] = change.text
         if deps.features.changelog:
             body["changelog"] = changelog
-        else:
+        elif changelog_given:
             notes.append(
                 f"changelog not sent: BookStack {deps.system.version} does not accept it "
                 "(needs 26.09 or later)."

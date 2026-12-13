@@ -517,13 +517,20 @@ async def test_dry_run_writes_nothing(
     assert {r.method for r in fake_bookstack.requests} == {"GET"}
 
 
+@pytest.mark.parametrize("content", [{}, {"markdown": "new text"}])
 async def test_changelog_is_not_sent_before_26_09(
-    make_server: MakeServer, fake_bookstack: MetaPageStore
+    make_server: MakeServer, fake_bookstack: MetaPageStore, content: dict[str, str]
 ) -> None:
     add_page(fake_bookstack, 7, markdown="text")
-    result = await call(make_server(tools=[update_page], version="v26.05.5"), page_id=7, name="N")
-    assert fake_bookstack.puts == [{"name": "N"}]
+    server = make_server(tools=[update_page], version="v26.05.5")
+    result = await call(server, page_id=7, name="N", changelog="Renamed", **content)
+    assert fake_bookstack.puts == [{"name": "N", **content}]
     assert any("changelog not sent" in n for n in result.structured_content["notes"])
+
+    # The default revision note goes unsaid: there is nothing to tell.
+    result = await call(server, page_id=7, name="M", **content)
+    assert fake_bookstack.puts[-1] == {"name": "M", **content}
+    assert result.structured_content["notes"] == []
 
 
 @pytest.mark.parametrize(

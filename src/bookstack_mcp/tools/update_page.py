@@ -193,6 +193,7 @@ async def update_page(
     if content_field is not None:
         changed.append(content_field)
     changed += [k for k in ("tags", "book_id", "chapter_id", "priority") if k in meta]
+    changelog_given = changelog is not None
     changelog = changelog or DEFAULT_CHANGELOG
     notes: list[str] = []
 
@@ -223,6 +224,7 @@ async def update_page(
             allow_shrink=allow_shrink,
             extra_body=meta,
             on_reread=reread.append,
+            changelog_given=changelog_given,
         )
         notes += content.notes
         content = content.model_copy(update={"notes": []})
@@ -275,7 +277,7 @@ async def update_page(
         body = dict(meta)
         if deps.features.changelog:
             body["changelog"] = changelog
-        else:
+        elif changelog_given:
             notes.append(
                 f"changelog not sent: BookStack {deps.system.version} does not accept it "
                 "(needs 26.09 or later)."
