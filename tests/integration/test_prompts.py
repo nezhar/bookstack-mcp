@@ -3,7 +3,6 @@ find-stale-pages gives finds pages last updated before its cut-off."""
 
 from __future__ import annotations
 
-import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -79,9 +78,9 @@ async def test_prompts_render_with_their_arguments(
     assert f"browse with book_id={book}" in summary
     assert f"pages in book {book} " in stale
     if scoped_search(admin_client):
-        assert f"book_id={book} and count=100" in stale
+        assert f"count=100, book_id={book} and this query" in stale
     else:
-        assert f"keep only the results whose book id is {book}" in stale
+        assert f"Keep only the results whose book id is {book}" in stale
     assert "create_page" not in limited_draft
     assert "list_tags" not in limited_draft
 
@@ -106,9 +105,9 @@ async def test_stale_pages_search_finds_pages_updated_before_the_cutoff(
     in_book = scoped_search(admin_client)
     async with _mcp(bookstack) as mcp:
         text = await render(mcp, "find-stale-pages", book_id=str(sandbox_book))
-        match = re.search(r'query "([^"]+)"', text)
-        assert match is not None, text
-        args: dict[str, Any] = {"query": match[1], "count": 100}
+        # The query as the prompt renders it: the text between the backticks, sent as is.
+        query = text.split("`")[1]
+        args: dict[str, Any] = {"query": query, "count": 100}
         if in_book:
             args["book_id"] = sandbox_book
         found: list[dict[str, Any]] = []
@@ -119,7 +118,10 @@ async def test_stale_pages_search_finds_pages_updated_before_the_cutoff(
             if not result.structured_content["has_more"]:
                 break
         outline = await mcp.call_tool("read_page", {"page_id": old, "format": "outline"})
+        # The same query in quotes is one exact phrase, which no page contains.
+        quoted = await mcp.call_tool("search", {**args, "query": f'"{query}"'})
 
+    assert query.startswith("{type:page} {updated_before:")
     pages = {r["id"] for r in found if r["type"] == "page"}
     assert old in pages
     assert fresh not in pages
@@ -129,3 +131,5 @@ async def test_stale_pages_search_finds_pages_updated_before_the_cutoff(
     assert outline.structured_content is not None
     assert outline.structured_content["updated_at"] == updated
     assert outline.structured_content["content"] == ""
+    assert quoted.structured_content is not None
+    assert old not in {r["id"] for r in quoted.structured_content["results"]}

@@ -262,11 +262,23 @@ async def test_find_stale_pages_defaults_to_twelve_months_everywhere(
         f"Find the BookStack pages that have not been updated for 12 months (last updated "
         f"before {date})."
     )
-    assert f'Call search with query "{{type:page}} {{updated_before:{date}}}" and count=100.' in (
-        text
-    )
+    assert (
+        "Call search with count=100 and this query (the text between the backticks, without "
+        f"them): `{{type:page}} {{updated_before:{date}}}`."
+    ) in text
     assert "book_id" not in text
     assert named_tools(text) == {"search", "read_page"}
+
+
+async def test_find_stale_pages_query_is_not_in_quotes(make_server: MakeServer) -> None:
+    # A model that copies quotes sends one exact phrase, which BookStack never matches.
+    for version in ("v26.09.2", "v26.05.5"):
+        server = make_server(tools=everything(), version=version)
+        for args in ({}, {"book_id": "3"}):
+            text = await render(server, "find-stale-pages", **args)
+            query = text.split("`")[1]
+            assert query == f"{{type:page}} {{updated_before:{cutoff(12)}}}"
+            assert '"' not in query and "'" not in query
 
 
 async def test_find_stale_pages_in_a_book_searches_inside_it(make_server: MakeServer) -> None:
@@ -275,7 +287,10 @@ async def test_find_stale_pages_in_a_book_searches_inside_it(make_server: MakeSe
     )
     date = cutoff(6)
     assert text.startswith("Find the BookStack pages in book 3 that have not been updated for 6")
-    assert f'query "{{type:page}} {{updated_before:{date}}}", book_id=3 and count=100.' in text
+    assert (
+        "Call search with count=100, book_id=3 and this query (the text between the backticks, "
+        f"without them): `{{type:page}} {{updated_before:{date}}}`."
+    ) in text
 
 
 async def test_find_stale_pages_in_a_book_on_26_05_filters_the_results(
@@ -284,4 +299,4 @@ async def test_find_stale_pages_in_a_book_on_26_05_filters_the_results(
     server = make_server(tools=everything(), version="v26.05.5")
     text = await render(server, "find-stale-pages", book_id="3")
     assert "book_id=" not in text
-    assert "keep only the results whose book id is 3" in text
+    assert "Keep only the results whose book id is 3" in text

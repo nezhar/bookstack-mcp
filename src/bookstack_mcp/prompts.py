@@ -196,15 +196,17 @@ async def find_stale_pages(
     library: list them with their last update, oldest first, and suggest who should review
     them."""
     cutoff = months_before(datetime.now(UTC).date(), months).isoformat()
-    query = f'"{{type:page}} {{updated_before:{cutoff}}}"'
-    if book_id is None:
-        search = f"Call search with query {query} and count=100."
-    elif deps.features.scoped_search:
-        search = f"Call search with query {query}, book_id={book_id} and count=100."
-    else:
-        search = (
-            f"Call search with query {query} and count=100, and keep only the results whose "
-            f"book id is {book_id}: this BookStack version cannot search inside one book."
+    # Backticks, not quotes: a quoted query sent as written is one exact phrase in BookStack.
+    query = f"{{type:page}} {{updated_before:{cutoff}}}"
+    in_book = book_id is not None and deps.features.scoped_search
+    search = (
+        f"Call search with count=100{f', book_id={book_id}' if in_book else ''} and this "
+        f"query (the text between the backticks, without them): `{query}`."
+    )
+    if book_id is not None and not in_book:
+        search += (
+            f" Keep only the results whose book id is {book_id}: this BookStack version cannot "
+            "search inside one book."
         )
     steps = [
         f"{search} While has_more is true, call it again for the next page. If an answer has "
