@@ -13,12 +13,14 @@ import pytest
 from fastmcp import Client, FastMCP
 
 from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.client.version import Features
 from bookstack_mcp.config import Settings
+from bookstack_mcp.editing.outline import TableRows
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.append_to_page import DEFAULT_CHANGELOG, append_to_page
 
 from .conftest import BookStackInstance, _expect, api
-from .test_create_page import _has_changelog, _revision_summary
+from .test_create_page import _has_changelog, _revision_summary, _version
 
 pytestmark = pytest.mark.integration
 
@@ -171,16 +173,40 @@ async def test_after_heading_refuses_a_separator_that_would_join_the_heading(
     assert read_page(admin_client, page["id"])["updated_at"] == before["updated_at"]
 
 
+ALL_TABLE_RULES: tuple[TableRows, ...] = ("pipe", "contained", "no_block")
+
+
 @pytest.mark.parametrize(
-    ("markdown", "content", "html"),
+    ("markdown", "content", "html", "joined"),
     [
-        ("Steps:\n\n- one\n- two\n", "- three", "<ul><li>one</li><li>two</li><li>three</li></ul>"),
-        ("1. one\n2. two\n", "3. three", "<ol><li>one</li><li>two</li><li>three</li></ol>"),
+        (
+            "Steps:\n\n- one\n- two\n",
+            "- three",
+            "<ul><li>one</li><li>two</li><li>three</li></ul>",
+            ALL_TABLE_RULES,
+        ),
+        (
+            "1. one\n2. two\n",
+            "3. three",
+            "<ol><li>one</li><li>two</li><li>three</li></ol>",
+            ALL_TABLE_RULES,
+        ),
         (
             "| a | b |\n|---|---|\n| 1 | 2 |\n",
             "| 3 | 4 |",
             "<table><thead><tr><th>a</th><th>b</th></tr></thead>"
             "<tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody></table>",
+            ALL_TABLE_RULES,
+        ),
+        # From BookStack 26.12 an item ends the table before it, pipe or not, and goes on
+        # with the list in the item. Before, the line would be a row ("- b" and "c"), so it
+        # takes a blank line to stay an item.
+        (
+            "- a\n  | x | y |\n  |---|---|\n",
+            "  - b | c",
+            "<table><thead><tr><th>x</th><th>y</th></tr></thead></table>"
+            "<ul><li>b | c</li></ul></li></ul>",
+            ("no_block",),
         ),
     ],
 )
@@ -191,6 +217,7 @@ async def test_an_item_or_row_goes_on_with_the_list_or_table_it_follows(
     markdown: str,
     content: str,
     html: str,
+    joined: tuple[TableRows, ...],
 ) -> None:
     page = create_page(admin_client, sandbox_book, markdown=markdown)
 
@@ -199,8 +226,11 @@ async def test_an_item_or_row_goes_on_with_the_list_or_table_it_follows(
     assert not result.is_error, result.content
     assert result.structured_content["verified"] is True
     stored = read_page(admin_client, page["id"])
-    assert stored["markdown"] == markdown.rstrip("\n") + "\n" + content
-    # One tight list (no paragraph in the items), or one table with the new row.
+    tables = Features.from_version(_version(admin_client)).markdown.tables
+    separator = "\n" if tables in joined else "\n\n"
+    assert stored["markdown"] == markdown.rstrip("\n") + separator + content
+    # One tight list (no paragraph in the items), one table with the new row, or the item in
+    # a list after the table.
     rendered = re.sub(r"\s*\n\s*", "", re.sub(r'\s(?:id|start)="[^"]*"', "", stored["html"]))
     assert html in rendered, rendered
 
