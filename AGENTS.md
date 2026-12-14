@@ -97,7 +97,8 @@ async def rename_page(
     `idempotentHint = idempotent or not write`, `openWorldHint = open_world` (only for
     tools reaching beyond BookStack).
   - `needs` lists `Features` field names (`client/version.py`); on an instance without them
-    the tool is hidden and listed in one startup log line.
+    the tool is hidden and listed in one log line, at startup or when BookStack reports its
+    version only after startup.
   - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
     narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
     outside the scope); it is hidden while a scope is set.
@@ -110,8 +111,9 @@ async def rename_page(
   unless deletes are allowed, minus `instance_wide` tools while a scope is set and `write`
   when no scope entry allows writing, minus tools the BookStack version cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
-  (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup), `scope`, `features`
-  and `links`. FastMCP hides the parameter from the schema. Never use module globals for these.
+  (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
+  BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
+  hides the parameter from the schema. Never use module globals for these.
 - Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
   them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
   it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is

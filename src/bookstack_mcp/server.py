@@ -10,26 +10,35 @@ visibility filters, in this order (a later filter wins):
 3. `mcp.disable(tags={"destructive"})` unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
    `mcp.disable(tags={"write"})` when no entry allows writing.
-5. `mcp.disable(names=...)` for tools whose `needs` the BookStack version lacks.
+5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
 the lifespan context and `CurrentDeps()` injects.
+
+When BookStack did not tell its version at startup, the server runs with the oldest supported
+one and, given `late_system`, asks again in the background without holding up the handshake.
+An answer replaces the assumed version in `Deps` and in the `VersionGate`, and clients that
+made the handshake get `notifications/tools/list_changed` when that changes their tools.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator, Sequence
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 import mcp_types as mt
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.server.transforms import Visibility
 from fastmcp.tools import Tool, ToolResult
+from mcp.server.connection import Connection
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client import BookStackClient, SystemInfo
+from bookstack_mcp.client import BookStackClient, Features, SystemInfo
 from bookstack_mcp.config import Settings
 from bookstack_mcp.prompts import register_prompts
 from bookstack_mcp.resources import register_resources
@@ -42,7 +51,10 @@ __all__ = [
     "OLDEST_SUPPORTED_VERSION",
     "SERVER_NAME",
     "SUPPORTED_VERSIONS",
+    "LateSystem",
     "LenientArguments",
+    "ToolListAnnouncer",
+    "VersionGate",
     "build_server",
     "register_tool",
 ]
@@ -55,6 +67,9 @@ OLDEST_SUPPORTED_VERSION = "v26.05.0"
 """Assumed when BookStack cannot be reached at startup."""
 
 SUPPORTED_VERSIONS = "26.05 and 26.09"
+
+LateSystem = Callable[[], Awaitable[SystemInfo | None]]
+"""Asks BookStack for its version after startup; None when it still cannot tell."""
 
 INSTRUCTIONS = """\
 Tools for a BookStack knowledge base: find, read and edit its shelves, books, chapters and \
@@ -75,9 +90,13 @@ def build_server(
     *,
     tools: Sequence[ToolSpec] | None = None,
     scope: Scope | None = None,
+    late_system: LateSystem | None = None,
 ) -> FastMCP[dict[str, Any]]:
     """Build the server. `tools` defaults to every tool in `bookstack_mcp.tools`, `scope` to
     the one `settings` configure (pass one to read its shelves first, or to set its clock).
+
+    While `system_info` is only assumed (`version_assumed`), the running server awaits
+    `late_system` in the background and switches to the version it returns.
 
     The caller owns `client` and closes it after the server stops.
     """
@@ -85,17 +104,32 @@ def build_server(
     if scope is None:
         scope = Scope.from_settings(settings, client)
     deps = Deps(settings=settings, client=client, system=system_info, scope=scope)
+    gate = VersionGate(specs, system_info.features)
+    announcer = None
+    if late_system is not None and system_info.version_assumed:
+        announcer = ToolListAnnouncer()
 
     @asynccontextmanager
     async def lifespan(server: FastMCP[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-        yield {DEPS_KEY: deps}
+        learning = None
+        if late_system is not None and announcer is not None and deps.system.version_assumed:
+            announcer.start()
+            learning = asyncio.create_task(
+                _learn_version(server, deps, late_system, gate, announcer)
+            )
+        try:
+            yield {DEPS_KEY: deps}
+        finally:
+            if learning is not None:
+                learning.cancel()
+                await asyncio.wait([learning])
 
     mcp: FastMCP[dict[str, Any]] = FastMCP(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
         version=__version__,
         lifespan=lifespan,
-        middleware=[LenientArguments()],
+        middleware=[LenientArguments(), *([announcer] if announcer is not None else [])],
         on_duplicate="error",
         # Unexpected exceptions reach the model as a generic error; expected ones are
         # already ToolErrors (see tools._base.to_tool_error) and pass through unmasked.
@@ -118,15 +152,131 @@ def build_server(
         if not scope.grants_write:
             mcp.disable(tags={"write"})
 
-    features = system_info.features
-    gated = sorted(spec.name for spec in specs if spec.missing_features(features))
-    if gated:
-        mcp.disable(names=set(gated))
+    mcp.add_transform(gate.transform)
+    if gate.hidden:
         logger.info(
             "tools disabled: this BookStack version lacks features they need",
-            extra={"version": system_info.version, "tools": gated},
+            extra={"version": system_info.version, "tools": gate.hidden},
         )
     return mcp
+
+
+async def _learn_version(
+    mcp: FastMCP[Any],
+    deps: Deps,
+    late_system: LateSystem,
+    gate: VersionGate,
+    announcer: ToolListAnnouncer,
+) -> None:
+    """Await `late_system`; on an answer, work with its version and tell the clients when
+    that changes their tools."""
+    try:
+        system = await late_system()
+        if system is None:
+            return
+        before = {tool.name for tool in await mcp.list_tools(run_middleware=False)}
+        deps.switch_system(system)
+        gate.update(system.features)
+        after = {tool.name for tool in await mcp.list_tools(run_middleware=False)}
+        logger.info(
+            "BookStack reported its version after startup; working with it from now on",
+            extra={"version": system.version},
+        )
+        if gate.hidden:
+            logger.info(
+                "tools disabled: this BookStack version lacks features they need",
+                extra={"version": system.version, "tools": gate.hidden},
+            )
+        if after != before:
+            await announcer.announce()
+    except Exception:
+        logger.exception("could not switch to the BookStack version read after startup")
+    finally:
+        announcer.stop()
+
+
+class VersionGate:
+    """Hides the tools whose `needs` the BookStack version lacks, through a FastMCP
+    `Visibility` transform that `update` points at another version's features."""
+
+    def __init__(self, specs: Sequence[ToolSpec], features: Features) -> None:
+        self._specs = [spec for spec in specs if spec.needs]
+        self.transform = Visibility(False, names=set())
+        self.hidden: list[str] = []
+        """The names of the tools hidden now, sorted."""
+        self.update(features)
+
+    def update(self, features: Features) -> None:
+        self.hidden = sorted(s.name for s in self._specs if s.missing_features(features))
+        self.transform.names = set(self.hidden)
+
+
+class ToolListAnnouncer(Middleware):
+    """Sends `notifications/tools/list_changed` to the clients that connected while it
+    listened: from `start` to `stop`, while the server waits for BookStack's version.
+
+    It holds the clients' connections weakly, so a client that leaves is forgotten.
+
+    A 2026-07-28 client makes no handshake, and its protocol delivers the notification over
+    `subscriptions/listen`, which FastMCP 4.1.4 does not serve; it sees the change at its next
+    listing.
+    """
+
+    def __init__(self) -> None:
+        self._connections: weakref.WeakSet[Connection] = weakref.WeakSet()
+        self._listening = False
+
+    @property
+    def listening(self) -> bool:
+        return self._listening
+
+    @property
+    def clients(self) -> int:
+        """How many connected clients it would tell now."""
+        return len(self._connections)
+
+    def start(self) -> None:
+        self._listening = True
+
+    async def on_initialize(
+        self,
+        context: MiddlewareContext[mt.InitializeRequest],
+        call_next: CallNext[mt.InitializeRequest, mt.InitializeResult | None],
+    ) -> mt.InitializeResult | None:
+        result = await call_next(context)
+        # Noted here rather than at notifications/initialized, which the SDK handles
+        # alongside the client's first tools/list: a switch between the two would miss
+        # the client. The SDK makes a session for each message; the connection lasts as
+        # long as the client does.
+        if self._listening and context.fastmcp_context is not None:
+            self._note(context.fastmcp_context)
+        return result
+
+    def _note(self, context: Context) -> None:
+        """Remember the client's connection. `_connection` is the SDK's own attribute: should
+        it change, the client misses the notice and sees the tools at its next listing, but
+        its handshake, already answered, does not fail."""
+        try:
+            connection = getattr(context.session, "_connection", None)
+            if connection is None:
+                logger.debug("the session has no connection to send the tool list notice on")
+                return
+            self._connections.add(connection)
+        except Exception:
+            logger.debug("could not note the client for the tool list notice", exc_info=True)
+
+    async def announce(self) -> None:
+        """Tell each client; one that cannot be told does not keep it from the others."""
+        for connection in list(self._connections):
+            try:
+                await connection.send_tool_list_changed()  # dropped if the client has gone
+            except Exception:
+                logger.debug("could not send the tool list notice to a client", exc_info=True)
+
+    def stop(self) -> None:
+        """Nothing more to announce: forget the clients and record no more."""
+        self._listening = False
+        self._connections.clear()
 
 
 def register_tool(mcp: FastMCP[Any], spec: ToolSpec) -> Tool:

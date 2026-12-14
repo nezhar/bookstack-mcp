@@ -116,7 +116,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack, or of a directory of CA certificates named by subject hash (as `openssl rehash` names them). When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
 
-Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds in all for BookStack's version and the shelves in `BOOKSTACK_MCP_SCOPE`, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway, assumes BookStack 26.05 and hides the tools that need 26.09 until it is restarted. A shelf not read by then covers no books until a later check reads it.
+Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds in all for BookStack's version and the shelves in `BOOKSTACK_MCP_SCOPE`, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway, assumes BookStack 26.05 and hides the tools that need 26.09. It keeps asking in the background for up to a minute, also while BookStack cannot be reached yet; once BookStack answers, the server works with the real version and tells the MCP client that its list of tools changed (the 2026-07-28 protocol delivers that notice over `subscriptions/listen`, which the server does not offer yet, so clients on that protocol see the change when they next list the tools). Should BookStack not answer within that minute either, the server keeps 26.05 until it is restarted. A shelf not read by then covers no books until a later check reads it.
 
 ### Limiting the server to some shelves and books
 
@@ -161,5 +161,7 @@ Run `bookstack-mcp check` first: it shows BookStack's answer and a hint. Tool er
 | 403 on a write | The role may not create or update there. | Grant create or update permission on that book, chapter or page, or on the role. |
 | 404 | The item does not exist, or the assistant's user may not see it. | Check the id, and the view permissions of the assistant's role on that item. |
 | 429 | Rate limited by BookStack. | Lower `BOOKSTACK_MCP_REQUESTS_PER_MINUTE`, or raise `API_REQUESTS_PER_MIN` on the BookStack server. |
+
+BookStack writes its messages in the language of its `APP_LANG`, and answers an expired token and a missing "Access system API" permission like any other refusal: a 403 with nothing else to tell them apart. The server recognises the two by BookStack's English messages, so on an instance in another language a tool call refused for either reason gets the hint for a missing permission. `bookstack-mcp check` and the startup warning name both causes in any language: they ask for BookStack's version, which needs nothing but API access.
 
 Pages written as markdown that open in the WYSIWYG editor mean the role lacks "Change page editor".

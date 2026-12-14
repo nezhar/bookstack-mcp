@@ -110,6 +110,50 @@ async def test_expired_token_is_an_auth_error_with_a_renew_hint() -> None:
     assert "BOOKSTACK_TOKEN_SECRET" in exc.hint
 
 
+# The same two messages on an instance with APP_LANG=de (lang/de/errors.php in BookStack
+# v26.05.5 and v26.09.2): BookStack translates them, and sends both as a 403 with code 403.
+EXPIRED_DE = "Das verwendete Autorisierungstoken ist abgelaufen"
+NO_API_ACCESS_DE = "Der Besitzer des verwendeten API-Tokens hat keine Berechtigung für API-Aufrufe"
+
+
+@pytest.mark.parametrize("message", [EXPIRED_DE, NO_API_ACCESS_DE])
+async def test_a_403_from_the_version_request_is_about_the_token_in_any_language(
+    message: str,
+) -> None:
+    # /api/system needs nothing but API access, so its 403 can only be about the token.
+    async with client_for(bs_error(403, message)) as client:
+        with pytest.raises(BookStackForbidden) as info:
+            await client.system()
+    assert info.value.message == message
+    assert info.value.status == 403
+    assert "expired" in info.value.hint
+    assert "BOOKSTACK_TOKEN_SECRET" in info.value.hint
+    assert '"Access system API"' in info.value.hint
+
+
+async def test_an_english_403_from_the_version_request_keeps_its_own_hint() -> None:
+    message = "The owner of the used API token does not have permission to make API calls"
+    async with client_for(bs_error(403, message)) as client:
+        with pytest.raises(BookStackForbidden) as info:
+            await client.system()
+    assert info.value.hint == BookStackForbidden.api_access_hint
+
+
+async def test_a_proxy_403_on_the_version_request_is_not_taken_for_the_token() -> None:
+    async with client_for(httpx2.Response(403, text="<h1>Forbidden</h1>")) as client:
+        with pytest.raises(BookStackForbidden) as info:
+            await client.system()
+    assert info.value.hint == BookStackForbidden.default_hint
+
+
+async def test_a_403_elsewhere_in_another_language_gets_the_permission_hint() -> None:
+    # Elsewhere only BookStack's English messages tell the token's problems from a missing
+    # permission; the README says so.
+    exc = await raised(bs_error(403, EXPIRED_DE))
+    assert type(exc) is BookStackForbidden
+    assert exc.hint == BookStackForbidden.default_hint
+
+
 async def test_validation_field_errors() -> None:
     exc = await raised(
         bs_error(

@@ -17,6 +17,8 @@ from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
 
+from .virtual_time import on_virtual_time
+
 BASE_URL = "https://docs.example.com"
 SYSTEM = {
     "version": "v26.09.2",
@@ -157,6 +159,20 @@ def test_check_fails_with_the_hint(
     assert captured.out == ""
     assert "Check failed: No token" in captured.err
     assert "Hint: Check BOOKSTACK_TOKEN_ID" in captured.err
+
+
+def test_check_names_the_token_problems_in_another_language(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An expired token on an instance with APP_LANG=de.
+    expired = {
+        "error": {"code": 403, "message": "Das verwendete Autorisierungstoken ist abgelaufen"}
+    }
+    use_handler(monkeypatch, lambda _request: httpx2.Response(403, json=expired))
+    assert run_main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert "Check failed: Das verwendete Autorisierungstoken ist abgelaufen" in err
+    assert "Hint: The API token has expired" in err
 
 
 async def test_startup_retries_then_assumes_the_oldest_version(
@@ -358,12 +374,21 @@ async def test_serve_logs_no_scope_when_unset(
     assert not hasattr(start, "scope")
 
 
-async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
+def after(seconds: float, answer: httpx2.Response) -> BookStackClient:
+    """A client like the server's whose BookStack answers `answer` after `seconds`."""
+
+    async def handler(_request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(seconds)
+        return answer
+
+    return BookStackClient(BASE_URL, "id", "secret", transport=httpx2.MockTransport(handler))
+
+
+def test_serve_reads_the_version_and_the_scope_within_one_deadline(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # A silent BookStack holds up the handshake once, not once for the version and once more
     # for the scope's shelves.
-    monkeypatch.setattr(cli, "SYSTEM_DEADLINE_S", 0.5)
     ready: list[float] = []
     build_server = cli.build_server
 
@@ -389,10 +414,246 @@ async def test_serve_reads_the_version_and_the_scope_within_one_deadline(
     monkeypatch.setattr(cli, "build_server", timed_build_server)
     scoped = settings().model_copy(update={"scope": parse_scope("shelf:3=read")})
 
-    begun = asyncio.get_running_loop().time()
-    await cli.serve(scoped)
+    async def serve() -> float:
+        begun = asyncio.get_running_loop().time()
+        await cli.serve(scoped)
+        return begun
 
-    assert ready[0] - begun < 0.8  # 0.5 s in all; a limit for each would take 1 s
+    begun = on_virtual_time(serve)
+
+    # The limit in all; a limit for each would take twice as long.
+    assert ready[0] - begun == pytest.approx(cli.SYSTEM_DEADLINE_S)
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert any("did not answer /api/system" in message for message in warnings)
     assert any("BOOKSTACK_MCP_SCOPE could not be read" in message for message in warnings)
+
+
+def test_serve_works_with_a_version_that_comes_after_the_startup_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # BookStack answers in 7 s: too late for the handshake, not too late for the session.
+    built: list[dict[str, Any]] = []
+    build_server = cli.build_server
+
+    def recording_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        built.append({"system": args[2], **kwargs})
+        return build_server(*args, **kwargs)
+
+    learned: list[tuple[float, Any]] = []
+
+    async def stdio(self: Any, **_kwargs: Any) -> None:
+        # The server runs; meanwhile it asks for the version again.
+        system = await built[0]["late_system"]()
+        learned.append((asyncio.get_running_loop().time(), system))
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", stdio)
+    monkeypatch.setattr(
+        cli, "make_client", lambda *_a, **_kw: after(7, httpx2.Response(200, json=SYSTEM))
+    )
+    monkeypatch.setattr(cli, "build_server", recording_build_server)
+
+    on_virtual_time(lambda: cli.serve(settings()))
+
+    assert built[0]["system"].version_assumed
+    [(answered, system)] = learned
+    assert system.version == "v26.09.2"
+    assert not system.version_assumed
+    assert answered == pytest.approx(cli.SYSTEM_DEADLINE_S + 7)
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "until it answers (asking again in the background" in warning
+
+
+def ask_again_in_50_s(status: int) -> httpx2.Response:
+    """A rate limit (429) or a server in maintenance (503) that says when to ask again."""
+    message = "Too many requests" if status == 429 else "Down for maintenance"
+    return httpx2.Response(
+        status, json={"error": {"message": message}}, headers={"Retry-After": "50"}
+    )
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_serve_asks_again_only_when_the_startup_retry_after_ends(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    # A 429 or 503 at startup asks for 50 s; startup stops waiting after 5 s, and the
+    # background probe waits out the remaining 45 s instead of asking again at once.
+    built: list[dict[str, Any]] = []
+    build_server = cli.build_server
+    requests: list[float] = []
+    learned: list[tuple[float, Any]] = []
+
+    def recording_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        built.append(kwargs)
+        return build_server(*args, **kwargs)
+
+    async def stdio(self: Any, **_kwargs: Any) -> None:
+        system = await built[0]["late_system"]()
+        learned.append((asyncio.get_running_loop().time(), system))
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        requests.append(asyncio.get_running_loop().time())
+        if requests[-1] < 50:
+            return ask_again_in_50_s(status)
+        return httpx2.Response(200, json=SYSTEM)
+
+    def rate_limited_client(_settings: Settings, **kwargs: Any) -> BookStackClient:
+        return BookStackClient(
+            BASE_URL,
+            "id",
+            "secret",
+            transport=httpx2.MockTransport(handler),
+            retry=kwargs.get("retry"),
+            clock=asyncio.get_running_loop().time,
+        )
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", stdio)
+    monkeypatch.setattr(cli, "make_client", rate_limited_client)
+    monkeypatch.setattr(cli, "build_server", recording_build_server)
+
+    on_virtual_time(lambda: cli.serve(settings()))
+
+    assert requests == [0, pytest.approx(50)]
+    [(answered, system)] = learned
+    assert answered == pytest.approx(50)
+    assert system.version == "v26.09.2"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx2.Response(200, json=SYSTEM),
+        httpx2.Response(200, json=SYSTEM | {"version": "dev-main"}),
+        httpx2.Response(401, json={"error": {"message": "No token"}}),
+    ],
+    ids=["version", "not a version", "bad token"],
+)
+async def test_serve_does_not_ask_again_when_bookstack_answered_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, answer: httpx2.Response
+) -> None:
+    built: list[dict[str, Any]] = []
+    build_server = cli.build_server
+
+    def recording_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        built.append(kwargs)
+        return build_server(*args, **kwargs)
+
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, lambda _request: answer)
+    monkeypatch.setattr(cli, "build_server", recording_build_server)
+
+    await cli.serve(settings())
+
+    assert built[0]["late_system"] is None
+    assert not any("asking again" in r.getMessage() for r in caplog.records)
+
+
+def test_asking_again_gives_up_after_a_minute(caplog: pytest.LogCaptureFixture) -> None:
+    async def ask() -> tuple[Any, float]:
+        async with after(3600, httpx2.Response(200, json=SYSTEM)) as client:
+            system = await cli.late_system(settings(), client)
+        return system, asyncio.get_running_loop().time()
+
+    system, gave_up = on_virtual_time(ask)
+
+    assert system is None
+    assert gave_up == pytest.approx(cli.LATE_SYSTEM_DEADLINE_S)
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "within 60 s after startup either" in warning
+    assert "keeping the assumed version v26.05.0" in warning
+
+
+def ask_late(
+    respond: Callable[[float, httpx2.Request], httpx2.Response],
+) -> tuple[Any, float, list[float]]:
+    """`late_system` against a BookStack that answers a request `respond(at, request)`, `at`
+    seconds after it began asking: what it returns, when, and when it sent its requests."""
+    requests: list[float] = []
+
+    async def ask() -> tuple[Any, float, list[float]]:
+        loop = asyncio.get_running_loop()
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            requests.append(loop.time())
+            return respond(loop.time(), request)
+
+        async with BookStackClient(
+            BASE_URL,
+            "id",
+            "secret",
+            transport=httpx2.MockTransport(handler),
+            retry=RetryPolicy(random=lambda: 0.0),
+            clock=loop.time,
+        ) as client:
+            system = await cli.late_system(settings(), client)
+        return system, loop.time(), requests
+
+    return on_virtual_time(ask)
+
+
+def ask_during_an_outage(until_s: float, answer: httpx2.Response) -> tuple[Any, float, list[float]]:
+    """`ask_late` while BookStack refuses connections for `until_s` seconds, then answers
+    `answer`."""
+
+    def respond(at: float, request: httpx2.Request) -> httpx2.Response:
+        if at < until_s:
+            raise httpx2.ConnectError("connection refused", request=request)
+        return answer
+
+    return ask_late(respond)
+
+
+def test_asking_again_waits_out_an_outage_within_the_minute() -> None:
+    # A BookStack that comes up half a minute after the server, as one still starting does.
+    system, answered, _ = ask_during_an_outage(30, httpx2.Response(200, json=SYSTEM))
+    assert system is not None
+    assert system.version == "v26.09.2"
+    assert 30 <= answered < 35
+
+
+def test_asking_again_gives_up_on_an_outage_after_a_minute(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    system, gave_up, requests = ask_during_an_outage(3600, httpx2.Response(200, json=SYSTEM))
+    assert system is None
+    assert gave_up == pytest.approx(cli.LATE_SYSTEM_DEADLINE_S)
+    assert len(requests) > 10
+    [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "within 60 s after startup either" in warning.getMessage()
+    assert "connect" in warning.getMessage().lower()  # the outage it kept meeting
+    assert warning.__dict__["attempts"] > 3
+
+
+def test_asking_again_stops_at_an_answer_asking_again_would_not_change() -> None:
+    no_token = httpx2.Response(401, json={"error": {"message": "No token"}})
+    system, stopped, requests = ask_during_an_outage(10, no_token)
+    assert system is None
+    assert len([at for at in requests if at >= 10]) == 1  # the refusal is not asked again
+    assert stopped == requests[-1]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_asking_again_waits_as_long_as_retry_after_asks(status: int) -> None:
+    # Longer than the client's own retry waits, so it hands the error straight back.
+    slow_down = ask_again_in_50_s(status)
+
+    def respond(at: float, _request: httpx2.Request) -> httpx2.Response:
+        return slow_down if at < 1 else httpx2.Response(200, json=SYSTEM)
+
+    system, answered, requests = ask_late(respond)
+    assert system is not None
+    assert system.version == "v26.09.2"
+    assert len(requests) == 2
+    assert requests[1] >= 50
+    assert answered == requests[1]
+
+
+async def test_asking_again_keeps_the_assumed_version_for_an_answer_that_is_not_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dev = httpx2.Response(200, json=SYSTEM | {"version": "dev-main"})
+    async with client_for(lambda _request: dev) as client:
+        assert await cli.late_system(settings(), client) is None
+    assert any("not a version number" in r.getMessage() for r in caplog.records)

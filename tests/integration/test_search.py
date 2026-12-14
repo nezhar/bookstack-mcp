@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import re
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -13,6 +15,7 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.__main__ import fallback_system, late_system
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
@@ -167,6 +170,43 @@ async def test_book_scope(
         assert outside not in ids
     finally:
         api(admin_client, "DELETE", f"/books/{other['id']}")
+
+
+async def test_book_scope_follows_a_version_read_after_startup(
+    bookstack: BookStackInstance, corpus: Corpus
+) -> None:
+    # The server started without BookStack's version, as when /api/system did not answer in
+    # time, and asks for it again in the background.
+    creds = bookstack.admin
+    async with BookStackClient(bookstack.base_url, creds.token_id, creds.token_secret) as client:
+        settings = Settings(
+            url=bookstack.base_url,
+            token_id=creds.token_id,
+            token_secret=creds.token_secret,
+            _env_file=None,
+        )
+        server = build_server(
+            settings,
+            client,
+            fallback_system(settings),
+            tools=[search],
+            late_system=functools.partial(late_system, settings, client),
+        )
+        args = {"query": corpus.word, "book_id": corpus.book_id}
+        async with asyncio.timeout(60), Client(server) as mcp:
+            while True:
+                result = await mcp.call_tool("search", args, raise_on_error=False)
+                text = result.content[0].text if result.is_error else ""
+                if "could not tell BookStack's version" not in text:
+                    break
+                await asyncio.sleep(0.1)
+    if corpus.scoped_search:
+        assert not result.is_error
+        assert result.structured_content is not None
+        ids = {r["id"] for r in result.structured_content["results"]}
+        assert {corpus.draft_id, corpus.plain_id} <= ids
+    else:
+        assert "this instance runs v26.05" in text
 
 
 async def test_viewer_gets_results(bookstack: BookStackInstance, corpus: Corpus) -> None:

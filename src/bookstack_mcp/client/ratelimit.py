@@ -3,8 +3,9 @@
 BookStack's own limit defaults to 180 requests per minute per user (``API_REQUESTS_PER_MIN``),
 counted in windows of one minute; the default of 150 leaves headroom for people using the same
 account. ``requests_per_minute`` is a hard cap: no 60 s holds more requests than that, so a
-burst after an idle spell does not add to the minute's requests. A request waits for a token
-rather than failing.
+burst after an idle spell does not add to the minute's requests. The cap counts when requests
+really went, which is later than planned when a sleep resumes late (a stalled event loop). A
+request waits for a token rather than failing.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 DEFAULT_REQUESTS_PER_MINUTE = 150
 DEFAULT_BURST = 10
@@ -30,10 +31,11 @@ class Reservation:
 
     at: float
     wait: float
-    undo: tuple[float, float, float | None]
-    """The schedule before this slot was added: ``_next``, ``_last``, and the send time the
-    slot pushed out of the minute's record, if any."""
+    undo: tuple[float, float]
+    """The schedule before this slot was added: ``_next`` and ``_last``."""
     released: bool = False
+    through: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    """Set once the request stops waiting in ``reserve``: its turn came, or it gave up."""
 
 
 class TokenBucket:
@@ -45,6 +47,17 @@ class TokenBucket:
     including the requests queued ahead of it, before it starts waiting. A slot that goes
     unused (its waiter was cancelled, or a retry was dropped) is given back: the next request
     takes it if it is still to come, and slots at the end of the queue are removed.
+
+    The minute's record holds when requests really went (``use``), not when their slots were:
+    a sleep that resumes late sends its request late. So a request checks the record again
+    when it wakes, and waits on if a request ahead of it went later than planned. A request
+    with a bounded wait gives its slot back instead once that would take it past its bound.
+
+    Requests keep the order they reserved in, unless a cancelled request's slot is reused: one
+    that wakes while a request ahead of it still waits (after a stall, many wake at once, and
+    the event loop orders equal times as it likes) waits for that one first. A slot given back
+    by a cancelled request, though, goes to the next new request, even when an older one is
+    already awake and held back.
     """
 
     def __init__(
@@ -61,6 +74,7 @@ class TokenBucket:
             raise ValueError("burst must be at least 1")
         self.rate_per_s = requests_per_minute / 60.0
         self.burst = burst
+        self._quota = requests_per_minute
         self._clock = clock
         self._sleep = sleep
         self._interval = 1 / self.rate_per_s
@@ -71,7 +85,7 @@ class TokenBucket:
         self._last = self._next
         """When the latest reservation goes; later ones never go before it."""
         self._sent: deque[float] = deque(maxlen=requests_per_minute)
-        """When the latest `requests_per_minute` reservations go."""
+        """When the latest `requests_per_minute` requests went, oldest first."""
         self._open: list[Reservation] = []
         """Reservations not yet used, oldest first; only these can be given back."""
 
@@ -83,44 +97,121 @@ class TokenBucket:
                     break  # the later ones come later still
                 slot.released = False
                 slot.wait = slot.at - now
+                slot.through = asyncio.Event()
                 return slot
         at = max(now, self._last, self._next - (self.burst - 1) * self._interval)
-        if len(self._sent) == self._sent.maxlen:  # the minute's quota: wait for its oldest
-            at = max(at, self._sent[0] + WINDOW_S)
+        ahead = self._minute_ahead()
+        if ahead is not None:  # the minute's quota: wait until a minute after that request
+            at = max(at, ahead + WINDOW_S)
         wait = at - now
         if wait < _NEGLIGIBLE_S:  # rounding in the schedule, not a wait
             wait = 0.0
         if max_wait is not None and wait > max_wait:
             return None
-        pushed_out = self._sent[0] if len(self._sent) == self._sent.maxlen else None
-        slot = Reservation(at, wait, (self._next, self._last, pushed_out))
+        slot = Reservation(at, wait, (self._next, self._last))
         self._next = max(self._next, at) + self._interval
         self._last = at
-        self._sent.append(at)
         self._open.append(slot)
         return slot
+
+    def _minute_ahead(self) -> float | None:
+        """When the request ``requests_per_minute`` places ahead of a new one went, or is to go,
+        counting the requests that went and then the slots still open; ``None`` while there
+        are fewer."""
+        if len(self._open) >= self._quota:
+            return self._open[-self._quota].at
+        back = self._quota - len(self._open)
+        return self._sent[-back] if len(self._sent) >= back else None
+
+    def _waiting_ahead(self, slot: Reservation) -> Reservation | None:
+        """The nearest slot before ``slot`` whose request still waits in ``reserve``."""
+        found = None
+        for open_slot in self._open:
+            if open_slot is slot:
+                return found
+            if not open_slot.released and not open_slot.through.is_set():
+                found = open_slot
+        return None
+
+    def _hold(self, slot: Reservation) -> float:
+        """How much longer ``slot`` must wait for the minute's quota, by when the requests
+        before it really went: more than planned if one of them went late. Moves the slot on
+        by that much."""
+        if len(self._sent) < self._quota:
+            return 0.0
+        free_at = self._sent[0] + WINDOW_S
+        late = free_at - max(self._clock(), slot.at)
+        if late < _NEGLIGIBLE_S:
+            return 0.0
+        slot.at = free_at
+        slot.wait += late
+        return late
 
     async def reserve(self, max_wait: float | None = None) -> Reservation | None:
         """Wait for a slot and return it; the caller then calls ``use`` or ``release``.
 
         With ``max_wait``, returns ``None`` at once, without a slot, when the slot would come
-        later than that: the wait counts the requests already waiting ahead of this one. A
-        waiter that is cancelled gives its slot back.
+        later than that: the wait counts the requests already waiting ahead of this one. It
+        also returns ``None``, giving the slot back, as soon as the slot is pushed past that
+        bound while it waits: by a request ahead of it that went late, or one that still
+        waits. A waiter that is cancelled gives its slot back.
         """
         slot = self._book(max_wait)
         if slot is None:
             return None
-        if slot.wait:
-            try:
+        deadline = None if max_wait is None else self._clock() + max_wait
+        through = slot.through  # a slot given back and taken again gets a new one
+        try:
+            if slot.wait:
                 await self._sleep(slot.wait)
-            except BaseException:
-                self.release(slot)
-                raise
+            while True:
+                if (ahead := self._waiting_ahead(slot)) is not None:
+                    if not await self._wait_through(ahead, deadline):
+                        self.release(slot)
+                        return None
+                elif late := self._hold(slot):  # a request ahead went later than planned
+                    if _past(slot.at, deadline):
+                        self.release(slot)
+                        return None
+                    await self._sleep(late)
+                else:
+                    break
+        except BaseException:
+            self.release(slot)
+            raise
+        finally:
+            through.set()
         return slot
 
+    async def _wait_through(self, ahead: Reservation, deadline: float | None) -> bool:
+        """Wait until the request in ``ahead`` stops waiting in ``reserve``, but not past
+        ``deadline``: ``False`` when it would not be through by then.
+
+        It waits on that request's event as it is now: should the request give its slot up,
+        and a new one take it, before this resumes, the slot has a new event, which tells
+        about the new request instead.
+        """
+        through = ahead.through
+        if deadline is None:
+            await through.wait()
+            return True
+        left = deadline - self._clock()
+        if left <= 0 or _past(ahead.at, deadline):  # this slot goes after that one's
+            return False
+        waiting = asyncio.ensure_future(through.wait())
+        timer = asyncio.ensure_future(self._sleep(left))
+        try:
+            await asyncio.wait((waiting, timer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiting.cancel()
+            timer.cancel()
+        return through.is_set()
+
     def use(self, slot: Reservation) -> None:
-        """The request went out in ``slot``: it, and every older slot, can no longer be given
-        back."""
+        """The request goes out in ``slot`` now: the minute's record counts it from now (or
+        from its slot, on a clock behind it), and it, and every older slot, can no longer be
+        given back."""
+        self._sent.append(max(self._clock(), slot.at))
         for index, open_slot in enumerate(self._open):
             if open_slot is slot:
                 del self._open[: index + 1]
@@ -132,11 +223,7 @@ class TokenBucket:
             return
         slot.released = True
         while self._open and self._open[-1].released:  # undo the end of the schedule
-            last = self._open.pop()
-            self._next, self._last, pushed_out = last.undo
-            self._sent.pop()
-            if pushed_out is not None:
-                self._sent.appendleft(pushed_out)
+            self._next, self._last = self._open.pop().undo
 
     async def acquire(self, max_wait: float | None = None) -> float | None:
         """Take one token, waiting for it if the bucket is empty. Returns the seconds waited.
@@ -149,3 +236,7 @@ class TokenBucket:
             return None
         self.use(slot)
         return slot.wait
+
+
+def _past(at: float, deadline: float | None) -> bool:
+    return deadline is not None and at - deadline > _NEGLIGIBLE_S

@@ -7,22 +7,28 @@ The tools below are test doubles registered through the same `@tool` decorator a
 from __future__ import annotations
 
 import asyncio
+import gc
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
-from mcp_types import EmbeddedResource, TextResourceContents
+from mcp.server.connection import Connection
+from mcp_types import EmbeddedResource, TextResourceContents, ToolListChangedNotification
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.__main__ import fallback_system
+from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
-from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME
+from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, ToolListAnnouncer, build_server
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, make_settings, system_info
 
 
 class BookName(BaseModel):
@@ -371,3 +377,367 @@ async def test_a_cancelled_call_is_logged_as_cancelled(json_logs: Any) -> None:
     [line] = [r for r in json_logs() if r["msg"] == "tool call"]
     assert line["tool"] == "hangs"
     assert line["outcome"] == "cancelled"
+
+
+# -- a version read after startup ----------------------------------------------------------
+
+
+@tool(Toolset.CORE, write=True, needs={"changelog"})
+async def note_page(page_id: int, note: str) -> str:
+    """Leave a revision note on a page."""
+    return note
+
+
+@tool(Toolset.CORE, needs={"changelog"}, instance_wide=True)
+async def list_notes() -> list[str]:
+    """List revision notes."""
+    return []
+
+
+@tool(Toolset.CORE)
+async def bookstack_version(deps: Deps = CurrentDeps()) -> str:
+    """The BookStack version the server works with."""
+    return deps.system.version
+
+
+class LateVersion:
+    """Stands in for asking BookStack for its version after startup; answers once the test
+    says so."""
+
+    def __init__(self, version: str = "v26.09.2") -> None:
+        self.version = version
+        self.answer = asyncio.Event()
+
+    async def __call__(self) -> SystemInfo | None:
+        await self.answer.wait()
+        return system_info(self.version)
+
+
+class ToolListChanges:
+    """Counts the `notifications/tools/list_changed` a client receives."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.seen = asyncio.Event()
+
+    async def __call__(self, message: Any) -> None:
+        if isinstance(message, ToolListChangedNotification):
+            self.count += 1
+            self.seen.set()
+
+
+def started_without_version(
+    client: BookStackClient, tools: list[Any], late: LateVersion, **overrides: Any
+) -> Any:
+    """The server as it runs when BookStack did not answer /api/system at startup."""
+    settings = make_settings(**overrides)
+    return build_server(settings, client, fallback_system(settings), tools=tools, late_system=late)
+
+
+async def tool_names(mcp: Client[Any]) -> set[str]:
+    return {t.name for t in await mcp.list_tools()}
+
+
+async def until_version(mcp: Client[Any], version: str) -> None:
+    while (await mcp.call_tool("bookstack_version", {})).data != version:
+        await asyncio.sleep(0.01)
+
+
+async def test_a_version_read_after_the_handshake_shows_the_tools_it_allows(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    # The handshake does not wait for the version: it comes only when the test says so.
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        assert "search_in_book" not in await tool_names(mcp)
+        with pytest.raises(ToolError, match="search_in_book"):
+            await mcp.call_tool("search_in_book", {"book_id": 1, "query": "x"})
+        late.answer.set()
+        await changes.seen.wait()
+        assert "search_in_book" in await tool_names(mcp)
+        result = await mcp.call_tool("search_in_book", {"book_id": 1, "query": "x"})
+    assert result.structured_content == {"result": ["x"]}
+    assert changes.count == 1
+
+
+@pytest.mark.parametrize(
+    ("settings", "shown", "hidden"),
+    [
+        ({"read_only": True}, {"search_in_book", "list_notes"}, {"note_page"}),
+        ({"scope": "book:1=read"}, {"search_in_book"}, {"note_page", "list_notes"}),
+    ],
+    ids=["read-only", "scope"],
+)
+async def test_a_version_read_after_the_handshake_keeps_the_other_rules(
+    bookstack_client: BookStackClient,
+    settings: dict[str, Any],
+    shown: set[str],
+    hidden: set[str],
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    tools = [search_in_book, note_page, list_notes, bookstack_version]
+    server = started_without_version(bookstack_client, tools, late, **settings)
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        assert not (shown | hidden) & await tool_names(mcp)
+        late.answer.set()
+        await changes.seen.wait()
+        names = await tool_names(mcp)
+    assert shown <= names
+    assert not hidden & names
+
+
+async def test_a_version_read_after_the_handshake_that_changes_no_tool_sends_nothing(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    tools = [note_page, bookstack_version]
+    server = started_without_version(bookstack_client, tools, late, read_only=True)
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        await asyncio.sleep(0.1)
+    assert changes.count == 0
+
+
+async def test_a_version_read_later_reaches_a_client_without_a_handshake(
+    bookstack_client: BookStackClient,
+) -> None:
+    # A 2026-07-28 client makes no handshake and would get list_changed over
+    # subscriptions/listen, which FastMCP does not serve: it sees the tools at its next listing.
+    late = LateVersion()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    async with asyncio.timeout(5), Client(server) as mcp:
+        assert "search_in_book" not in await tool_names(mcp)
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        assert "search_in_book" in await tool_names(mcp)
+
+
+async def test_a_version_that_cannot_be_read_later_changes_nothing(
+    bookstack_client: BookStackClient,
+) -> None:
+    async def unread() -> SystemInfo | None:
+        return None
+
+    changes = ToolListChanges()
+    settings = make_settings()
+    server = build_server(
+        settings,
+        bookstack_client,
+        fallback_system(settings),
+        tools=[*ALL, bookstack_version],
+        late_system=unread,
+    )
+    async with Client(server, mode="legacy", message_handler=changes) as mcp:
+        await asyncio.sleep(0.1)
+        assert (await mcp.call_tool("bookstack_version", {})).data == "v26.05.0"
+        assert "search_in_book" not in await tool_names(mcp)
+    assert changes.count == 0
+
+
+class EndingVersion(LateVersion):
+    """Answers, gives up (None) or fails once the test says so."""
+
+    def __init__(self, ending: str) -> None:
+        super().__init__()
+        self.ending = ending
+
+    async def __call__(self) -> SystemInfo | None:
+        await self.answer.wait()
+        if self.ending == "fails":
+            raise RuntimeError("the probe broke")
+        return None if self.ending == "gives up" else system_info(self.version)
+
+
+def announcer_of(server: Any) -> ToolListAnnouncer | None:
+    return next((m for m in server.middleware if isinstance(m, ToolListAnnouncer)), None)
+
+
+async def until(condition: Any) -> None:
+    while not condition():
+        await asyncio.sleep(0.01)
+
+
+async def test_a_server_not_waiting_for_its_version_keeps_no_clients(
+    bookstack_client: BookStackClient,
+) -> None:
+    settings = make_settings()
+    read_at_startup = build_server(
+        settings, bookstack_client, system_info(), tools=ALL, late_system=LateVersion()
+    )
+    not_asking_again = build_server(
+        settings, bookstack_client, fallback_system(settings), tools=ALL
+    )
+    assert announcer_of(read_at_startup) is None
+    assert announcer_of(not_asking_again) is None
+
+
+@pytest.mark.parametrize("ending", ["answers", "gives up", "fails"])
+async def test_clients_are_kept_only_while_connected_and_the_version_is_awaited(
+    bookstack_client: BookStackClient, ending: str
+) -> None:
+    late = EndingVersion(ending)
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with asyncio.timeout(5), Client(server, mode="legacy"):
+        for _ in range(20):
+            async with Client(server, mode="legacy") as passing:
+                await passing.list_tools()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert announcer.listening
+        assert announcer.clients == 1  # the one still connected
+        late.answer.set()
+        await until(lambda: not announcer.listening)
+        assert announcer.clients == 0
+
+
+class SwitchDuringHandshake(Middleware):
+    """Lets the version arrive, and the switch finish, while the server is still taking the
+    client's notifications/initialized: the SDK handles that notification alongside the
+    client's first requests."""
+
+    def __init__(self, late: LateVersion, announcer: ToolListAnnouncer) -> None:
+        self.late = late
+        self.announcer = announcer
+
+    async def on_notification(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
+    ) -> Any:
+        if context.method == "notifications/initialized":
+            self.late.answer.set()
+            await until(lambda: not self.announcer.listening)
+        return await call_next(context)
+
+
+async def test_a_switch_during_the_handshake_still_reaches_the_client(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    changes = ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    server.middleware.insert(0, SwitchDuringHandshake(late, announcer))
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=changes) as mcp,
+    ):
+        await changes.seen.wait()
+        assert "search_in_book" in await tool_names(mcp)
+
+
+class RenamedConnection(Middleware):
+    """Hands the middleware after it a session without `_connection`, as an SDK that renamed
+    that attribute would."""
+
+    async def on_initialize(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
+    ) -> Any:
+        stand_in = SimpleNamespace(session=SimpleNamespace())
+        return await call_next(context.copy(fastmcp_context=stand_in))
+
+
+async def test_a_session_without_its_connection_still_completes_the_handshake(
+    bookstack_client: BookStackClient,
+) -> None:
+    late = LateVersion()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    server.middleware.insert(0, RenamedConnection())
+    async with asyncio.timeout(5), Client(server, mode="legacy") as mcp:
+        assert "search_in_book" not in await tool_names(mcp)
+        assert announcer.clients == 0
+        late.answer.set()
+        await until_version(mcp, "v26.09.2")
+        assert "search_in_book" in await tool_names(mcp)  # at its next listing
+
+
+async def test_a_client_that_cannot_be_told_does_not_keep_the_others_from_it(
+    bookstack_client: BookStackClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    send = Connection.send_tool_list_changed
+    sends = 0
+
+    async def first_fails(connection: Connection) -> None:
+        nonlocal sends
+        sends += 1
+        if sends == 1:
+            raise RuntimeError("the transport broke")
+        await send(connection)
+
+    monkeypatch.setattr(Connection, "send_tool_list_changed", first_fails)
+    late = LateVersion()
+    one, other = ToolListChanges(), ToolListChanges()
+    server = started_without_version(bookstack_client, ALL, late)
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with (
+        asyncio.timeout(5),
+        Client(server, mode="legacy", message_handler=one),
+        Client(server, mode="legacy", message_handler=other),
+    ):
+        late.answer.set()
+        await until(lambda: not announcer.listening)
+        assert sends == 2
+        await until(lambda: one.count + other.count == 1)
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+async def test_the_version_probe_stops_with_the_server(bookstack_client: BookStackClient) -> None:
+    stopped = asyncio.Event()
+
+    async def never() -> SystemInfo | None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        return None
+
+    settings = make_settings()
+    server = build_server(
+        settings, bookstack_client, fallback_system(settings), tools=ALL, late_system=never
+    )
+    announcer = announcer_of(server)
+    assert announcer is not None
+    async with asyncio.timeout(5):
+        async with Client(server, mode="legacy") as mcp:
+            await mcp.list_tools()
+        await stopped.wait()
+    assert not announcer.listening
+    assert not [t for t in asyncio.all_tasks() if "_learn_version" in repr(t.get_coro())]
+
+
+async def test_a_failing_version_probe_is_logged_with_its_traceback(
+    bookstack_client: BookStackClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    late = EndingVersion("fails")
+    late.answer.set()
+    server = started_without_version(bookstack_client, [*ALL, bookstack_version], late)
+    async with asyncio.timeout(5), Client(server, mode="legacy") as mcp:
+        await until(lambda: any(r.levelname == "ERROR" for r in caplog.records))
+        version = (await mcp.call_tool("bookstack_version", {})).data
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage() == "could not switch to the BookStack version read after startup"
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)
+    assert record.exc_info[2] is not None  # the traceback
+    assert version == "v26.05.0"

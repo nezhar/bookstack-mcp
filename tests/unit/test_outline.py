@@ -1,9 +1,9 @@
-import time
-
 import pytest
 
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+
+from .growth import assert_linear
 
 MD = """\
 # Title
@@ -276,16 +276,24 @@ def test_mismatched_html_heading_tags_are_skipped() -> None:
     ("field", "heading"), [("markdown", "## H{}\n"), ("html", "<h2>H{}</h2>\n")]
 )
 def test_outline_of_many_headings_is_built_in_linear_time(field: str, heading: str) -> None:
-    text = "# Top\n" if field == "markdown" else "<h1>Top</h1>\n"
-    text += "".join(heading.format(i) for i in range(100_000))
-    started = time.perf_counter()
+    def page(headings: int) -> str:
+        top = "# Top\n" if field == "markdown" else "<h1>Top</h1>\n"
+        return top + "".join(heading.format(i) for i in range(headings))
+
+    text = page(1000)
     outline = build_outline(text, field)  # type: ignore[arg-type]
-    elapsed = time.perf_counter() - started
-    assert len(outline) == 100_001
+    assert len(outline) == 1001
     assert outline[0].section_length == len(text)
-    assert outline[-1].section_length == len(heading.format(99_999))
-    # Scanning the later headings for every heading took about 15 s here.
-    assert elapsed < 3
+    assert outline[-1].section_length == len(heading.format(999))
+    # Scanning the later headings for every heading took about 15 s for 100,000 here. It
+    # outweighs parsing them from a few thousand on: start there, and at 10 ms or more.
+    assert_linear(
+        page,
+        lambda text: build_outline(text, field),  # type: ignore[arg-type]
+        size=4000,
+        max_size=100_000,
+        base_seconds=0.01,
+    )
 
 
 def test_empty_text() -> None:

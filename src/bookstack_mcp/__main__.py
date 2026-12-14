@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
+import itertools
 import logging
 import sys
 from dataclasses import dataclass
@@ -39,6 +41,10 @@ SYSTEM_DEADLINE_S = 5.0
 together. The MCP handshake waits for it, and some MCP clients give a server only 10 s to
 answer; the HTTP timeout alone only bounds the pause between reads, so a response that
 trickles in could otherwise hold up startup forever."""
+LATE_SYSTEM_DEADLINE_S = 60.0
+"""How long the running server keeps asking for BookStack's version when startup could not
+read it in time, through an outage too (a BookStack still starting, say). It works with the
+assumed version meanwhile; the handshake does not wait."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -98,24 +104,49 @@ class _Probe:
     """Counts the startup probe's attempts, so the warning can say how many were made."""
 
     attempts: int = 0
+    settled: bool = False
+    """BookStack answered with a version or an error that asking again would not change."""
+    error: BookStackError | None = None
+    """The latest outage or server error, which asking again could get past."""
+    not_before: float | None = None
+    """The event-loop time a `Retry-After` (on a 429, or a 503 in maintenance) asked to wait
+    until before asking again."""
 
 
 async def read_system(
-    client: BookStackClient, *, attempts: int, delay_s: float, probe: _Probe | None = None
+    client: BookStackClient, *, attempts: int | None, delay_s: float, probe: _Probe | None = None
 ) -> SystemInfo:
-    """`/api/system`, retrying outages and server errors. Raises the last `BookStackError`.
+    """`/api/system`, retrying outages and server errors `delay_s` apart, `attempts` times in
+    all, or with `attempts=None` until a deadline cancels it. Raises the last `BookStackError`.
+
+    After a 429 or a server error it waits at least as long as a `Retry-After` asks, which the
+    client's own retry gives up on when that is longer than its budget. `probe.not_before`
+    records when that wait ends, so the background probe that takes over from startup waits
+    out the rest first.
 
     `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
     """
     probe = probe or _Probe()
-    for attempt in range(1, attempts + 1):
+    loop = asyncio.get_running_loop()
+    for attempt in itertools.count(1):
+        if probe.not_before is not None and (rest := probe.not_before - loop.time()) > 0:
+            await asyncio.sleep(rest)
         probe.attempts = attempt
         try:
-            return await client.system()
-        except _RETRYABLE:
-            if attempt == attempts:
+            system = await client.system()
+        except _RETRYABLE as exc:
+            probe.error = exc
+            if isinstance(exc, BookStackRateLimited | BookStackServerError) and exc.retry_after_s:
+                probe.not_before = loop.time() + exc.retry_after_s
+            if attempts is not None and attempt >= attempts:
                 raise
-            await asyncio.sleep(delay_s)
+            await asyncio.sleep(delay_s)  # and then the rest of a Retry-After
+        except BookStackError:
+            probe.settled = True
+            raise
+        else:
+            probe.settled = True
+            return system
     raise AssertionError("unreachable")
 
 
@@ -136,13 +167,18 @@ def startup_deadline() -> float:
 
 
 async def startup_system(
-    settings: Settings, client: BookStackClient, *, deadline: float | None = None
+    settings: Settings,
+    client: BookStackClient,
+    *,
+    deadline: float | None = None,
+    probe: _Probe | None = None,
 ) -> SystemInfo:
     """Read `/api/system`, falling back to the oldest supported version with a warning.
 
-    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now.
+    `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now. `probe.settled`
+    tells afterwards whether asking again later could get a different answer.
     """
-    probe = _Probe()
+    probe = probe or _Probe()
     try:
         async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
             system = await read_system(
@@ -152,14 +188,14 @@ async def startup_system(
         logger.warning(
             f"BookStack did not answer /api/system within {SYSTEM_DEADLINE_S:g} s; starting "
             "anyway and assuming the oldest supported BookStack version "
-            f"{OLDEST_SUPPORTED_VERSION}",
+            f"{OLDEST_SUPPORTED_VERSION}{_asking_again(probe)}",
             extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
     except BookStackError as exc:
         logger.warning(
             "could not read /api/system; starting anyway and assuming the oldest supported "
-            f"BookStack version {OLDEST_SUPPORTED_VERSION}. {exc}",
+            f"BookStack version {OLDEST_SUPPORTED_VERSION}{_asking_again(probe)}. {exc}",
             extra={"attempts": probe.attempts},
         )
         return fallback_system(settings)
@@ -167,6 +203,55 @@ async def startup_system(
     if warning is not None:
         logger.warning(warning, extra={"version": system.version})
     return usable
+
+
+def _asking_again(probe: _Probe) -> str:
+    if probe.settled:
+        return ""
+    limit = f"{LATE_SYSTEM_DEADLINE_S:g} s"
+    return f" until it answers (asking again in the background, for at most {limit})"
+
+
+async def late_system(
+    settings: Settings, client: BookStackClient, *, startup: _Probe | None = None
+) -> SystemInfo | None:
+    """`/api/system` once the server runs, when startup could not read it in time.
+
+    Uses the server's client, so the requests count against its rate limit and get its full
+    timeout and retries. Asks again after outages and server errors until
+    `LATE_SYSTEM_DEADLINE_S` has passed; any other answer ends it at once. Goes on from the
+    `startup` probe: what is left of a `Retry-After` it got is waited out before the first
+    request, within that time. Returns None, with a warning, when BookStack still tells no
+    usable version.
+    """
+    probe = _Probe()
+    if startup is not None:
+        probe.error, probe.not_before = startup.error, startup.not_before
+    try:
+        async with asyncio.timeout(LATE_SYSTEM_DEADLINE_S):
+            system = await read_system(
+                client, attempts=None, delay_s=SYSTEM_RETRY_DELAY_S, probe=probe
+            )
+    except TimeoutError:
+        last = f". {probe.error}" if probe.error is not None else ""
+        logger.warning(
+            f"BookStack did not answer /api/system within {LATE_SYSTEM_DEADLINE_S:g} s after "
+            f"startup either; keeping the assumed version {OLDEST_SUPPORTED_VERSION} until "
+            f"the server restarts{last}",
+            extra={"attempts": probe.attempts},
+        )
+        return None
+    except BookStackError as exc:
+        logger.warning(
+            "could not read /api/system after startup either; keeping the assumed version "
+            f"{OLDEST_SUPPORTED_VERSION} until the server restarts. {exc}",
+            extra={"attempts": probe.attempts},
+        )
+        return None
+    usable, warning = usable_system(settings, system)
+    if warning is not None:
+        logger.warning(warning, extra={"version": system.version})
+    return None if usable.version_assumed else usable
 
 
 def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, str | None]:
@@ -217,11 +302,15 @@ async def startup_scope(
 async def serve(settings: Settings) -> None:
     deadline = startup_deadline()  # one limit for all of startup's reads of BookStack
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
-    async with make_client(settings, timeout=timeout, retry=_NO_RETRY) as probe:
-        system = await startup_system(settings, probe, deadline=deadline)
+    probe = _Probe()
+    async with make_client(settings, timeout=timeout, retry=_NO_RETRY) as first:
+        system = await startup_system(settings, first, deadline=deadline, probe=probe)
     async with make_client(settings) as client:
         scope = await startup_scope(settings, client, deadline=deadline)
-        mcp = build_server(settings, client, system, scope=scope)
+        late = None
+        if system.version_assumed and not probe.settled:
+            late = functools.partial(late_system, settings, client, startup=probe)
+        mcp = build_server(settings, client, system, scope=scope, late_system=late)
         extra: dict[str, object] = {
             "version": system.version,
             "toolsets": sorted(settings.toolsets),
