@@ -65,3 +65,47 @@ def test_html_is_stored_with_only_the_rewrites_verification_undoes(
     assert 'href="/files/a%2Fb?q=a%26b"' in stored
     assert not same_page(stored, SENT.replace("a%2Fb?q=a%26b", "a/b?q=a&amp;b"))
     assert not same_page(stored, SENT.replace('href="bkmrk-list"', 'href="#bkmrk-list"'))
+
+
+IDS = (
+    "<p>Install</p>\n"
+    '<h2 id="bkmrk-install">Install</h2>\n'
+    "<h2>  Step 1:\tInstalling the   Server  </h2>\n"
+    "<p>ÄBC&nbsp;d <b>bold</b> a~b+c</p>\n"
+    '<div id="x"><p id="bkmrk-install">Again</p></div>\n'
+    '<p><a href="#x">to x</a></p>'
+)
+
+
+def test_html_gets_the_ids_verification_expects(
+    admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    body = {"book_id": sandbox_book, "name": "Stored ids", "html": IDS}
+    page = _expect(api(admin_client, "POST", "/pages", json=body), 200)
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)["raw_html"]
+
+    # The first paragraph takes the heading's id, so BookStack numbers the heading's; it
+    # makes the others from the text, the div's before the paragraph's in it.
+    assert re.findall(r'\sid="([^"]*)"', stored) == [
+        "bkmrk-install",
+        "bkmrk-install-1",
+        "bkmrk-step-1%3A-installing-t",
+        "bkmrk-%C3%84bc%C2%A0d-bold-a%7Eb%2Bc",
+        "bkmrk-again",
+        "bkmrk-again-1",
+        "bkmrk-to-x",
+    ]
+    assert 'href="#bkmrk-again"' in stored
+    assert same_page(stored, IDS)
+
+    # BookStack keeps ids swapped between two headings; the page before is not the page sent.
+    swapped = (
+        stored.replace('"bkmrk-install"', '"swap"')
+        .replace('"bkmrk-install-1"', '"bkmrk-install"')
+        .replace('"swap"', '"bkmrk-install-1"')
+    )
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"html": swapped}), 200)
+    restored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)["raw_html"]
+    assert re.findall(r'\sid="([^"]*)"', restored)[:2] == ["bkmrk-install-1", "bkmrk-install"]
+    assert same_page(restored, swapped)
+    assert not same_page(stored, swapped)

@@ -285,8 +285,9 @@ def test_full_markdown_replacement_keeps_meaningful_whitespace(sent: str, kept: 
 
 def test_full_html_replacement_detects_unchanged_attributes() -> None:
     checks = Checks([], [], must_equal='<p><a href="new">Link</a></p><br/>')
-    assert verify('<p id="bkmrk-link"><a href="new">Link</a></p><br>', "html", checks).verified
-    assert not verify('<p id="bkmrk-link"><a href="old">Link</a></p><br>', "html", checks).verified
+    stored = '<p id="bkmrk-link"><a href="new">Link</a></p><br id="bkmrk-">'
+    assert verify(stored, "html", checks).verified
+    assert not verify(stored.replace('"new"', '"old"'), "html", checks).verified
 
 
 @pytest.mark.parametrize(
@@ -359,7 +360,7 @@ def test_whitespace_or_entity_edit_on_an_unchanged_page_is_unverified(
 def test_edit_that_bookstack_rewrites_back_needs_no_change(old: str, new: str) -> None:
     before = (
         '<p id="bkmrk-a">caf&eacute;<br/><input type="checkbox" checked="checked"></p>'
-        "<P class='x'><a href=\"a%20b\">l</a></P>"
+        '<P class=\'x\' id="bkmrk-l"><a href="a%20b">l</a></P>'
     )
     edits = [Edit(old, new)]
     after = apply_edits(before, edits).text
@@ -569,8 +570,67 @@ def test_html_edit_setting_an_id_already_on_the_page_is_checked_where_bookstack_
     checks = checks_for_edits(before, after, [edit], "html")
     # BookStack keeps the first of two equal ids and gives the other a new one.
     assert verify('<h2 id="bkmrk-c">B</h2><h2 id="bkmrk-c-1">C</h2>', "html", checks).verified
-    if "B" in edit.old_string:  # without the text, the id only moved: counts cannot tell
-        assert not verify(before, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+_ANCHORS = (
+    '<h2 id="bkmrk-setup">Setup</h2><h2 id="bkmrk-install">Install</h2>'
+    '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>'
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "sent", "landed"),
+    [
+        # The headings swap ids: the link goes to Setup now.
+        (
+            _ANCHORS,
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-setup">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-setup">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+        ),
+        # Without its own id, the heading gets one made from its text.
+        (
+            '<h2 id="bkmrk-start">Install</h2>',
+            "<h2>Install</h2>",
+            '<h2 id="bkmrk-install">Install</h2>',
+        ),
+    ],
+)
+def test_lost_full_html_replacement_that_changes_only_ids_is_unverified(
+    before: str, sent: str, landed: str
+) -> None:
+    checks = Checks([], [], must_equal=sent)
+    assert verify(landed, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edit", "landed"),
+    [
+        # Setup takes the id the link goes to; BookStack numbers Install's, taken now.
+        (
+            _ANCHORS,
+            Edit('<h2 id="bkmrk-setup">', '<h2 id="bkmrk-install">'),
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-install-1">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+        ),
+        (
+            '<h2 id="bkmrk-start">Install</h2>',
+            Edit('<h2 id="bkmrk-start">', "<h2>"),
+            '<h2 id="bkmrk-install">Install</h2>',
+        ),
+    ],
+)
+def test_lost_html_edit_that_changes_only_ids_is_unverified(
+    before: str, edit: Edit, landed: str
+) -> None:
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    assert checks.must_change == before
+    assert verify(landed, "html", checks).verified
+    assert not verify(before, "html", checks).verified
 
 
 @pytest.mark.parametrize("unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b "])
