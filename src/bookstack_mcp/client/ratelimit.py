@@ -36,10 +36,9 @@ class Reservation:
     released: bool = False
     through: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     """Set once the request stops waiting in ``reserve``: its turn came, or it gave up."""
-    sleeper: asyncio.Task[object] | None = field(default=None, repr=False)
-    """The request's task while it sleeps until ``at``."""
-    moved: bool = field(default=False, repr=False)
-    """``release`` gave the request another slot while it slept, and woke it."""
+    wake: asyncio.Future[bool] | None = field(default=None, repr=False)
+    """Set while the request sleeps until ``at``: done once it slept that long (``True``),
+    or once ``release`` moved it to another slot (``False``)."""
 
 
 class TokenBucket:
@@ -203,32 +202,44 @@ class TokenBucket:
         return slot
 
     async def _nap(self, slot: Reservation, deadline: float | None) -> bool:
-        """Sleep ``slot.wait``, until the slot comes. Should ``release`` move the request to
-        another slot meanwhile, it wakes the request, which then sleeps until that slot's
-        time instead; ``False`` when that is past ``deadline``.
+        """Sleep until the slot comes. Should ``release`` move the request to another slot
+        meanwhile, it wakes the request through ``slot.wake``, and the request then sleeps
+        until that slot's time instead; ``False`` when that is past ``deadline``.
 
-        ``release`` wakes it by cancelling its task, once a sleep at most; that cancellation
-        is taken back here (as ``asyncio.timeout`` does), and any other passes on.
+        The sleep runs in a task of its own, raced against ``slot.wake`` (as in
+        ``_wait_through``), so ``release`` never touches the request's task: a cancel of the
+        request reaches it as in any other wait. That task starts at once, so the sleep starts
+        in the same step as it would in this task.
         """
-        task = asyncio.current_task()
-        seconds = slot.wait
+        loop = asyncio.get_running_loop()
+        seconds, until = slot.wait, slot.at
         while True:
-            slot.moved = False
-            cancelling = task.cancelling() if task is not None else 0
-            slot.sleeper = task
+            wake = slot.wake = loop.create_future()
+            alarm = asyncio.Task(self._alarm(seconds, wake), loop=loop, eager_start=True)
             try:
-                await self._sleep(seconds)
-                return True
-            except asyncio.CancelledError:
-                if not slot.moved or task is None or task.uncancel() > cancelling:
-                    raise
+                slept = await wake
             finally:
-                slot.sleeper = None
+                alarm.cancel()
+                slot.wake = None
             if _past(slot.at, deadline):
                 return False
-            seconds = slot.at - self._clock()
+            # After its sleep, only a move to a later slot meanwhile leaves time to wait; after
+            # a move, the time left is until the new slot's.
+            seconds = slot.at - (until if slept else self._clock())
             if seconds < _NEGLIGIBLE_S:
                 return True
+            until = slot.at
+
+    async def _alarm(self, seconds: float, wake: asyncio.Future[bool]) -> None:
+        """Sleep ``seconds``, then set ``wake`` unless ``release`` already did."""
+        try:
+            await self._sleep(seconds)
+        except Exception as error:  # the request fails with it, as it would sleeping itself
+            if not wake.done():
+                wake.set_exception(error)
+            return
+        if not wake.done():
+            wake.set_result(True)
 
     async def _wait_through(self, ahead: Reservation, deadline: float | None) -> bool:
         """Wait until the request in ``ahead`` stops waiting in ``reserve``, but not past
@@ -286,13 +297,12 @@ class TokenBucket:
                 break
             self._open[index], self._open[later] = waiter, slot
             slot.undo, waiter.undo = waiter.undo, slot.undo  # the schedule stays with places
-            if waiter.sleeper is not None and waiter.at != slot.at:
+            if waiter.wake is not None and waiter.at != slot.at:
                 reserved = waiter.at - waiter.wait
                 slot.at, waiter.at = waiter.at, slot.at
                 waiter.wait = max(waiter.at, now) - reserved
-                if not waiter.moved:
-                    waiter.moved = True
-                    waiter.sleeper.cancel()
+                if not waiter.wake.done():
+                    waiter.wake.set_result(False)
             index = later
         while self._open and self._open[-1].released:  # undo the end of the schedule
             self._next, self._last = self._open.pop().undo

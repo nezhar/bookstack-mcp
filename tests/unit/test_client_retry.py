@@ -745,6 +745,35 @@ async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancell
     assert await bucket.acquire() == pytest.approx(2.0)  # both other slots were given back
 
 
+async def test_a_request_cancelled_before_its_slot_moves_forward_is_still_cancelled() -> None:
+    # A request cancels its own task and then asks for a slot, as code does that cancels
+    # itself and awaits once more; before it resumes, the request ahead of it is cancelled
+    # too, so it moves into that one's slot. Both cancels reach it as one: moving it must
+    # not take its own back and let it go.
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    ahead = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)  # its slot is in 1 s
+
+    async def cancelled_then_waits() -> float | None:
+        ahead.cancel()  # it gives its slot back before this one resumes
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return await bucket.acquire()  # its slot is in 2 s, then in 1 s
+
+    request = asyncio.create_task(cancelled_then_waits())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    gated.gate.set()
+    async with asyncio.timeout(5):
+        await asyncio.gather(ahead, request, return_exceptions=True)
+    assert ahead.cancelled()
+    assert request.cancelled()
+    assert await bucket.acquire() == pytest.approx(1.0)  # both slots were given back
+
+
 async def test_a_slot_held_outside_reserve_keeps_the_requests_behind_it_in_place() -> None:
     # Slots at 0 s (given back), 0 s (reserved, not yet used) and 1 s (waiting). The waiting
     # request does not move past the held slot, and a new request does not take the
