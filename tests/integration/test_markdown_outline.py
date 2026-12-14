@@ -60,6 +60,20 @@ def rendered_headings(
         "# Intro\n\n> | a | b |\n> |---|---|\nNotes\n---\nbody",  # and the quote ends it
         # From 26.12 an item numbered "01." interrupts a paragraph, as "1." does.
         "Para\n01. item\n---",
+        # Link reference definitions are no heading text, and a tab in a list item counts
+        # from its column.
+        "[docs]: https://example.com\n---\n# After",
+        "- a\n  \t# T",
+        "-\tt\n  ===",
+        # Before 26.09.3 one character after the marker puts the item's content at column 2.
+        "-  x\n  ===",
+        # Before 26.09 a header may have fewer cells than the delimiter row, with a pipe.
+        "Item | Cost\n---|---|---\nTea | 2\n---",
+        # From 26.09.3 a title in parentheses holds no "("; from 26.12 text after the
+        # destination voids a definition, and definitions keep "2." from interrupting them.
+        "[a]: /u (t(x)\n===",
+        "[a]: /u [b]: /v\n===",
+        "[a]: /u\n2. x\n===",
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",
