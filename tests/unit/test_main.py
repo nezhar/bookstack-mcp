@@ -463,6 +463,54 @@ def test_serve_works_with_a_version_that_comes_after_the_startup_limit(
     assert "until it answers (asking again in the background" in warning
 
 
+def test_serve_asks_again_only_when_the_startup_rate_limit_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A 429 at startup asks for 50 s; startup stops waiting after 5 s, and the background
+    # probe waits out the remaining 45 s instead of asking again at once.
+    built: list[dict[str, Any]] = []
+    build_server = cli.build_server
+    requests: list[float] = []
+    learned: list[tuple[float, Any]] = []
+
+    def recording_build_server(*args: Any, **kwargs: Any) -> FastMCP:
+        built.append(kwargs)
+        return build_server(*args, **kwargs)
+
+    async def stdio(self: Any, **_kwargs: Any) -> None:
+        system = await built[0]["late_system"]()
+        learned.append((asyncio.get_running_loop().time(), system))
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        requests.append(asyncio.get_running_loop().time())
+        if requests[-1] < 50:
+            return httpx2.Response(
+                429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "50"}
+            )
+        return httpx2.Response(200, json=SYSTEM)
+
+    def rate_limited_client(_settings: Settings, **kwargs: Any) -> BookStackClient:
+        return BookStackClient(
+            BASE_URL,
+            "id",
+            "secret",
+            transport=httpx2.MockTransport(handler),
+            retry=kwargs.get("retry"),
+            clock=asyncio.get_running_loop().time,
+        )
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", stdio)
+    monkeypatch.setattr(cli, "make_client", rate_limited_client)
+    monkeypatch.setattr(cli, "build_server", recording_build_server)
+
+    on_virtual_time(lambda: cli.serve(settings()))
+
+    assert requests == [0, pytest.approx(50)]
+    [(answered, system)] = learned
+    assert answered == pytest.approx(50)
+    assert system.version == "v26.09.2"
+
+
 @pytest.mark.parametrize(
     "answer",
     [
