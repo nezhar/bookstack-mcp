@@ -4,6 +4,7 @@ from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, Sect
 from bookstack_mcp.editing.outline import (
     Heading,
     _block_start,
+    _scan_markdown,
     build_outline,
     continued_block,
     find_section,
@@ -577,6 +578,13 @@ def test_blank_text_continues_nothing(following: str) -> None:
 )
 def test_tab_after_a_list_marker(text: str, headings: list[str]) -> None:
     assert [h.text for h in build_outline(text, "markdown")] == headings
+
+
+def test_a_tab_only_partly_skipped_after_a_list_marker_is_not_read_as_a_second_item() -> None:
+    # One column of the tab belongs to the item and the rest indents code: the scan goes
+    # on after the marker instead of reading the same marker again as a nested list.
+    assert _scan_markdown("-\t\tx\n")[1].items == ((2, "-"),)
+    assert continued_block("1)\t\tx", "    - c") == "list"
 
 
 @pytest.mark.parametrize(
