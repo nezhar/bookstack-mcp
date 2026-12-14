@@ -89,8 +89,8 @@ TableRows = Literal["pipe", "contained", "no_block"]
 BookStack renders with (``Features.table_rows``).
 
 ``"pipe"`` (up to 2.10.4, BookStack 26.05 to 26.09.2): a line holding a pipe in the
-table's container (the list item holding it, or the page), and any line that starts no
-block, in the container or lazily out of it. ``"contained"`` (from 2.10.5, BookStack
+table's container (the list items and block quotes holding it, or the page), and any line
+that starts no block, in the container or lazily out of it. ``"contained"`` (from 2.10.5, BookStack
 26.09.3): the same, in the table's container only. ``"no_block"`` (from 2.10.10, BookStack
 26.12): a line in the table's container that starts no block, pipe or not, so a line that
 starts one ends the table ("# B | C" is a heading).
@@ -221,13 +221,16 @@ class _Paragraph:
     """An open paragraph: its lines (trimmed), where it starts and its container's column.
 
     ``quoted`` paragraphs sit in a block quote, whose lines this parser does not follow:
-    they only take lazy continuation lines and never become headings.
+    they only take lazy continuation lines and never become headings. ``quotes``: for a
+    quoted paragraph right inside its block quotes, how many quote markers start its first
+    line; a delimiter row after as many makes a table of it.
     """
 
     lines: list[str]
     offset: int
     column: int
     quoted: bool = False
+    quotes: int = 0
 
 
 @dataclass(slots=True)
@@ -262,13 +265,15 @@ class _MarkdownEnd:
     open paragraph's container column and whether it is quoted. ``table``: an open table's
     container column. ``table_pipe``: whether that table's header paragraph holds a pipe:
     league/commonmark 2.10.1 (BookStack 26.05) only makes a table of one that does, 2.10.4
-    (26.09) of any. ``raw``: a fenced code or raw HTML block is open.
+    (26.09) of any. ``table_quoted``: the table sits in a block quote, so a line without
+    quote markers is out of its container. ``raw``: a fenced code or raw HTML block is open.
     """
 
     items: tuple[tuple[int, str], ...]
     paragraph: tuple[int, bool] | None
     table: int | None
     table_pipe: bool
+    table_quoted: bool
     raw: bool
 
 
@@ -314,7 +319,8 @@ def continued_block(
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
     )
-    if end.table is not None and _table_row(tables, line, indent >= end.table, kind):
+    contained = end.table is not None and indent >= end.table and not end.table_quoted
+    if end.table is not None and _table_row(tables, line, contained, kind):
         return None  # the table would take the item as a row
     item = _MD_LIST_ITEM.match(rest) if kind == "list" else None
     if item is None or not end.items:
@@ -341,7 +347,8 @@ def _row(line: str, end: _MarkdownEnd, tables: TableRows) -> bool:
     indent = _indent(line)
     depth = _open_items(end, indent)
     code = indent - (end.items[depth - 1][0] if depth else 0) >= 4
-    return _table_row(tables, line, indent >= end.table, "code" if code else None)
+    contained = indent >= end.table and not end.table_quoted
+    return _table_row(tables, line, contained, "code" if code else None)
 
 
 def _table_row(tables: TableRows, line: str, contained: bool, kind: str | None) -> bool:
@@ -376,6 +383,7 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
     table: int | None = None  # container column of an open table
+    table_quotes = 0  # how many block quotes hold it: the quote markers before its rows
     table_pipe = False  # whether its header paragraph holds a pipe
     para: _Paragraph | None = None
     offset = 0
@@ -415,14 +423,24 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
         column = lists[depth - 1] if depth else 0
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
+        # A row of an open table, after the quote markers of the block quotes holding it.
+        marks, row, contained = 0, rest, False
+        if table is not None:
+            if table_quotes:
+                marks, row = _quotes(rest, table_quotes)
+            contained = indent >= table and marks == table_quotes
         # An open table takes a lone tag lazily only where it would take any lazy line.
-        lazy = para is not None or (table is not None and (tables == "pipe" or indent >= table))
+        lazy = para is not None or (table is not None and (tables == "pipe" or contained))
         tail = _LineTail(rest)
         kind = _block_start(
             rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
         )
         if table is not None:
-            if _table_row(tables, line, indent >= table, kind):
+            row_kind = (
+                _block_start(row, interrupts=False, paragraph=False, lazy=lazy) if marks else kind
+            )
+            # A blank row (a quote marker alone) ends the table, like a blank line.
+            if row.strip(" \t") and _table_row(tables, row, contained, row_kind):
                 continue
             table = None
         if para is not None and kind is None and (para.column > column or para.quoted):
@@ -450,7 +468,7 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
             if kind is None:
                 para.lines.append(rest.strip(" \t"))
                 continue
-        para = None
+        above, para = para, None
 
         # The items nested on this line are followed by an offset into rest, which is only
         # cut where they end: cutting it for each would copy the line once per item.
@@ -490,11 +508,33 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
                 items = list(zip(lists, item_ends, strict=True))
                 found.append((len(heading.group(1)), title, None, here, here + len(line), items))
         elif kind == "quote":
+            marks, inner = _quotes(rest)
+            columns = _table_columns(inner)
+            if (
+                columns
+                and above is not None
+                and (above.column, above.quotes) == (column, marks)
+                and columns == _table_cells(above.lines[-1])
+            ):
+                # A delimiter row in the same block quotes makes a table of the paragraph.
+                table_pipe = any("|" in header for header in above.lines)
+                table, table_quotes = column, marks
+                continue
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
                 quoted, interrupts=False, paragraph=False, lazy=False
             ) in (None, "list", "quote"):
-                para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
+                plain = (
+                    inner.strip(" \t")
+                    and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
+                )
+                para = _Paragraph(
+                    [(inner if plain else quoted).strip(" \t")],
+                    here,
+                    column,
+                    quoted=True,
+                    quotes=marks if plain else 0,
+                )
         elif kind is None and rest.strip(" \t"):
             para = _Paragraph([rest.strip(" \t")], here, column)
     headings = [
@@ -506,6 +546,7 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
         paragraph=None if para is None else (para.column, para.quoted),
         table=table,
         table_pipe=table_pipe,
+        table_quoted=table is not None and table_quotes > 0,
         raw=fence is not None or html is not None,
     )
 
@@ -606,6 +647,17 @@ def _table_cells(line: str) -> int:
     """How many cells a table header row has, split on pipes that are not escaped."""
     cells = _MD_TABLE_PIPE.split(line.strip(" \t").removeprefix("|"))
     return len(cells) - (cells[-1] == "")
+
+
+def _quotes(line: str, limit: int | None = None) -> tuple[int, str]:
+    """How many block quote markers start ``line`` (at most ``limit``), and what follows."""
+    count = at = 0
+    while limit is None or count < limit:
+        marker = _MD_QUOTE.match(line, at)
+        if marker is None:
+            break
+        count, at = count + 1, marker.end()
+    return count, line[at:]
 
 
 def _indent(line: str, start: int = 0, *, at: int = 0) -> int:

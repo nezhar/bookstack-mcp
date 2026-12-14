@@ -493,6 +493,18 @@ _TABLE_LINES = [
         ["Intro"],
         ["Intro"],
     ),
+    # A table in a block quote ends the same way: from 26.09.3 at a line without a marker.
+    (
+        "# Intro\n\n> | a | b |\n> |---|---|\nNotes\n---\nbody\n",
+        ["Intro"],
+        ["Intro", "Notes"],
+        ["Intro", "Notes"],
+    ),
+    ("> x | y\n> --- | ---\n> a | b\nTitle\n===\n", [], ["Title"], ["Title"]),
+    ("- > x | y\n  > --- | ---\n  Title\n  ---\n", [], ["Title"], ["Title"]),
+    ("> x | y\n> --- | ---\n<br>\n# Hidden\n", ["Hidden"], [], []),
+    # A quote marker alone is a blank line in the quote: it ends the table.
+    ("> x | y\n> --- | ---\n>\nTitle\n---\n", ["Title"], ["Title"], ["Title"]),
 ]
 
 
@@ -585,6 +597,35 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
         size=1000,
         max_size=200_000,
         base_seconds=0.05,
+    )
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "{q}x | y\n{q}--- | ---\n{q}a | b\n{q}# B | C\nlazy | row\n",  # deep quotes
+        "> x | y\n> --- | ---\n" + "> a | b\n{q}\n" * 4,  # rows with many markers
+        "- {q}x | y\n  {q}--- | ---\n  {q}a | b\n  <br>\n",  # quotes in a list item
+    ],
+)
+@pytest.mark.parametrize("tables", ["pipe", "contained", "no_block"])
+def test_outline_of_a_table_in_many_block_quotes_is_built_in_linear_time(
+    shape: str, tables: TableRows
+) -> None:
+    def page(markers: int) -> str:
+        return shape.format(q="> " * markers)
+
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown", tables=tables),
+        size=1000,
+        max_size=200_000,
+    )
+    assert_linear(
+        page,
+        lambda text: continued_block(text, "| 1 | 2 |\n", tables=tables),
+        size=1000,
+        max_size=200_000,
     )
 
 
