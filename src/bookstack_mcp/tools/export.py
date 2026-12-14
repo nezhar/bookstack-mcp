@@ -368,8 +368,14 @@ async def _read_listed(
     recent = _second(listed.date) - CLOCK_SKEW
     items: list[Mapping[str, Any]] = []
     for row in listed.data:
+        row_id = row.get("id")
+        if not isinstance(row_id, int) or isinstance(row_id, bool):
+            raise ToolError(
+                f"Export refused: BookStack listed a {kind} without an id, so this server "
+                "cannot read it to check what the export contains."
+            )
         try:
-            item = await deps.client.get_json(_READS[kind].path(row["id"]))
+            item = await deps.client.get_json(_READS[kind].path(row_id))
         except BookStackNotFound:  # deleted since the list was read
             continue
         if isinstance(item, Mapping):

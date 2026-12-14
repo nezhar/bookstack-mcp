@@ -555,6 +555,17 @@ async def test_list_answer_without_a_date_is_refused(
     assert exports(library) == []
 
 
+@pytest.mark.parametrize("row", [{"book_id": 3}, {"id": None, "book_id": 3}])
+async def test_listed_page_without_an_id_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack, row: dict[str, Any]
+) -> None:
+    library.add("GET", "/api/pages", {"data": [row], "total": 1})
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format="html")
+    assert message.startswith("Export refused: BookStack listed a page without an id")
+    assert exports(library) == []
+
+
 async def test_description_updated_in_the_second_it_is_read_is_refused(
     make_server: MakeServer, library: FileFakeBookStack
 ) -> None:
