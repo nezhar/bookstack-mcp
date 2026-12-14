@@ -249,6 +249,9 @@ class _Builder(HTMLParser):
         # [id, start, end, depth, before_include, plain]; ends and plain are set on close
         self.elements: list[list[Any]] = []
         self._stack: list[_Open] = []
+        # The stack positions of the open elements, by tag name, innermost last: finding the
+        # one an end tag closes must not walk the stack, which can be thousands deep.
+        self._open: dict[str, list[int]] = {}
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
         self.include_at: int | None = None  # text offset of the first include tag
@@ -276,8 +279,13 @@ class _Builder(HTMLParser):
         if self._stack:
             self._stack[-1].plain = False
 
+    def _push(self, node: _Open) -> None:
+        self._open.setdefault(node.tag, []).append(len(self._stack))
+        self._stack.append(node)
+
     def _pop(self, *, by_end_tag: bool = False) -> None:
         node = self._stack.pop()
+        self._open[node.tag].pop()
         self._closed_early = min(self._closed_early, len(self._stack))
         if node.tag == "template":
             self._inert -= 1
@@ -293,16 +301,18 @@ class _Builder(HTMLParser):
         if not plain:
             self._spoil()
 
+    def _innermost(self, tags: frozenset[str]) -> int:
+        """The stack position of the innermost open element named in `tags`, or -1."""
+        positions = [self._open[tag][-1] for tag in tags if self._open.get(tag)]
+        return max(positions, default=-1)
+
     def _pop_to(self, tags: frozenset[str], stop: frozenset[str]) -> None:
         """Close the innermost open element named in `tags`, unless one in `stop` comes first."""
-        for position in range(len(self._stack) - 1, -1, -1):
-            name = self._stack[position].tag
-            if name in tags:
-                while len(self._stack) > position:
-                    self._pop()
-                return
-            if name in stop:
-                return
+        position = self._innermost(tags)
+        if position < 0 or self._innermost(stop) > position:
+            return
+        while len(self._stack) > position:
+            self._pop()
 
     def _valid(self, tag: str, attrs: list[tuple[str, str | None]], element_id: str | None) -> bool:
         """Whether an element starting here, with these attributes, is shown as stored."""
@@ -366,7 +376,7 @@ class _Builder(HTMLParser):
                 self._spoil()
             return
         first = len(self.elements) if index is None else index
-        self._stack.append(_Open(tag, index, self.length, first, valid))
+        self._push(_Open(tag, index, self.length, first, valid))
         if tag == "template":
             if not self._inert:
                 self._inert_tail = ""
@@ -384,15 +394,16 @@ class _Builder(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._skip_newline = False
-        for position in range(len(self._stack) - 1, -1, -1):
-            if self._stack[position].tag == tag:
-                if position < len(self._stack) - 1:
-                    self._irregularity()  # it closes elements inside it too
-                while len(self._stack) > position + 1:
-                    self._pop()
-                self._pop(by_end_tag=True)
-                return
-        self._irregularity()  # an end tag without its element
+        positions = self._open.get(tag)
+        if not positions:
+            self._irregularity()  # an end tag without its element
+            return
+        position = positions[-1]
+        if position < len(self._stack) - 1:
+            self._irregularity()  # it closes elements inside it too
+        while len(self._stack) > position + 1:
+            self._pop()
+        self._pop(by_end_tag=True)
 
     def _not_text(self) -> None:
         """A comment, declaration or processing instruction: parsers differ on odd ones."""

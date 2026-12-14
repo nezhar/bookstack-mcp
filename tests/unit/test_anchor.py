@@ -23,6 +23,8 @@ from bookstack_mcp.content.anchor import (
     utf16_len,
 )
 
+from .growth import assert_linear
+
 STORED_REF = re.compile(r"^bkmrk-(.*?):\d+:(\d*-\d*)?$")
 """The pattern BookStack's `CommentRepo::create` stores refs for."""
 
@@ -115,6 +117,46 @@ def test_parse_collects_text_content_like_a_browser() -> None:
 def test_parse_keeps_script_text_and_ignores_stray_end_tags() -> None:
     page = PageText.parse('<p id="a">A<script>var x = "</p>";</script></span>B</p>')
     assert spans(page)["a"] == 'Avar x = "</p>";B'
+
+
+def test_a_start_tag_closes_an_open_element_only_within_its_scope() -> None:
+    html = (
+        '<ul><li id="a">one<ul><li id="b">two<li id="c">three</ul>four</ul>'
+        '<p id="p">five<button><div id="d">six</div></button>seven</p>'
+        '<dl><dt id="t">term<div><dd id="e">def</div></dl>'
+    )
+    assert spans(PageText.parse(html)) == {
+        TITLE_ID: "",
+        "a": "onetwothreefour",  # an <li> in a nested list leaves the outer <li> open
+        "b": "two",
+        "c": "three",
+        "p": "fivesixseven",  # a <div> inside a <button> leaves the <p> around it open
+        "d": "six",
+        "t": "term",  # a <dd> closes the open <dt>, through a <div>
+        "e": "def",
+    }
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        "<hr>",  # closes an open <p>, if there is one before a <button> or <table>
+        "</p>",  # closes nothing: no <p> is open
+        "<li>x",  # closes an open <li> and an open <p>
+        "<dd>x",
+    ],
+)
+def test_parsing_deeply_nested_html_takes_linear_time(inner: str) -> None:
+    # Looking for the element a tag closes walked the open elements: 4,000 of these inside
+    # 4,000 <div> elements took about a second, 4.8 MB of <hr> inside 255 of them 37 s.
+    def page(count: int) -> str:
+        return "<div>" * count + inner * count + "</div>" * count
+
+    assert spans(PageText.parse('<div id="a">' + page(3) + "</div>")) == {
+        TITLE_ID: "",
+        "a": "xxx" if "x" in inner else "",
+    }
+    assert_linear(page, PageText.parse, size=500, max_size=50_000, base_seconds=0.01)
 
 
 def test_by_id_finds_the_first_element_with_an_id() -> None:
