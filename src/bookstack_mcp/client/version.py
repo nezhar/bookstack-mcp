@@ -46,11 +46,10 @@ class Features:
     past them, by more than one (``Page::incrementRevisionCount``)."""
     markdown: MarkdownRules
     """How BookStack reads markdown, by the league/commonmark version it bundles
-    (``editing.outline.MarkdownRules``). Tables: ``"pipe"`` up to 26.09.2 (2.10.4),
-    ``"contained"`` in 26.09.3 (2.10.7), ``"no_block"`` from 26.12 (2.10.11); a table's
-    header has as many cells as its delimiter row from 26.09 (2.10.3); a list item with one
-    character after its marker has its content past the gap from 26.09.3; "01." may
-    interrupt a paragraph from 26.12."""
+    (``editing.outline.MarkdownRules``, whose fields say from which version each rule
+    holds): 2.8.2 to 2.10.1 in 26.05 to 26.05.5, 2.10.3 or 2.10.4 in 26.09 to 26.09.2,
+    2.10.7 in 26.09.3 and 2.10.11 in 26.12. Tables: ``"pipe"`` up to 26.09.2,
+    ``"contained"`` in 26.09.3, ``"no_block"`` from 26.12."""
 
     @classmethod
     def from_version(cls, version: str | Version) -> Features:
@@ -71,5 +70,8 @@ class Features:
                 padded_one=v >= (26, 12, 0),
                 matched_header=v >= (26, 9, 0),
                 short_items=v >= (26, 9, 3),
+                strict_paren_titles=v >= (26, 9, 3),
+                strict_destinations=v >= (26, 12, 0),
+                definitions_interrupt=v >= (26, 12, 0),
             ),
         )

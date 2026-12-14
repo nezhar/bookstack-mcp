@@ -58,6 +58,8 @@ _MD_TITLE_PARTS = {
     end: re.compile(rf"(?:\\{_MD_ESCAPABLE}|[^{re.escape(end)}\x00])*+(?:{re.escape(end)})?")
     for end in "\"')"
 }
+# From league/commonmark 2.10.5 a title in parentheses holds no unescaped "(" either.
+_MD_PAREN_TITLE_PART = re.compile(rf"(?:\\{_MD_ESCAPABLE}|[^()\x00])*+\)?")
 _MD_TITLE_DELIMITERS = {'"': '"', "'": "'", "(": ")"}
 _MD_ESCAPED = re.compile(rf"\\({_MD_ESCAPABLE})")
 _MD_ENTITY = re.compile(r"&(?>#x[a-f0-9]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});", re.IGNORECASE)
@@ -131,6 +133,17 @@ class MarkdownRules:
     """Whether a list item with one character after the gap past its marker has its content
     past the gap, as one with more has (from 2.10.5, BookStack 26.09.3). Before, it counts
     as blank: its content starts one column past the marker ("-  x" at column 2)."""
+    strict_paren_titles: bool = False
+    """Whether a link reference definition's title in parentheses may not hold an unescaped
+    "(" (from 2.10.5, BookStack 26.09.3)."""
+    strict_destinations: bool = False
+    """Whether other text after a link reference definition's destination on its line, not
+    starting a title, makes it no definition (from 2.10.8, BookStack 26.12). Before, the
+    definition stands and another may start there."""
+    definitions_interrupt: bool = False
+    """Whether a paragraph of link reference definitions only keeps the list items from
+    interrupting it that a paragraph with content keeps (from 2.10.9, BookStack 26.12).
+    Before, any item may start after it."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -272,6 +285,7 @@ class _References:
     underline below it makes no heading and a delimiter row no table.
     """
 
+    rules: MarkdownRules = OLDEST_RULES
     lines: int = 0
     defined: int = 0
     state: int = _REF_START
@@ -318,6 +332,8 @@ class _References:
                 self.defined = self.lines  # a definition, whether a title follows or not
             elif past == end:
                 return -1  # a title must be apart from the destination
+            elif self.rules.strict_destinations and line[past] not in _MD_TITLE_DELIMITERS:
+                return -1  # other text: before 26.12, another definition may start there
             self.state = _REF_START_TITLE
             return past
         if self.state == _REF_START_TITLE:
@@ -327,7 +343,8 @@ class _References:
                 return at
             self.state, self.delimiter = _REF_TITLE, delimiter
             return at + 1
-        part = _MD_TITLE_PARTS[self.delimiter].match(line, at)
+        paren = self.delimiter == ")" and self.rules.strict_paren_titles
+        part = (_MD_PAREN_TITLE_PART if paren else _MD_TITLE_PARTS[self.delimiter]).match(line, at)
         assert part is not None  # noqa: S101 - the pattern matches the empty string
         # league/commonmark looks for the delimiter after unescaping the title, so an escaped
         # one (\") or a character reference (&quot;) closes it too.
@@ -506,9 +523,14 @@ def continued_block(
     column = end.items[depth - 1][0] if depth else 0
     rest = _dedent(line, column)
     para = end.paragraph
+    # A paragraph in the item's container keeps some items from interrupting it: one with
+    # content, and from BookStack 26.12 one of link reference definitions only too.
+    interrupts = False
+    if para is not None and para[:2] == (column, False):
+        interrupts = para[2] or rules.definitions_interrupt
     kind = _block_start(
         rest,
-        interrupts=para == (column, False, True),
+        interrupts=interrupts,
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
         padded_one=rules.padded_one,
@@ -619,8 +641,9 @@ def _scan_markdown(
         column = lists[depth - 1] if depth else 0
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
-        # Only a paragraph with content keeps some list items from interrupting it, becomes a
-        # setext heading or gives a table its header.
+        # Only a paragraph with content becomes a setext heading or gives a table its header.
+        # It keeps some list items from interrupting it, and from BookStack 26.12 a paragraph
+        # of link reference definitions only does too.
         content = para is not None and here_para and para.has_content
         # A row of an open table, after the quote markers of the block quotes holding it.
         marks, row, contained = 0, rest, False
@@ -634,7 +657,7 @@ def _scan_markdown(
         tail = _LineTail(rest)
         kind = _block_start(
             rest,
-            interrupts=content,
+            interrupts=content or (here_para and rules.definitions_interrupt),
             paragraph=para is not None,
             lazy=lazy,
             tail=tail,
@@ -750,10 +773,12 @@ def _scan_markdown(
                     inner.strip(" \t")
                     and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
                 )
-                para = _Paragraph(column, quoted=True, quotes=marks if plain else 0)
+                para = _Paragraph(
+                    column, quoted=True, quotes=marks if plain else 0, references=_References(rules)
+                )
                 para.add(inner if plain else quoted, here)
         elif kind is None and rest.strip(" \t"):
-            para = _Paragraph(column)
+            para = _Paragraph(column, references=_References(rules))
             para.add(rest, here)
     headings = [
         (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))

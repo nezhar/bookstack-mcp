@@ -471,9 +471,43 @@ def test_setext_heading_after_link_reference_definitions_starts_at_its_text() ->
     text = "Intro\n\n[docs]: https://example.com\nRead me\n---\nbody\n"
     [heading] = build_outline(text, "markdown")
     assert text[heading.offset : heading.offset + heading.heading_length] == "Read me\n---"
-    # Only content keeps an item numbered other than 1 from starting below it.
+    # Before BookStack 26.12 only content keeps an item numbered other than 1 from starting
+    # below it; from 26.12 (league/commonmark 2.10.9) definitions do too.
     assert continued_block("- [b]: /v", "  2. x") == "list"
+    rules = Features.from_version("26.09.3").markdown
+    assert continued_block("- [b]: /v", "  2. x", rules=rules) == "list"
+    rules = Features.from_version("26.12").markdown
+    assert continued_block("- [b]: /v", "  2. x", rules=rules) is None
+    assert continued_block("- [b]: /v", "  1. x", rules=rules) == "list"
     assert continued_block("- text", "  2. x") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "by_version"),
+    [
+        # From league/commonmark 2.10.5 (BookStack 26.09.3) a title in parentheses holds no
+        # unescaped "(": the line is no definition, and the underline makes it a heading.
+        ("[a]: /u (t(x)\n===\n", ([], ["[a]: /u (t(x)"], ["[a]: /u (t(x)"])),
+        ("[a]: /u (t\\(x)\n===\n", ([], [], [])),
+        # From 2.10.8 (BookStack 26.12) other text after the destination makes the line no
+        # definition; before, another definition may start there.
+        ("[a]: /u [b]: /v\n===\n", ([], [], ["[a]: /u [b]: /v"])),
+        # From 2.10.9 (BookStack 26.12) a paragraph of definitions only keeps list items that
+        # are empty or numbered other than 1 from interrupting it, as one with content does.
+        ("[a]: /u\n2. x\n===\n", ([], [], ["2. x"])),
+        ("[a]: /u\n- \n===\n", ([], [], ["-"])),
+        ("- [a]: /u\n  2. x\n  ===\n", ([], [], ["2. x"])),
+        # ... and an item numbered "01" may interrupt a paragraph, as one numbered "1" may.
+        ("text\n01. x\n===\n", (["text 01. x"], ["text 01. x"], [])),
+        ("text\n1. x\n===\n", ([], [], [])),
+    ],
+)
+def test_link_reference_definitions_and_items_after_them_follow_the_versions_rules(
+    text: str, by_version: tuple[list[str], list[str], list[str]]
+) -> None:
+    for version, expected in zip(("26.09.2", "26.09.3", "26.12"), by_version, strict=True):
+        outline = build_outline(text, "markdown", rules=Features.from_version(version).markdown)
+        assert [h.text for h in outline] == expected, version
 
 
 @pytest.mark.parametrize(
@@ -485,17 +519,20 @@ def test_setext_heading_after_link_reference_definitions_starts_at_its_text() ->
         ("[", "a\n", "]: /u\n"),  # a label over many lines
         ("[a]: ", "x\\(", "\n"),  # a long destination, escaped parentheses in it
         ("[a]: <", "x\\>", "\n"),  # an angle bracket that never closes
+        ("[a]: /u (", "t\\(", ")\n"),  # a long title in parentheses
     ],
 )
+@pytest.mark.parametrize("version", ["26.05", "26.12"])
 def test_link_reference_definitions_are_read_in_linear_time(
-    start: str, unit: str, end: str
+    start: str, unit: str, end: str, version: str
 ) -> None:
     def page(count: int) -> str:
         return f"{start}{unit * count}{end}\n---\n"
 
+    rules = Features.from_version(version).markdown
     assert_linear(
         page,
-        lambda text: build_outline(text, "markdown"),
+        lambda text: build_outline(text, "markdown", rules=rules),
         size=100,
         max_size=200_000,
         base_seconds=0.02,
