@@ -109,7 +109,8 @@ class _Probe:
     error: BookStackError | None = None
     """The latest outage or server error, which asking again could get past."""
     not_before: float | None = None
-    """The event-loop time a 429's `Retry-After` asked to wait until before asking again."""
+    """The event-loop time a `Retry-After` (on a 429, or a 503 in maintenance) asked to wait
+    until before asking again."""
 
 
 async def read_system(
@@ -118,9 +119,10 @@ async def read_system(
     """`/api/system`, retrying outages and server errors `delay_s` apart, `attempts` times in
     all, or with `attempts=None` until a deadline cancels it. Raises the last `BookStackError`.
 
-    After a 429 it waits at least as long as `Retry-After` asks, which the client's own retry
-    gives up on when that is longer than its budget. `probe.not_before` records when that wait
-    ends, so the background probe that takes over from startup waits out the rest first.
+    After a 429 or a server error it waits at least as long as a `Retry-After` asks, which the
+    client's own retry gives up on when that is longer than its budget. `probe.not_before`
+    records when that wait ends, so the background probe that takes over from startup waits
+    out the rest first.
 
     `probe.attempts` counts the attempts started, also when a deadline cuts the loop short.
     """
@@ -134,7 +136,7 @@ async def read_system(
             system = await client.system()
         except _RETRYABLE as exc:
             probe.error = exc
-            if isinstance(exc, BookStackRateLimited) and exc.retry_after_s:
+            if isinstance(exc, BookStackRateLimited | BookStackServerError) and exc.retry_after_s:
                 probe.not_before = loop.time() + exc.retry_after_s
             if attempts is not None and attempt >= attempts:
                 raise

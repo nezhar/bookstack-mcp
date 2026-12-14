@@ -463,11 +463,20 @@ def test_serve_works_with_a_version_that_comes_after_the_startup_limit(
     assert "until it answers (asking again in the background" in warning
 
 
-def test_serve_asks_again_only_when_the_startup_rate_limit_ends(
-    monkeypatch: pytest.MonkeyPatch,
+def ask_again_in_50_s(status: int) -> httpx2.Response:
+    """A rate limit (429) or a server in maintenance (503) that says when to ask again."""
+    message = "Too many requests" if status == 429 else "Down for maintenance"
+    return httpx2.Response(
+        status, json={"error": {"message": message}}, headers={"Retry-After": "50"}
+    )
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_serve_asks_again_only_when_the_startup_retry_after_ends(
+    monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
-    # A 429 at startup asks for 50 s; startup stops waiting after 5 s, and the background
-    # probe waits out the remaining 45 s instead of asking again at once.
+    # A 429 or 503 at startup asks for 50 s; startup stops waiting after 5 s, and the
+    # background probe waits out the remaining 45 s instead of asking again at once.
     built: list[dict[str, Any]] = []
     build_server = cli.build_server
     requests: list[float] = []
@@ -484,9 +493,7 @@ def test_serve_asks_again_only_when_the_startup_rate_limit_ends(
     def handler(_request: httpx2.Request) -> httpx2.Response:
         requests.append(asyncio.get_running_loop().time())
         if requests[-1] < 50:
-            return httpx2.Response(
-                429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "50"}
-            )
+            return ask_again_in_50_s(status)
         return httpx2.Response(200, json=SYSTEM)
 
     def rate_limited_client(_settings: Settings, **kwargs: Any) -> BookStackClient:
@@ -627,11 +634,10 @@ def test_asking_again_stops_at_an_answer_asking_again_would_not_change() -> None
     assert stopped == requests[-1]
 
 
-def test_asking_again_waits_as_long_as_the_rate_limit_asks() -> None:
-    # Longer than the client's own retry waits, so it hands the 429 straight back.
-    slow_down = httpx2.Response(
-        429, json={"error": {"message": "Too many requests"}}, headers={"Retry-After": "50"}
-    )
+@pytest.mark.parametrize("status", [429, 503])
+def test_asking_again_waits_as_long_as_retry_after_asks(status: int) -> None:
+    # Longer than the client's own retry waits, so it hands the error straight back.
+    slow_down = ask_again_in_50_s(status)
 
     def respond(at: float, _request: httpx2.Request) -> httpx2.Response:
         return slow_down if at < 1 else httpx2.Response(200, json=SYSTEM)
