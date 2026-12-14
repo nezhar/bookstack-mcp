@@ -437,6 +437,70 @@ def test_setext_and_atx_headings_as_commonmark_reads_them(
     assert [(h.level, h.text) for h in build_outline(text, "markdown")] == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A paragraph of link reference definitions only has no content to make a heading of:
+        # the underline is a thematic break, or text.
+        ("[docs]: https://example.com\n---\n", []),
+        ("[docs]: https://example.com\n===\n", []),
+        ('[a]: /u "Title"\n[b]: <v w>\n---\n', []),
+        ('[a]:\n/u\n"Title over\nlines"\n---\n', []),
+        # league/commonmark unescapes a title before it looks for the closing quote.
+        ('[a]: /u "t\\"\n---\n', []),
+        ('[a]: /u "t&quot;\n---\n', []),
+        # The lines after the definitions are the heading's text.
+        ("[docs]: https://example.com\nRead me\n---\n", [(2, "Read me")]),
+        # These are no definitions.
+        ('[a]: /u "t" more\n---\n', [(2, '[a]: /u "t" more')]),
+        ("Intro\n[docs]: https://example.com\n---\n", [(2, "Intro [docs]: https://example.com")]),
+        ("[ ]: /u\n---\n", [(2, "[ ]: /u")]),
+        # Without content the paragraph lets any list item start, and gives no table header.
+        ("[a]: /u\n2. x\n---\n", []),
+        ("[a]: /u\n|---|\n---\n", [(2, "|---|")]),
+    ],
+)
+def test_link_reference_definitions_are_no_setext_headings_text(
+    text: str, expected: list[tuple[int, str]]
+) -> None:
+    assert [(h.level, h.text) for h in build_outline(text, "markdown")] == expected
+
+
+def test_setext_heading_after_link_reference_definitions_starts_at_its_text() -> None:
+    text = "Intro\n\n[docs]: https://example.com\nRead me\n---\nbody\n"
+    [heading] = build_outline(text, "markdown")
+    assert text[heading.offset : heading.offset + heading.heading_length] == "Read me\n---"
+    # Only content keeps an item numbered other than 1 from starting below it.
+    assert continued_block("- [b]: /v", "  2. x") == "list"
+    assert continued_block("- text", "  2. x") is None
+
+
+@pytest.mark.parametrize(
+    ("start", "unit", "end"),
+    [
+        ("", "[a]: /u\n", ""),  # many definitions
+        ("", "[a]: /u ", ""),  # many on one line
+        ('[a]: /u "', 't\\" ', ""),  # a long title, escaped quotes in it
+        ("[", "a\n", "]: /u\n"),  # a label over many lines
+        ("[a]: ", "x\\(", "\n"),  # a long destination, escaped parentheses in it
+        ("[a]: <", "x\\>", "\n"),  # an angle bracket that never closes
+    ],
+)
+def test_link_reference_definitions_are_read_in_linear_time(
+    start: str, unit: str, end: str
+) -> None:
+    def page(count: int) -> str:
+        return f"{start}{unit * count}{end}\n---\n"
+
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown"),
+        size=100,
+        max_size=200_000,
+        base_seconds=0.02,
+    )
+
+
 def test_setext_heading_inside_a_list_item_starts_at_the_items_line() -> None:
     text = "Intro\n\n- item one\n  ---\n"
     [heading] = build_outline(text, "markdown")
