@@ -209,13 +209,18 @@ async def read_page(
     section_name: str | None = None
     base = 0
     # Only a section or an outline needs the headings; building them costs time on long pages.
-    outline = build_outline(text, field) if section is not None or format == "outline" else []
+    rules = deps.features.markdown
+    outline = (
+        build_outline(text, field, rules=rules)
+        if section is not None or format == "outline"
+        else []
+    )
     if section is not None:
         if field == source.field:
             heading = find_section(outline, section)
             section_name = heading.text
         else:
-            stored = build_outline(source.text, source.field)
+            stored = build_outline(source.text, source.field, rules=rules)
             wanted, heading = _view_section(source.text, stored, text, outline, section)
             section_name = wanted.text
             if heading is None:

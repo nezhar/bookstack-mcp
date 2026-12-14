@@ -120,6 +120,7 @@ async def append_to_page(
                 position=position,
                 section=section,
                 separator=separator,
+                rules=deps.features.markdown,
             )
         except (SectionNotFound, SectionAmbiguous) as exc:
             no_headings = isinstance(exc, SectionNotFound) and not exc.available

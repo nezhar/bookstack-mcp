@@ -20,7 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         bookstack-image-tag:
-          - version-v26.09.2
+          - version-v26.12
+          - version-v26.09.3
           - version-v26.05.5
     env:
       BOOKSTACK_IMAGE_TAG: ${{ matrix.bookstack-image-tag }}

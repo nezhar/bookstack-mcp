@@ -3,6 +3,8 @@ import pytest
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import (
     Heading,
+    MarkdownRules,
+    TableRows,
     _block_start,
     _scan_markdown,
     build_outline,
@@ -467,18 +469,72 @@ def test_table_before_an_html_block_follows_bookstack() -> None:
     assert build_outline(text, "markdown") == []
 
 
+_TABLE_LINES = [
+    # Before BookStack 26.12 a table takes every line with a pipe in its container, whatever
+    # block the line starts; from 26.12 a line that starts a block ends the table.
+    ("x | y\n--- | ---\na | b\n# B | C\n", [], [], ["B | C"]),
+    ("x | y\n--- | ---\na | b\n# B\n", ["B"], ["B"], ["B"]),
+    ("- x | y\n  --- | ---\n  a | b\n  # In | item\n", [], [], ["In | item"]),
+    ("x | y\n--- | ---\n```a | b\n# Hidden\n```\n# After\n", ["Hidden"], ["Hidden"], ["After"]),
+    (
+        "x | y\n--- | ---\n<div> | x\n# Hidden\n\n# After\n",
+        ["Hidden", "After"],
+        ["Hidden", "After"],
+        ["After"],
+    ),
+    # Before 26.09.3 a line out of the table's list item goes on with it lazily; from
+    # 26.09.3 it ends the item, and the table, so the underline makes it a heading.
+    ("- x | y\n  --- | ---\nlazy\n---\n", [], ["lazy"], ["lazy"]),
+    ("- x | y\n  --- | ---\n lazy | row\n---\n", [], ["lazy | row"], ["lazy | row"]),
+    # Out of the item a lone tag is no lazy row from 26.09.3: it opens an HTML block.
+    ("- x | y\n  --- | ---\n<span>\n# Hidden\n", ["Hidden"], [], []),
+    (
+        "# Intro\n\n- | a | b |\n  |---|---|\n<br>\n## Setup\ntext\n",
+        ["Intro", "Setup"],
+        ["Intro"],
+        ["Intro"],
+    ),
+    # A table in a block quote ends the same way: from 26.09.3 at a line without a marker.
+    (
+        "# Intro\n\n> | a | b |\n> |---|---|\nNotes\n---\nbody\n",
+        ["Intro"],
+        ["Intro", "Notes"],
+        ["Intro", "Notes"],
+    ),
+    ("> x | y\n> --- | ---\n> a | b\nTitle\n===\n", [], ["Title"], ["Title"]),
+    ("- > x | y\n  > --- | ---\n  Title\n  ---\n", [], ["Title"], ["Title"]),
+    ("> x | y\n> --- | ---\n<br>\n# Hidden\n", ["Hidden"], [], []),
+    # A quote marker alone is a blank line in the quote: it ends the table.
+    ("> x | y\n> --- | ---\n>\nTitle\n---\n", ["Title"], ["Title"], ["Title"]),
+    # A line with fewer quote markers than the paragraph above goes on with it lazily, so the
+    # delimiter row after it makes no table.
+    (
+        "# Intro\n\n> > Q: a | b\n> c | d\n> --- | ---\n<br>\n## Setup\n",
+        ["Intro", "Setup"],
+        ["Intro", "Setup"],
+        ["Intro", "Setup"],
+    ),
+    ("> > x | y\n  > q | r\n>   --- | ---\n<span> | x\n  ===\n", [], [], []),
+    # A table out of any block quote takes its rows without quote markers, also after a
+    # table in a block quote.
+    ("# T\n\n> a | b\n> --- | ---\n\na | b\n--- | ---\nx | y\n---\n", ["T"], ["T"], ["T"]),
+]
+
+
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("text", "tables", "expected"),
     [
-        # BookStack's league/commonmark continues a table on any line with a pipe.
-        ("x | y\n--- | ---\na | b\n# B | C\n", []),
-        ("x | y\n--- | ---\na | b\n# B\n", ["B"]),
+        (text, tables, expected)
+        for text, *by_rule in _TABLE_LINES
+        for tables, expected in zip(("pipe", "contained", "no_block"), by_rule, strict=True)
     ],
 )
-def test_heading_line_after_a_table_is_a_row_when_it_has_a_pipe(
-    text: str, expected: list[str]
+def test_lines_after_a_table_go_on_with_it_as_the_version_reads_them(
+    text: str, tables: TableRows, expected: list[str]
 ) -> None:
-    assert [h.text for h in build_outline(text, "markdown")] == expected
+    assert [
+        h.text for h in build_outline(text, "markdown", rules=MarkdownRules(tables))
+    ] == expected
 
 
 def test_fence_inside_a_list_item_ends_with_the_item() -> None:
@@ -557,6 +613,56 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
         max_size=200_000,
         base_seconds=0.05,
     )
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "{q}x | y\n{q}--- | ---\n{q}a | b\n{q}# B | C\nlazy | row\n",  # deep quotes
+        "> x | y\n> --- | ---\n" + "> a | b\n{q}\n" * 4,  # rows with many markers
+        "- {q}x | y\n  {q}--- | ---\n  {q}a | b\n  <br>\n",  # quotes in a list item
+        "{q}x | y\n" + "> a | b\n" * 4 + "> --- | ---\n<br>\n",  # lazy quoted lines
+        "- {q}x | y\n  {q}--- | ---\n{q}a | b\n| 5 | 6 |\n",  # quotes out of the item
+    ],
+)
+@pytest.mark.parametrize("tables", ["pipe", "contained", "no_block"])
+def test_outline_of_a_table_in_many_block_quotes_is_built_in_linear_time(
+    shape: str, tables: TableRows
+) -> None:
+    def page(markers: int) -> str:
+        return shape.format(q="> " * markers)
+
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown", rules=MarkdownRules(tables)),
+        size=1000,
+        max_size=200_000,
+    )
+    assert_linear(
+        page,
+        lambda text: continued_block(text, "| 1 | 2 |\n", rules=MarkdownRules(tables)),
+        size=1000,
+        max_size=200_000,
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "from_26_12"),
+    [
+        # Only an item numbered 1 interrupts a paragraph: before BookStack 26.12 only a
+        # literal "1", from 26.12 also one with leading zeros.
+        ("Para\n01. item\n---\n", ["Para 01. item"], []),
+        ("Para\n001) item\n---\n", ["Para 001) item"], []),
+        ("Para\n1. item\n---\n", [], []),
+        ("Para\n2. item\n---\n", ["Para 2. item"], ["Para 2. item"]),
+    ],
+)
+def test_item_numbered_one_with_leading_zeros_interrupts_a_paragraph_from_26_12(
+    text: str, before: list[str], from_26_12: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == before
+    rules = MarkdownRules("no_block", padded_one=True)
+    assert [h.text for h in build_outline(text, "markdown", rules=rules)] == from_26_12
 
 
 @pytest.mark.parametrize("following", ["", "\n", " \n\t\n"])

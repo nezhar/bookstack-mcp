@@ -248,11 +248,21 @@ async def write_page(
                 )
         before, after = page.get("revision_count"), stored_page.get("revision_count")
         if isinstance(before, int) and isinstance(after, int) and after > before + 1:
-            notes.append(
-                f"Another save reached the page while this one was written: its revision "
-                f"count went from {before} to {after}, not {before + 1}. One of the two may "
-                "have overwritten the other; check the page's revisions."
-            )
+            counted = f"its revision count went from {before} to {after}, not {before + 1}."
+            # While the version is only assumed, the instance may be 26.12 or later.
+            if deps.features.unique_revision_numbers or deps.system.version_assumed:
+                notes.append(
+                    f"Another save may have reached the page while this one was written: "
+                    f"{counted} If so, one of the two may have overwritten the other; check the "
+                    "page's revisions. The count also rises by more than one on a page's first "
+                    "save since the upgrade to BookStack 26.12, if the upgrade renumbered "
+                    "duplicate revision numbers of the page."
+                )
+            else:
+                notes.append(
+                    f"Another save reached the page while this one was written: {counted} One "
+                    "of the two may have overwritten the other; check the page's revisions."
+                )
         if not verified:
             notes.append(
                 f"{failures} verification check(s) failed: the page was written, but the stored "

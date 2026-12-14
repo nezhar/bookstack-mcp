@@ -8,6 +8,7 @@ import re
 import httpx2
 import pytest
 
+from bookstack_mcp.client import Features
 from bookstack_mcp.editing.outline import build_outline
 
 from .conftest import _expect, api
@@ -48,9 +49,17 @@ def rendered_headings(
         "<div>\r\r\n# H",
         # An HTML block starts before a table can: `# Next` stays inside it.
         "<p>Name</p> | Value\n---|---\nx | y\n# Next",
-        # A table takes every following line with a pipe, a heading line included.
+        # Before BookStack 26.12 a table takes every following line with a pipe, a heading
+        # line or a fence included; from 26.12 a line that starts a block ends it.
         "x | y\n--- | ---\na | b\n# B | C",
         "x | y\n--- | ---\na | b\n# B",
+        "x | y\n--- | ---\n```a | b\n# Hidden\n```\n# After",
+        # Before 26.09.3 a line out of the table's list item is a row; from 26.09.3 it is not.
+        "- x | y\n  --- | ---\n  a | b\nTitle\n---",
+        "- x | y\n  --- | ---\n<span>\n# Hidden",  # from 26.09.3 the tag opens an HTML block
+        "# Intro\n\n> | a | b |\n> |---|---|\nNotes\n---\nbody",  # and the quote ends it
+        # From 26.12 an item numbered "01." interrupts a paragraph, as "1." does.
+        "Para\n01. item\n---",
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",
@@ -59,5 +68,7 @@ def rendered_headings(
 def test_outline_lists_the_headings_bookstack_renders(
     admin_client: httpx2.Client, sandbox_book: int, markdown: str
 ) -> None:
-    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown")]
+    version = _expect(api(admin_client, "GET", "/system"), 200)["version"]
+    rules = Features.from_version(version).markdown
+    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown", rules=rules)]
     assert outline == rendered_headings(admin_client, sandbox_book, markdown)

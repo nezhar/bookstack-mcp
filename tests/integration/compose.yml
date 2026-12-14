@@ -19,7 +19,7 @@ services:
       start_period: 30s
 
   bookstack:
-    image: lscr.io/linuxserver/bookstack:${BOOKSTACK_IMAGE_TAG:-version-v26.09.2}
+    image: lscr.io/linuxserver/bookstack:${BOOKSTACK_IMAGE_TAG:-version-v26.12}
     depends_on:
       db:
         condition: service_healthy

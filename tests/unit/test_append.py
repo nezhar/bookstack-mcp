@@ -2,7 +2,7 @@ import pytest
 
 from bookstack_mcp.editing.append import insert, plain_text_to_html, prepare_content
 from bookstack_mcp.editing.errors import InvalidArgument, SectionNotFound
-from bookstack_mcp.editing.outline import build_outline
+from bookstack_mcp.editing.outline import MarkdownRules, TableRows, build_outline
 
 MD = """\
 # Title
@@ -423,7 +423,8 @@ WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 
         ("- a", "  2. x", "- a\n\n  2. x"),
         ("1. a", "   1. x", "1. a\n   1. x"),
         ("- a\n<!-- x", "- b", "- a\n<!-- x\n\n- b"),  # inside an open comment
-        # Any line with a pipe would go on with the table: only rows join it.
+        # Before BookStack 26.12, any line with a pipe would go on with the table: only rows
+        # join it.
         (TABLE, "## Filters | Pipes\n\nText.", TABLE + "\n\n## Filters | Pipes\n\nText."),
         (TABLE, "- Pipe it: `ls | wc -l`", TABLE + "\n\n- Pipe it: `ls | wc -l`"),
         (TABLE, "> Tip: `a | b` works too.", TABLE + "\n\n> Tip: `a | b` works too."),
@@ -436,8 +437,8 @@ WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 
             "  - b | c",
             "- a\n  | x | y |\n  |---|---|\n\n  - b | c",
         ),
-        # A row out of the table's list item goes on with the table lazily, unless it is
-        # indented code where it falls out.
+        # Before 26.09.3, a row out of the table's list item goes on with the table lazily,
+        # unless it is indented code where it falls out.
         (ITEM_TABLE, "| 3 | 4 |", ITEM_TABLE + "\n| 3 | 4 |"),
         (ITEM_TABLE, "    | 3 | 4 |", ITEM_TABLE + "\n    | 3 | 4 |"),
         (WIDE_ITEM_TABLE, "   | 3 | 4 |", WIDE_ITEM_TABLE + "\n   | 3 | 4 |"),
@@ -453,6 +454,68 @@ def test_default_separator_joins_the_list_or_table_the_page_ends_with(
     text: str, content: str, expected: str
 ) -> None:
     assert insert(text, content, "markdown") == expected
+
+
+ITEM_TABLE_END = "- a\n  | x | y |\n  |---|---|"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "joined"),
+    [
+        # A row in the table's container goes on with it in every version.
+        (TABLE, "| 3 | 4 |", ("pipe", "contained", "no_block")),
+        # Also after a table in a block quote, a table out of any quote takes rows without markers.
+        (
+            "> a | b\n> --- | ---\n\na | b\n--- | ---\nx | y",
+            "| 3 | 4 |",
+            ("pipe", "contained", "no_block"),
+        ),
+        # Out of the table's list item or block quote, only before BookStack 26.09.3 (lazily).
+        (ITEM_TABLE, "| 3 | 4 |", ("pipe",)),
+        ("> | a | b |\n> |---|---|", "| 3 | 4 |", ("pipe",)),
+        # A quote marker out of the table's list item starts a new block quote, which ends
+        # the table: the row goes on with the quote's paragraph, in no version.
+        ("- > x | y\n  > --- | ---\n> q | r", "| 5 | 6 |", ()),
+        # Indented by four, a row is indented code from 26.12, with or without a blank line.
+        (TABLE, "    | 3 | 4 |", ("pipe", "contained")),
+        # From 26.12 an item with a pipe ends the table and goes on with the list.
+        (ITEM_TABLE_END, "  - b | c", ("no_block",)),
+    ],
+)
+@pytest.mark.parametrize("tables", ["pipe", "contained", "no_block"])
+def test_default_separator_follows_the_versions_table_rule(
+    text: str, content: str, joined: tuple[TableRows, ...], tables: TableRows
+) -> None:
+    separator = "\n" if tables in joined else "\n\n"
+    assert (
+        insert(text, content, "markdown", rules=MarkdownRules(tables)) == text + separator + content
+    )
+
+
+@pytest.mark.parametrize(("padded_one", "separator"), [(False, "\n\n"), (True, "\n")])
+def test_default_separator_for_an_item_numbered_01_follows_the_version(
+    padded_one: bool, separator: str
+) -> None:
+    # Before BookStack 26.12 "01." cannot interrupt the paragraph of the item: it would
+    # become text of "a".
+    rules = MarkdownRules(padded_one=padded_one)
+    assert insert("1. a", "   01. x", "markdown", rules=rules) == "1. a" + separator + "   01. x"
+
+
+def test_section_after_a_table_follows_the_versions_table_rule() -> None:
+    # From BookStack 26.12 "# B | C" is a heading; before, it is a row of the table.
+    text = "x | y\n--- | ---\na | b\n# B | C\n"
+    with pytest.raises(SectionNotFound):
+        insert(text, "Text", "markdown", position="section_end", section="B | C")
+    out = insert(
+        text,
+        "Text",
+        "markdown",
+        position="section_end",
+        section="B | C",
+        rules=MarkdownRules("no_block"),
+    )
+    assert out == text + "\nText\n"
 
 
 def test_default_separator_joins_the_list_of_a_section_in_a_list_item() -> None:

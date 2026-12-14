@@ -81,17 +81,36 @@ def author(admin_client: httpx2.Client) -> Credentials:
     return AUTHOR
 
 
+def _version(admin_client: httpx2.Client) -> tuple[int, int, int]:
+    return parse_version(api(admin_client, "GET", "/system").json()["version"])
+
+
 def _has_changelog(admin_client: httpx2.Client) -> bool:
-    version = api(admin_client, "GET", "/system").json()["version"]
-    return parse_version(version) >= (26, 9, 0)
+    return _version(admin_client) >= (26, 9, 0)
 
 
 def _revision_summary(tinker: Callable[[str], str], page_id: int) -> str:
+    """The note of the page's latest revision. BookStack 26.12 renamed the column `summary` to
+    `changelog` and moved update drafts out of `page_revisions`, dropping its `type`
+    (migrations 2026_11_26_093045_rename_summary_to_changelog and
+    2026_11_01_111505_split_page_drafts_from_revisions)."""
     output = tinker(
-        "echo \\BookStack\\Entities\\Models\\PageRevision::query()"
-        f'->where("page_id", {page_id})->where("type", "version")'
-        '->orderByDesc("id")->value("summary");'
+        "$has = fn ($column) => \\Illuminate\\Support\\Facades\\Schema::hasColumn("
+        '"page_revisions", $column);'
+        "$query = \\BookStack\\Entities\\Models\\PageRevision::query()"
+        f'->where("page_id", {page_id});'
+        'if ($has("type")) { $query->where("type", "version"); }'
+        'echo $query->orderByDesc("id")->value($has("changelog") ? "changelog" : "summary");'
     )
+    return output.strip().splitlines()[-1]
+
+
+def _system_editor(tinker: Callable[[str], str]) -> str:
+    """The instance's default editor: its "app-editor" setting, as BookStack reads it. From 26.12
+    a fresh install sets it to the new WYSIWYG editor
+    (migration 2026_11_03_122945_set_default_editor_for_new_instances); an upgraded one keeps
+    its setting."""
+    output = tinker("echo \\BookStack\\Entities\\Tools\\PageEditorType::getSystemDefault()->value;")
     return output.strip().splitlines()[-1]
 
 
@@ -207,13 +226,14 @@ async def test_markdown_without_editor_change_permission_is_noted(
     admin_client: httpx2.Client,
     sandbox_book: int,
     author: Credentials,
+    tinker: Callable[[str], str],
 ) -> None:
     async with _mcp(bookstack, author) as mcp:
         created = await _create(mcp, name="Author page", book_id=sandbox_book, markdown="# Hi")
     page = _read(admin_client, created["page_id"])
     # BookStack stores the markdown but keeps its default editor for this role.
     assert page["markdown"] == "# Hi"
-    assert created["editor"] == page["editor"] == "wysiwyg"
+    assert created["editor"] == page["editor"] == _system_editor(tinker)
     assert created["source_field"] == "markdown"
     [note] = created["notes"]
     assert "editor-change" in note

@@ -27,7 +27,14 @@ import re
 from typing import Literal
 
 from bookstack_mcp.editing.errors import InvalidArgument
-from bookstack_mcp.editing.outline import Heading, build_outline, continued_block, find_section
+from bookstack_mcp.editing.outline import (
+    OLDEST_RULES,
+    Heading,
+    MarkdownRules,
+    build_outline,
+    continued_block,
+    find_section,
+)
 from bookstack_mcp.editing.source import SourceField
 
 Position = Literal["end", "section_end", "after_heading"]
@@ -71,6 +78,7 @@ def insert(
     position: Position = "end",
     section: str | None = None,
     separator: str | None = None,
+    rules: MarkdownRules = OLDEST_RULES,
 ) -> str:
     """Return ``text`` with ``content`` inserted.
 
@@ -89,6 +97,7 @@ def insert(
     content (a line break when the content ends in an item of the list there), whatever the
     separator. On an HTML page, content
     with no HTML tag is treated as plain text and wrapped in escaped ``<p>`` paragraphs.
+    ``rules``: how the instance reads markdown (``outline.MarkdownRules``).
     Raises ``InvalidArgument``, ``SectionNotFound`` or ``SectionAmbiguous``.
     """
     if not content.strip():
@@ -121,7 +130,7 @@ def insert(
     if section is None:
         at = _back_over_space(text, 0, len(text))
     else:
-        outline = build_outline(text, field)
+        outline = build_outline(text, field, rules=rules)
         heading = find_section(outline, section)
         # Past the heading: its line, its setext underline, or its closing </hN>.
         heading_end = heading.offset + heading.heading_length
@@ -143,7 +152,11 @@ def insert(
             0,
         )
     before, after = text[:at], text[at:]
-    if join and before and continued_block(before, _indented("\n" + content, indent)[1:]):
+    if (
+        join
+        and before
+        and continued_block(before, _indented("\n" + content, indent)[1:], rules=rules)
+    ):
         separator = "\n"  # an item of the list, or rows of the table, the text ends with
     below = position == "after_heading" and bool(after.strip()) and not _STARTS_BLANK.match(after)
     if below:
@@ -153,7 +166,11 @@ def insert(
         tail = "\n\n" if field == "markdown" else separator
         after = _LINE_BREAK.sub("", after, count=1)
     inserted = _indented((separator if before else "") + content, indent)
-    if below and field == "markdown" and continued_block(before + inserted, after) == "list":
+    if (
+        below
+        and field == "markdown"
+        and continued_block(before + inserted, after, rules=rules) == "list"
+    ):
         tail = "\n"  # the list below goes on with the content's last item
     return before + inserted + tail + after
 

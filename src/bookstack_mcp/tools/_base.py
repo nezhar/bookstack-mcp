@@ -18,7 +18,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_type_hints
 
 from fastmcp.dependencies import Depends
 from fastmcp.exceptions import ToolError
@@ -49,8 +49,10 @@ __all__ = [
 
 logger = logging.getLogger("bookstack_mcp.tools")
 
-FEATURE_NAMES: frozenset[str] = frozenset(f.name for f in dataclasses.fields(Features))
-"""Valid values for `@tool(needs=...)`: the field names of `Features`."""
+FEATURE_NAMES: frozenset[str] = frozenset(
+    name for name, hint in get_type_hints(Features).items() if hint is bool
+)
+"""Valid values for `@tool(needs=...)`: the names of the yes-or-no fields of `Features`."""
 
 DEPS_KEY = "bookstack_mcp.deps"
 """Key of `Deps` in the server's lifespan context."""

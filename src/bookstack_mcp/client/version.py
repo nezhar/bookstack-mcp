@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from bookstack_mcp.editing.outline import MarkdownRules, TableRows
+
 Version = tuple[int, int, int]
 
 _VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
@@ -24,7 +26,7 @@ def parse_version(value: str) -> Version:
 
 @dataclass(frozen=True)
 class Features:
-    """API features available on a BookStack version."""
+    """API features and behaviour of a BookStack version."""
 
     changelog: bool
     """Page create/update accept ``changelog`` (26.09+)."""
@@ -38,10 +40,22 @@ class Features:
     """Image gallery data endpoints (25.11+)."""
     imports_api: bool
     """``/api/imports`` (25.07+)."""
+    unique_revision_numbers: bool
+    """Revision numbers are unique per page (26.12+). The upgrade to 26.12 renumbers a page's
+    duplicate numbers above its ``revision_count``, so the page's next save raises the count
+    past them, by more than one (``Page::incrementRevisionCount``)."""
+    markdown: MarkdownRules
+    """How BookStack reads markdown, by the league/commonmark version it bundles
+    (``editing.outline.MarkdownRules``). Tables: ``"pipe"`` up to 26.09.2 (2.10.4),
+    ``"contained"`` in 26.09.3 (2.10.7), ``"no_block"`` from 26.12 (2.10.11); "01." may
+    interrupt a paragraph from 26.12."""
 
     @classmethod
     def from_version(cls, version: str | Version) -> Features:
         v = parse_version(version) if isinstance(version, str) else version
+        tables: TableRows = (
+            "no_block" if v >= (26, 12, 0) else "contained" if v >= (26, 9, 3) else "pipe"
+        )
         return cls(
             changelog=v >= (26, 9, 0),
             scoped_search=v >= (26, 9, 0),
@@ -49,4 +63,6 @@ class Features:
             comments_api=v >= (25, 11, 0),
             image_data=v >= (25, 11, 0),
             imports_api=v >= (25, 7, 0),
+            unique_revision_numbers=v >= (26, 12, 0),
+            markdown=MarkdownRules(tables=tables, padded_one=v >= (26, 12, 0)),
         )

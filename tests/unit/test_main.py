@@ -144,7 +144,7 @@ def test_check_warns_about_old_versions(
 
     use_handler(monkeypatch, handler)
     assert run_main(["check"]) == 0
-    assert "26.05 and 26.09" in capsys.readouterr().err
+    assert "26.05, 26.09 and 26.12" in capsys.readouterr().err
 
 
 def test_check_fails_with_the_hint(
@@ -283,7 +283,7 @@ async def test_startup_warns_about_old_versions(caplog: pytest.LogCaptureFixture
         system = await cli.startup_system(settings(), client)
     assert system.version == "v25.12.1"
     [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
-    assert "26.05 and 26.09" in warning.getMessage()
+    assert "26.05, 26.09 and 26.12" in warning.getMessage()
 
 
 def scoped_handler(shelf_status: int = 200) -> Handler:
