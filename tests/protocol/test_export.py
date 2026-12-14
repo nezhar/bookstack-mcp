@@ -364,11 +364,37 @@ async def test_an_export_no_longer_kept_is_made_again(
     assert kept["content"] == FIRST[10:20]
 
 
+def many_pages(fake: FileFakeBookStack, total: int) -> list[httpx2.Request]:
+    """`total` pages in book 3, listed `count` at a time from `offset`; returns the requests."""
+    rows = [{"id": 100 + n, "book_id": 3, "updated_at": UPDATED} for n in range(total)]
+    asked: list[httpx2.Request] = []
+
+    def listed(request: httpx2.Request) -> dict[str, Any]:
+        asked.append(request)
+        start = int(request.url.params.get("offset", "0"))
+        count = int(request.url.params["count"])
+        return {"data": rows[start : start + count], "total": total}
+
+    fake.add("GET", "/api/pages", listed)
+    return asked
+
+
+async def test_an_export_of_a_book_with_more_pages_than_one_list_answer_holds_is_kept(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    asked = many_pages(library, 1200)
+    two_exports(library, "/books/3/export/markdown")
+    server = make_server(tools=[export], **FILES)
+    outs = await chunks(server, 0, 10, kind="book", id=3)
+    assert [out["content"] for out in outs] == [FIRST[:10], FIRST[10:20]]
+    assert [r.url.params.get("offset") for r in asked] == ["0", "500", "1000"] * 2
+
+
 @pytest.mark.parametrize(
     "unclear",
     [
-        # Too many pages to list in one answer.
-        lambda fake: fake.add("GET", "/api/pages", {"data": [], "total": 501}),
+        # More pages than ten list answers hold.
+        lambda fake: many_pages(fake, 5001),
         # A page without a change time.
         lambda fake: fake.add("GET", "/api/pages/20", page(20, updated_at=None)),
         lambda fake: fake.add("GET", "/api/books/3", {"id": 3, "name": "Manual", "slug": "m"}),
@@ -383,6 +409,17 @@ async def test_an_export_whose_state_is_unclear_is_not_kept(
     server = make_server(tools=[export], **FILES)
     outs = await chunks(server, 0, 10, kind="book", id=3)
     assert [out["content"] for out in outs] == [FIRST[:10], SECOND[10:20]]
+    assert "This export is not kept for later chunks" in outs[0]["notes"][1]
+
+
+@pytest.mark.parametrize("kind", ["chapter", "book"])
+async def test_an_export_that_fits_one_chunk_lists_nothing_more(
+    make_server: MakeServer, library: FileFakeBookStack, kind: str
+) -> None:
+    item_id = {"chapter": 5, "book": 3}[kind]
+    await call(make_server(tools=[export], **FILES), kind=kind, id=item_id)
+    paths = [r.url.path for r in library.requests]
+    assert paths == [f"/api/{kind}s/{item_id}", f"/api/{kind}s/{item_id}/export/markdown"]
 
 
 async def test_a_later_chunk_under_a_scope_comes_from_the_checked_export(
@@ -407,6 +444,27 @@ async def test_a_later_chunk_under_a_scope_comes_from_the_checked_export(
     [out] = await chunks(server, 20, kind="book", id=3, format="html")
     assert out["content"] == SECOND[20:30]
     assert "/api/pages/1" in [r.url.path for r in library.requests[before + 3 :]]
+
+
+async def test_a_page_leaving_a_chapter_while_its_markdown_is_made_is_not_served_again(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    # The markdown of a chapter is not checked; under a scope its pages are listed before the
+    # export all the same, so that one moved out of the chapter meanwhile, maybe out of the
+    # scope, changes the state the next chunk compares.
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5, raw_html=f"<p>{SECRET}</p>"))
+
+    def answer(request: httpx2.Request) -> bytes:
+        if len(exports(library)) == 1:
+            change_page(library, 20, book_id=9, chapter_id=0)
+            return f"{FIRST} {SECRET}".encode()
+        return SECOND.encode()
+
+    library.add_file("/api/chapters/5/export/markdown", answer)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    first, second = await chunks(server, 0, 10, kind="chapter", id=5)
+    assert (first["content"], second["content"]) == (FIRST[:10], SECOND[10:20])
+    assert second["notes"][0].startswith("This chunk comes from a new export")
 
 
 @pytest.mark.parametrize("fmt", ["markdown", "html"])
@@ -787,7 +845,7 @@ async def test_markdown_export_of_a_page_or_chapter_is_not_checked(
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     await call(server, kind="page", id=1)
     await call(server, kind="chapter", id=5)
-    # The chapter's pages are listed, to tell later whether its export changed, not read.
+    # The chapter's pages are listed, to tell later whether a kept export still fits, not read.
     assert [r.url.path for r in library.requests] == [
         "/api/pages/1",
         "/api/pages/1/export/markdown",
@@ -1207,9 +1265,8 @@ async def test_description_changed_during_the_export_throws_it_away(
     message = await error(server, kind="book", id=3, format="html")
 
     assert message.startswith("Export refused: pages in this book changed while BookStack made")
-    # Listed for the check, for the state a later chunk compares, and after the export.
     relisted = [r.url.params for r in library.requests if r.url.path == "/api/chapters"]
-    assert [p.get("filter[book_id]") for p in relisted] == ["3", "3", "3"]
+    assert [p.get("filter[book_id]") for p in relisted] == ["3", "3"]
 
 
 # -- slow exports ---------------------------------------------------------------------------
