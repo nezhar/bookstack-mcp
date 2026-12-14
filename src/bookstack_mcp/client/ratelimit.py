@@ -11,6 +11,7 @@ request waits for a token rather than failing.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -40,7 +41,10 @@ class Reservation:
     """Set once the request stops waiting in ``reserve``: its turn came, or it gave up."""
     wake: asyncio.Future[bool] | None = field(default=None, repr=False)
     """Set while the request sleeps until ``at``: done once it slept that long (``True``),
-    or once ``release`` moved it to another slot (``False``)."""
+    or once it is woken to sleep until another time (``False``)."""
+    early: bool = field(default=False, repr=False)
+    """``release`` moved the sleeping request to an earlier slot and left it asleep: the
+    request asleep ahead of it wakes it when it wakes itself (``_wake_next``)."""
 
 
 class TokenBucket:
@@ -123,14 +127,15 @@ class TokenBucket:
     def _given_back(self, now: float) -> Reservation | None:
         """The first slot given back and still to come that no request waits behind: a new
         request in it would go before those. (``release`` moves the waiting ones forward, so
-        only slots before one held outside ``reserve`` stay given back.)"""
+        only slots before one held outside ``reserve`` stay given back.) It looks from the
+        end of the queue, where a request that waits usually is."""
         found = None
-        for slot in self._open:
+        for slot in reversed(self._open):
             if slot.released:
-                if found is None and slot.at >= now:
+                if slot.at >= now:
                     found = slot
-            elif not slot.through.is_set():  # still waiting in `reserve`
-                found = None
+            elif not slot.through.is_set():  # still waiting in `reserve`, behind any before
+                break
         return found
 
     def _minute_ahead(self) -> float | None:
@@ -217,6 +222,7 @@ class TokenBucket:
         loop = asyncio.get_running_loop()
         seconds, until = slot.wait, slot.at
         while True:
+            slot.early = False
             wake = slot.wake = loop.create_future()
             alarm = asyncio.Task(self._alarm(seconds, wake), loop=loop, eager_start=True)
             try:
@@ -230,6 +236,7 @@ class TokenBucket:
             # a move, the time left is until the new slot's.
             seconds = slot.at - (until if slept else self._clock())
             if seconds < _NEGLIGIBLE_S:
+                self._wake_next(slot)
                 return True
             until = slot.at
 
@@ -243,6 +250,20 @@ class TokenBucket:
             return
         if not wake.done():
             wake.set_result(True)
+
+    def _wake_next(self, slot: Reservation) -> None:
+        """Wake the next request asleep behind ``slot``, now awake, if ``release`` moved it to
+        an earlier slot and left it asleep: it cannot go before this one, so it is woken in
+        time. Each of those sleeping behind it is woken in turn as the one ahead wakes."""
+        try:
+            index = self._open.index(slot)
+        except ValueError:  # a later slot was used, and took this one along
+            return
+        for later in itertools.islice(self._open, index + 1, None):
+            if later.wake is not None:
+                if later.early:
+                    _rouse(later)
+                return
 
     async def _wait_through(self, ahead: Reservation, deadline: float | None) -> bool:
         """Wait until the request in ``ahead`` stops waiting in ``reserve``, but not past
@@ -282,16 +303,24 @@ class TokenBucket:
         """Give back a slot no request went out in.
 
         Each request still waiting behind it moves one place forward in the queue, the first
-        into this slot's place; one still asleep until its slot takes that place's time too,
-        and wakes for it. (One already awake goes when the requests ahead of it and the
-        minute let it, whatever the time.) The given-back slot ends up behind them; at the
-        end of the queue it is removed, and the schedule goes back to before that place.
+        into this slot's place; one still asleep until its slot takes that place's time too.
+        (One already awake goes when the requests ahead of it and the minute let it, whatever
+        the time.) The given-back slot ends up behind them; at the end of the queue it is
+        removed, and the schedule goes back to before that place.
+
+        Of the sleeping requests moved to an earlier time, only the first is woken here, to
+        sleep until its new time; each of the others is woken by the one asleep ahead of it
+        when that one wakes (``_wake_next``), so a long queue costs no more sleeps. One moved
+        to a later time (into a slot the minute held back) is woken at once, as it may have to
+        give up. A release takes time in proportion to the requests waiting behind the slot,
+        some 0.3 microseconds each.
         """
         index = next((i for i, open_slot in enumerate(self._open) if open_slot is slot), None)
         if index is None or slot.released:
             return
         slot.released = True
         now = self._clock()
+        asleep_ahead = False
         for later in range(index + 1, len(self._open)):
             waiter = self._open[later]
             if waiter.released:
@@ -300,12 +329,19 @@ class TokenBucket:
                 break
             self._open[index], self._open[later] = waiter, slot
             slot.undo, waiter.undo = waiter.undo, slot.undo  # the schedule stays with places
-            if waiter.wake is not None and waiter.at != slot.at:
+            index = later
+            if waiter.wake is None:  # awake
+                continue
+            if waiter.at != slot.at:
                 slot.at, waiter.at = waiter.at, slot.at
                 waiter.wait = max(waiter.at, now) - waiter.asked
-                if not waiter.wake.done():
-                    waiter.wake.set_result(False)
-            index = later
+                if waiter.at > slot.at:
+                    _rouse(waiter)
+                else:
+                    waiter.early = True
+            if waiter.early and not asleep_ahead:
+                _rouse(waiter)
+            asleep_ahead = True
         while self._open and self._open[-1].released:  # undo the end of the schedule
             self._next, self._last = self._open.pop().undo
 
@@ -320,6 +356,12 @@ class TokenBucket:
             return None
         self.use(slot)
         return slot.wait
+
+
+def _rouse(slot: Reservation) -> None:
+    """Wake the request asleep in ``slot`` to sleep until its slot's time as it is now."""
+    if slot.wake is not None and not slot.wake.done():
+        slot.wake.set_result(False)
 
 
 def _past(at: float, deadline: float | None) -> bool:

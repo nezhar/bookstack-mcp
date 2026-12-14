@@ -720,6 +720,44 @@ def test_slots_freed_inside_the_queue_cost_no_time() -> None:
     assert next_went == pytest.approx(7)
 
 
+def test_slots_given_back_one_by_one_cost_few_sleeps() -> None:
+    # 1 request a second; 400 wait for their slots at 1 to 400 s, and the first 200 are
+    # cancelled one after the other, each in a loop pass of its own. Every cancel moves all
+    # the requests behind it one slot forward, but wakes only the first of them, to sleep
+    # until its new time; each of the others is woken by the one ahead of it as that one
+    # wakes. So the 200 left go at 1 to 200 s, with at most two sleeps per request (waking
+    # all of them on every cancel starts some 30,000).
+    async def main() -> tuple[list[float], int]:
+        loop = asyncio.get_running_loop()
+        sleeps = 0
+
+        async def sleep(seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+            await asyncio.sleep(seconds)
+
+        bucket = TokenBucket(60, burst=1, clock=loop.time, sleep=sleep)
+        went: list[float] = []
+
+        async def request() -> None:
+            await bucket.acquire()
+            went.append(loop.time())
+
+        await bucket.acquire()  # goes at 0 s
+        waiting = [asyncio.create_task(request()) for _ in range(400)]
+        await asyncio.sleep(0)
+        for task in waiting[:200]:
+            task.cancel()
+            await asyncio.sleep(0)
+        async with asyncio.timeout(1000):
+            await asyncio.gather(*waiting, return_exceptions=True)
+        return went, sleeps
+
+    went, sleeps = on_virtual_time(main)
+    assert went == pytest.approx([float(second) for second in range(1, 201)])
+    assert sleeps <= 2 * 400
+
+
 @pytest.mark.parametrize("moved_first", [False, True])
 async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancelled(
     moved_first: bool,
