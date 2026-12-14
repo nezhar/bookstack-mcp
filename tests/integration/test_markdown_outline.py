@@ -56,6 +56,7 @@ def rendered_headings(
         "x | y\n--- | ---\n```a | b\n# Hidden\n```\n# After",
         # Before 26.09.3 a line out of the table's list item is a row; from 26.09.3 it is not.
         "- x | y\n  --- | ---\n  a | b\nTitle\n---",
+        "- x | y\n  --- | ---\n<span>\n# Hidden",  # from 26.09.3 the tag opens an HTML block
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",

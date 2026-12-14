@@ -485,6 +485,14 @@ _TABLE_LINES = [
     # 26.09.3 it ends the item, and the table, so the underline makes it a heading.
     ("- x | y\n  --- | ---\nlazy\n---\n", [], ["lazy"], ["lazy"]),
     ("- x | y\n  --- | ---\n lazy | row\n---\n", [], ["lazy | row"], ["lazy | row"]),
+    # Out of the item a lone tag is no lazy row from 26.09.3: it opens an HTML block.
+    ("- x | y\n  --- | ---\n<span>\n# Hidden\n", ["Hidden"], [], []),
+    (
+        "# Intro\n\n- | a | b |\n  |---|---|\n<br>\n## Setup\ntext\n",
+        ["Intro", "Setup"],
+        ["Intro"],
+        ["Intro"],
+    ),
 ]
 
 

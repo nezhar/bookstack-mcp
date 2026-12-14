@@ -415,7 +415,8 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
         column = lists[depth - 1] if depth else 0
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
-        lazy = para is not None or table is not None
+        # An open table takes a lone tag lazily only where it would take any lazy line.
+        lazy = para is not None or (table is not None and (tables == "pipe" or indent >= table))
         tail = _LineTail(rest)
         kind = _block_start(
             rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
