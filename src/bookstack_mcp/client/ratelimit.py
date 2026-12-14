@@ -160,6 +160,7 @@ class TokenBucket:
         if slot is None:
             return None
         deadline = None if max_wait is None else self._clock() + max_wait
+        through = slot.through  # a slot given back and taken again gets a new one
         try:
             if slot.wait:
                 await self._sleep(slot.wait)
@@ -179,26 +180,32 @@ class TokenBucket:
             self.release(slot)
             raise
         finally:
-            slot.through.set()
+            through.set()
         return slot
 
     async def _wait_through(self, ahead: Reservation, deadline: float | None) -> bool:
         """Wait until the request in ``ahead`` stops waiting in ``reserve``, but not past
-        ``deadline``: ``False`` when it would not be through by then."""
+        ``deadline``: ``False`` when it would not be through by then.
+
+        It waits on that request's event as it is now: should the request give its slot up,
+        and a new one take it, before this resumes, the slot has a new event, which tells
+        about the new request instead.
+        """
+        through = ahead.through
         if deadline is None:
-            await ahead.through.wait()
+            await through.wait()
             return True
         left = deadline - self._clock()
         if left <= 0 or _past(ahead.at, deadline):  # this slot goes after that one's
             return False
-        through = asyncio.ensure_future(ahead.through.wait())
+        waiting = asyncio.ensure_future(through.wait())
         timer = asyncio.ensure_future(self._sleep(left))
         try:
-            await asyncio.wait((through, timer), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((waiting, timer), return_when=asyncio.FIRST_COMPLETED)
         finally:
-            through.cancel()
+            waiting.cancel()
             timer.cancel()
-        return ahead.through.is_set()
+        return through.is_set()
 
     def use(self, slot: Reservation) -> None:
         """The request goes out in ``slot`` now: the minute's record counts it from now (or

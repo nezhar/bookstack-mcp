@@ -828,6 +828,49 @@ def test_a_bounded_wait_gives_up_while_a_request_ahead_still_waits() -> None:
     assert next_went == pytest.approx(220)  # a minute after the late one went at 160 s
 
 
+@pytest.mark.parametrize("ticks", [0, 1, 2])
+def test_a_bounded_wait_queues_behind_a_new_request_in_a_freed_slot_ahead(ticks: int) -> None:
+    # 1 request a minute, and a stall to 250 s: request 1 goes, request 2 is held to 310 s,
+    # and a request with a long budget waits for request 2. Request 2 is cancelled, and a
+    # new request takes its slot before the waiting one resumes: the waiting one queues
+    # behind the new request and goes a minute after it, instead of giving up.
+    async def main() -> tuple[Any, dict[str, float]]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        went: dict[str, float] = {}
+
+        async def request(name: str) -> None:
+            await bucket.acquire()
+            went[name] = loop.time()
+
+        async def bounded() -> Any:
+            slot = await bucket.reserve(max_wait=1000)
+            if slot is not None:
+                bucket.use(slot)
+                went["bounded"] = loop.time()
+            return slot
+
+        await request("0")
+        first = asyncio.create_task(request("1"))  # its slot is at 60 s
+        second = asyncio.create_task(request("2"))  # 120 s
+        waiting = asyncio.create_task(bounded())  # 180 s
+        await asyncio.sleep(0)
+        stall(250)
+        await asyncio.sleep(5)
+        second.cancel()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        new = asyncio.create_task(request("new"))  # takes the slot at 310 s
+        slot = await waiting
+        await asyncio.gather(first, new)
+        await asyncio.gather(second, return_exceptions=True)
+        return slot, went
+
+    slot, went = on_virtual_time(main)
+    assert slot is not None
+    assert went == pytest.approx({"0": 0, "1": 250, "new": 310, "bounded": 370})
+
+
 @pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
 async def test_given_back_slots_never_break_the_limits(rpm: int, burst: int) -> None:
     # Requests arrive faster than the rate; a third of the waiting ones are cancelled at
