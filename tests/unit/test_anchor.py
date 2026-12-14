@@ -412,6 +412,24 @@ def test_with_a_scope_a_page_without_includes_uses_the_rendered_html() -> None:
     assert text.limit is None
 
 
+def test_rendered_html_is_parsed_without_the_stored_source_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What BookStack may show differently from a stored source only matters there, and
+    # tracking it made parsing rendered html 15 to 45 % slower.
+    def checked(*args: object) -> bool:
+        raise AssertionError("a stored-source check ran on rendered html")
+
+    monkeypatch.setattr(anchor_module._Builder, "_valid", checked)
+    monkeypatch.setattr(anchor_module._Builder, "_spoil", checked)
+    rendered = '<p id="bkmrk-a">Shown <b>text</b><!-- note --><button>x</button></p><br>'
+    page = {"name": "P", "raw_html": "<p>Text</p>", "html": rendered}
+    for scoped in (False, True):
+        text = anchor_text(page, scoped=scoped)
+        assert text.limit is None
+        assert find_anchor(text, "Shown text").element_id == "bkmrk-a"
+
+
 def test_with_a_scope_a_page_without_stored_html_has_only_its_title() -> None:
     text = anchor_text({"name": "Title", "html": f"<p id='bkmrk-a'>{SECRET}</p>"}, scoped=True)
     assert text.text == "Title\n"

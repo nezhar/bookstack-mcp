@@ -240,10 +240,16 @@ class Element:
 
 
 class _Builder(HTMLParser):
-    """Collects the text content of an HTML fragment and the span of each element with an id."""
+    """Collects the text content of an HTML fragment and the span of each element with an id.
 
-    def __init__(self) -> None:
+    With `stored`, for a page's stored source, it also tracks what the page view may show
+    differently (`Element.plain`) and where the first include tag is (`include_at`); for
+    rendered HTML it leaves that out, as nothing reads it there.
+    """
+
+    def __init__(self, *, stored: bool) -> None:
         super().__init__(convert_charrefs=True)
+        self._stored = stored
         self.parts: list[str] = []
         self.length = 0
         # [id, start, end, depth, before_include, plain]; ends and plain are set on close
@@ -271,7 +277,7 @@ class _Builder(HTMLParser):
         self.length += len(text)
 
     def _irregularity(self) -> None:
-        if self.include_at is None:
+        if self._stored and self.include_at is None:
             self.irregular = True
 
     def _spoil(self) -> None:
@@ -293,6 +299,10 @@ class _Builder(HTMLParser):
             self._links -= 1
         elif node.tag == "caption":
             self._captions -= 1
+        if not self._stored:
+            if node.index is not None:
+                self.elements[node.index][2] = self.length
+            return
         required = _REQUIRED.get(node.tag)
         plain = node.plain and by_end_tag and (required is None or bool(required & node.seen))
         if node.index is not None:
@@ -356,14 +366,16 @@ class _Builder(HTMLParser):
             self._pop_to(frozenset({"p"}), _BUTTON_SCOPE)
         if tag in _HEADINGS and self._stack and self._stack[-1].tag in _HEADINGS:
             self._pop()
-        # A <meta> may name a charset, which libxml2 2.9 reads the rest of the page in.
-        if len(self._stack) < depth or tag in _RAW_TEXT or tag == "meta":
-            self._irregularity()
         element_id = next((value for name, value in attrs if name == "id"), None)
-        valid = self._valid(tag, attrs, element_id)
-        if self._inert and element_id is not None:
-            self._names.add(element_id)
-        self._names.update(value for name, value in attrs if name == "name" and value)
+        valid = True
+        if self._stored:
+            # A <meta> may name a charset, which libxml2 2.9 reads the rest of the page in.
+            if len(self._stack) < depth or tag in _RAW_TEXT or tag == "meta":
+                self._irregularity()
+            valid = self._valid(tag, attrs, element_id)
+            if self._inert and element_id is not None:
+                self._names.add(element_id)
+            self._names.update(value for name, value in attrs if name == "name" and value)
         index = None
         if element_id is not None and not self._inert:
             index = len(self.elements)
@@ -407,8 +419,9 @@ class _Builder(HTMLParser):
 
     def _not_text(self) -> None:
         """A comment, declaration or processing instruction: parsers differ on odd ones."""
-        self._irregularity()
-        self._spoil()
+        if self._stored:
+            self._irregularity()
+            self._spoil()
 
     def handle_comment(self, data: str) -> None:
         self._not_text()
@@ -426,6 +439,13 @@ class _Builder(HTMLParser):
         if self._skip_newline and data.startswith("\n"):
             data = data[1:]
         self._skip_newline = False
+        if self._stored:
+            self._check_data(data)
+        if not self._inert:
+            self.add_text(data)
+
+    def _check_data(self, data: str) -> None:
+        """Look for the first include tag in text, and spoil the element holding odd text."""
         if self._inert:
             window = self._inert_tail + data
             if INCLUDE_MARK in window:
@@ -441,7 +461,6 @@ class _Builder(HTMLParser):
             or (self._stack[-1].tag in _NO_TEXT and not _HTML_SPACE.fullmatch(data))
         ):
             self._spoil()
-        self.add_text(data)
 
     def _include_found(self, at: int) -> None:
         """The first include tag, at text offset `at` (a template's, for one inside it)."""
@@ -481,7 +500,9 @@ class PageText:
 
     `limit` is set for a page read from its stored source. Anchors must then end there at the
     latest, in elements that close before the first include tag (`Element.before_include`) and
-    that BookStack shows as stored (`Element.plain`).
+    that BookStack shows as stored (`Element.plain`). `parse` works both out only with `stored`
+    (the default); for rendered HTML (`stored=False`) every element is plain and before any
+    include, and `first_include` is None.
     """
 
     text: str
@@ -491,8 +512,8 @@ class PageText:
     first_include: int | None = None
 
     @classmethod
-    def parse(cls, html: str, *, title: str = "") -> PageText:
-        builder = _Builder()
+    def parse(cls, html: str, *, title: str = "", stored: bool = True) -> PageText:
+        builder = _Builder(stored=stored)
         builder.elements.append([TITLE_ID, 0, len(title), 0, True, True])
         builder.add_text(title + "\n")
         content_start = builder.length
@@ -614,7 +635,7 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
             limit = stored.content_start if first is None else max(first, stored.content_start)
             return replace(stored, limit=limit)
     rendered = page.get("html")
-    return PageText.parse(rendered if isinstance(rendered, str) else "", title=title)
+    return PageText.parse(rendered if isinstance(rendered, str) else "", title=title, stored=False)
 
 
 def _has_include_tag(raw_html: str, markdown: object) -> bool:
