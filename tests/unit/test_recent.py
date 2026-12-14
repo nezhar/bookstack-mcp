@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from bookstack_mcp.tools._base import Recent
+
+from .virtual_time import on_virtual_time
 
 
 class Clock:
@@ -57,3 +61,36 @@ def test_a_dropped_value_is_gone() -> None:
     kept.drop("a")
     kept.drop("b")
     assert kept.get("a") is None
+
+
+def test_values_unused_too_long_are_forgotten_when_their_time_is_up() -> None:
+    async def main() -> list[tuple[float, list[str]]]:
+        loop = asyncio.get_running_loop()
+        kept: Recent[str, bytes] = Recent(size=2, seconds=10, clock=loop.time)
+        seen = []
+
+        def look() -> None:
+            seen.append((loop.time(), list(kept._values)))
+
+        kept.put("a", b"x" * 1000)
+        await asyncio.sleep(4)
+        kept.put("b", b"y")
+        await asyncio.sleep(2)
+        assert kept.get("a") == b"x" * 1000  # kept until 16 now
+        for moment in (9, 13, 15.5, 16.5):
+            loop.call_at(moment, look)
+        await asyncio.sleep(12)
+        return seen
+
+    assert on_virtual_time(main) == [(9, ["b", "a"]), (13, ["b", "a"]), (15.5, ["a"]), (16.5, [])]
+
+
+def test_dropping_the_last_value_leaves_no_timer() -> None:
+    async def main() -> None:
+        kept: Recent[str, int] = Recent(size=2, seconds=10, clock=asyncio.get_running_loop().time)
+        kept.put("a", 1)
+        assert kept._timer is not None
+        kept.drop("a")
+        assert kept._timer is None
+
+    on_virtual_time(main)

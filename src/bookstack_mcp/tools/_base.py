@@ -84,8 +84,11 @@ class PageLocks:
 class Recent[K, V]:
     """A few values kept for the next calls, each until it has gone unused for `seconds`.
 
-    Holds at most `size` values and forgets the one used longest ago to make room. `clock` is
-    `time.monotonic`; tests pass a fake one.
+    Holds at most `size` values and forgets the one used longest ago to make room. A value is
+    forgotten when its time is up, on a timer of the event loop it was last used on, so a large
+    one does not stay until the next call. `clock` is `time.monotonic`, the clock of asyncio's
+    timers; tests pass another one (the loop's own, or a fake one without a running loop, which
+    then forgets values at the next call only).
     """
 
     def __init__(
@@ -95,6 +98,8 @@ class Recent[K, V]:
         self._seconds = seconds
         self._clock = clock
         self._values: dict[K, tuple[float, V]] = {}
+        """When each value was last used, the one used longest ago first."""
+        self._timer: asyncio.TimerHandle | None = None
 
     def get(self, key: K) -> V | None:
         """The value kept under `key`, now kept for another `seconds`; None if there is none."""
@@ -103,6 +108,7 @@ class Recent[K, V]:
         if kept is None:
             return None
         self._values[key] = (self._clock(), kept[1])
+        self._schedule()
         return kept[1]
 
     def put(self, key: K, value: V) -> None:
@@ -111,9 +117,30 @@ class Recent[K, V]:
         self._values[key] = (self._clock(), value)
         while len(self._values) > self._size:
             del self._values[next(iter(self._values))]
+        self._schedule()
 
     def drop(self, key: K) -> None:
         self._values.pop(key, None)
+        self._schedule()
+
+    def _schedule(self) -> None:
+        """Set the timer for the value used longest ago, if any, on the running loop."""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if not self._values:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        used, _ = next(iter(self._values.values()))
+        self._timer = loop.call_later(used + self._seconds - self._clock(), self._expire)
+
+    def _expire(self) -> None:
+        self._timer = None
+        self._forget_unused()
+        self._schedule()
 
     def _forget_unused(self) -> None:
         now = self._clock()
