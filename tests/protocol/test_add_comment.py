@@ -168,6 +168,16 @@ async def test_quotes_that_cannot_anchor_are_refused(
     assert writes(bookstack) == []
 
 
+async def test_quotes_in_a_code_block_are_refused(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    html = PAGE_HTML + '<pre id="bkmrk-code"><code>make install</code></pre>'
+    bookstack.add("GET", "/api/pages/5", page(html=html, raw_html=html))
+    message = await error(server(make_server), page_id=5, text="x", quote="make install")
+    assert message.startswith("The quote is in a code block (<pre>)")
+    assert writes(bookstack) == []
+
+
 async def test_a_dropped_anchor_is_reported(
     make_server: MakeServer, bookstack: FakeBookStack
 ) -> None:

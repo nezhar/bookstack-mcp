@@ -208,13 +208,16 @@ _RAW_TEXT = frozenset(
 class _Open:
     """An open element while parsing."""
 
-    __slots__ = ("first", "index", "plain", "seen", "stage", "start", "tag", "valid")
+    __slots__ = ("first", "index", "plain", "pres", "seen", "stage", "start", "tag", "valid")
 
-    def __init__(self, tag: str, index: int | None, start: int, first: int, valid: bool) -> None:
+    def __init__(
+        self, tag: str, index: int | None, start: int, first: int, valid: bool, pres: int
+    ) -> None:
         self.tag = tag
         self.index = index  # in _Builder.elements, for an element with an id
         self.start = start  # text offset
         self.first = first  # the number of elements recorded before it
+        self.pres = pres  # the number of <pre> elements opened before it
         self.valid = valid  # allowed where it is, inside elements that are
         self.plain = valid  # ...and so far everything inside it is as well
         self.seen: set[str] = set()  # the tags of its children
@@ -228,7 +231,10 @@ class Element:
     `before_include` is false for an element that holds the page's first include tag or comes
     after it in the document, and for every element in a paragraph that holds it. `plain` is
     true for an element that BookStack shows as stored (see `_PHRASING`): allowed where it is,
-    holding only such elements, and closed by its own end tag.
+    holding only such elements, and closed by its own end tag. `code` is true for a `<pre>`, an
+    element inside one and an element holding one: once the page view has loaded, it replaces
+    every `<pre>` in the content with a code viewer (`highlight` in `resources/js/code`), which
+    removes the elements inside and changes the text of those around it.
     """
 
     id: str
@@ -237,6 +243,7 @@ class Element:
     depth: int
     before_include: bool = True
     plain: bool = True
+    code: bool = False
 
 
 class _Builder(HTMLParser):
@@ -252,7 +259,8 @@ class _Builder(HTMLParser):
         self._stored = stored
         self.parts: list[str] = []
         self.length = 0
-        # [id, start, end, depth, before_include, plain]; ends and plain are set on close
+        # [id, start, end, depth, before_include, plain, code]; end, plain and code (for an
+        # element holding a <pre>) are set on close
         self.elements: list[list[Any]] = []
         self._stack: list[_Open] = []
         # The stack positions of the open elements, by tag name, innermost last: finding the
@@ -260,6 +268,8 @@ class _Builder(HTMLParser):
         self._open: dict[str, list[int]] = {}
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
+        self._pres = 0  # <pre> elements opened so far, outside templates
+        self._in_pre = 0  # <pre> elements open now
         self.include_at: int | None = None  # text offset of the first include tag
         # Whether, before the first include tag, the parse had to repair the HTML or met
         # something parsers read differently, so that libxml2 may place the tag elsewhere.
@@ -293,8 +303,12 @@ class _Builder(HTMLParser):
         node = self._stack.pop()
         self._open[node.tag].pop()
         self._closed_early = min(self._closed_early, len(self._stack))
+        if node.index is not None and self._pres > node.pres:
+            self.elements[node.index][6] = True  # it holds a <pre>
         if node.tag == "template":
             self._inert -= 1
+        elif node.tag == "pre" and not self._inert:
+            self._in_pre -= 1
         elif node.tag == "a":
             self._links -= 1
         elif node.tag == "caption":
@@ -380,19 +394,23 @@ class _Builder(HTMLParser):
         if element_id is not None and not self._inert:
             index = len(self.elements)
             before = self.include_at is None
+            code = self._in_pre > 0 or tag == "pre"
             self.elements.append(
-                [element_id, self.length, self.length, len(self._stack), before, valid]
+                [element_id, self.length, self.length, len(self._stack), before, valid, code]
             )
         if tag in _VOID:
             if not valid:
                 self._spoil()
             return
         first = len(self.elements) if index is None else index
-        self._push(_Open(tag, index, self.length, first, valid))
+        self._push(_Open(tag, index, self.length, first, valid, self._pres))
         if tag == "template":
             if not self._inert:
                 self._inert_tail = ""
             self._inert += 1
+        elif tag == "pre" and not self._inert:
+            self._pres += 1
+            self._in_pre += 1
         elif tag == "a":
             self._links += 1
         elif tag == "caption":
@@ -514,7 +532,7 @@ class PageText:
     @classmethod
     def parse(cls, html: str, *, title: str = "", stored: bool = True) -> PageText:
         builder = _Builder(stored=stored)
-        builder.elements.append([TITLE_ID, 0, len(title), 0, True, True])
+        builder.elements.append([TITLE_ID, 0, len(title), 0, True, True, False])
         builder.add_text(title + "\n")
         content_start = builder.length
         # The HTML parser reads every CR LF and lone CR as LF before anything else.
@@ -689,7 +707,15 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
         )
     start, end = matches[0]
     containing = [e for e in page.elements if e.start <= start and end <= e.end]
-    around = [e for e in containing if page.anchorable(e)]
+    anchorable = [e for e in containing if page.anchorable(e)]
+    around = [e for e in anchorable if not e.code]
+    if anchorable and not around:
+        raise AnchorError(
+            "The quote is in a code block (<pre>), or in a part of the page that holds one: "
+            "BookStack's page view replaces code blocks with a code viewer once it has loaded, "
+            "so an anchor there would show as outdated. Quote a passage outside code blocks, "
+            "or leave out quote."
+        )
     if not around:
         if any(
             page.refers_to(e) and page.above_limit(e) and not page.shown_as_stored(e)

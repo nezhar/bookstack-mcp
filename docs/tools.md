@@ -87,7 +87,7 @@ Comments are visible to everyone who can see the page.
 | `page_id` | integer (≥ 1) | yes |  | The page's id. |
 | `text` | string (1-10000 chars) or null | no | `null` | The comment as plain text; each line becomes a paragraph. |
 | `reply_to` | integer (≥ 1) or null | no | `null` | Reply to the comment with this local_id (list_comments shows it), not its id. |
-| `quote` | string (1-1000 chars) or null | no | `null` | Anchor the comment to this passage: the page's text exactly as it reads (whitespace may differ), from within one paragraph, heading, list item or table cell, long enough to appear only once. |
+| `quote` | string (1-1000 chars) or null | no | `null` | Anchor the comment to this passage: the page's text exactly as it reads (whitespace may differ), from within one paragraph, heading, list item or table cell, not from a code block, long enough to appear only once. |
 | `archive_comment_id` | integer (≥ 1) or null | no | `null` | Instead of commenting: archive or unarchive the thread that starts with this comment (its id from list_comments). |
 | `archived` | boolean or null | no | `null` | With archive_comment_id: true archives the thread, false restores it. |
 

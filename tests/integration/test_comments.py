@@ -259,18 +259,24 @@ async def test_anchored_comment_is_stored_and_resolves(
 async def test_anchor_on_a_markdown_page(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
-    markdown = "# Retention\n\nKeep logs for **six  months**, then delete them.\n\n- one\n- two\n"
+    markdown = (
+        "# Retention\n\nKeep logs for **six  months**, then delete them.\n\n- one\n- two\n\n"
+        "```sh\nmake purge\n```\n"
+    )
     page_id = create_page(admin_client, sandbox_book, markdown=markdown)
     async with mcp_client(bookstack) as mcp:
         added = await call(
             mcp, "add_comment", page_id=page_id, text="Too long?", quote="six months, then"
         )
         title = await call(mcp, "add_comment", page_id=page_id, text="Name", quote="Comments")
+        code = await error(mcp, "add_comment", page_id=page_id, text="x", quote="make purge")
         listed = await call(mcp, "list_comments", page_id=page_id)
 
     ref = read_comment(admin_client, added["id"])["content_ref"]
     assert STORED_REF.match(ref), ref
     assert read_comment(admin_client, title["id"])["content_ref"].startswith("bkmrk-page-title:")
+    # BookStack renders the fenced block as a <pre>, which its page view replaces.
+    assert code.startswith("The quote is in a code block (<pre>)")
     threads = by_id(listed["comments"])
     assert (threads[added["id"]]["quote"], threads[added["id"]]["quote_status"]) == (
         "six months, then",
@@ -418,7 +424,6 @@ ORDINARY_QUOTES = {
     "Nested": "bkmrk-ol",
     "Cell old": "bkmrk-t",
     "Quoted": "bkmrk-q",
-    "print(1)": "bkmrk-pre",
     "Task": "bkmrk-tasks",
 }
 

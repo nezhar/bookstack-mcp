@@ -210,16 +210,6 @@ BROWSER_REFS = [
         "bkmrk-t:7386792389911320:7-14",
     ),
     (
-        '<pre id="bkmrk-code">\n\nline one\nline two</pre>',
-        "line two",
-        "bkmrk-code:7629841439716578:10-18",
-    ),
-    (
-        '<pre id="bkmrk-code"><code class="language-py">\nx = 1\ny = 2</code></pre>',
-        "y = 2",
-        "bkmrk-code:6534406992853026:7-12",
-    ),
-    (
         '<p id="bkmrk-p">before<div id="bkmrk-d">inside div</div>after</p><p id="bkmrk-q">tail</p>',
         "inside",
         "bkmrk-d:2768223633526256:0-6",
@@ -351,6 +341,61 @@ def test_shadowed_element_falls_back_to_its_anchorable_parent() -> None:
     anchor = find_anchor(page, "The text")
     assert anchor.element_id == "bkmrk-wrap"
     assert anchor.content_ref.endswith(":0-8")
+
+
+CODE_PAGE = (
+    '<p id="bkmrk-run">Run this:</p>'
+    '<pre id="bkmrk-make"><code class="language-sh">make install</code></pre>'
+    '<pre><code id="bkmrk-code">make check</code></pre>'
+    '<div id="bkmrk-box"><p>Then this:</p><pre>make clean</pre></div>'
+    '<div id="bkmrk-tip"><p id="bkmrk-tip-text">Tip: one target</p><pre>make all</pre></div>'
+)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("quote", ["make install", "make check", "Then this", "make clean"])
+def test_a_quote_in_or_around_a_code_block_is_refused(scoped: bool, quote: str) -> None:
+    # BookStack's page view replaces each <pre> with a code viewer once it has loaded: the
+    # elements inside are gone, and the text of those around it changes.
+    raw_html = CODE_PAGE + ("<p>{{@90}}</p>" if scoped else "")
+    page = anchor_text({"name": "P", "raw_html": raw_html, "html": CODE_PAGE}, scoped=scoped)
+    with pytest.raises(AnchorError, match=r"code block \(<pre>\)"):
+        find_anchor(page, quote)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_quote_beside_a_code_block_is_anchored(scoped: bool) -> None:
+    raw_html = CODE_PAGE + ("<p>{{@90}}</p>" if scoped else "")
+    page = anchor_text({"name": "P", "raw_html": raw_html, "html": CODE_PAGE}, scoped=scoped)
+    assert find_anchor(page, "Run this").element_id == "bkmrk-run"
+    assert find_anchor(page, "one target").element_id == "bkmrk-tip-text"
+
+
+def test_a_code_block_in_a_template_does_not_count() -> None:
+    page = PageText.parse('<div id="bkmrk-tpl">Not code<template><pre>make</pre></template></div>')
+    assert find_anchor(page, "Not code").element_id == "bkmrk-tpl"  # a template is not shown
+
+
+@pytest.mark.parametrize(
+    ("html", "ref", "quote"),
+    [
+        # Refs the page view made (as for test_find_anchor_matches_the_page_view) before
+        # its code viewer replaced the <pre>.
+        (
+            '<pre id="bkmrk-code">\n\nline one\nline two</pre>',
+            "bkmrk-code:7629841439716578:10-18",
+            "line two",
+        ),
+        (
+            '<pre id="bkmrk-code"><code class="language-py">\nx = 1\ny = 2</code></pre>',
+            "bkmrk-code:6534406992853026:7-12",
+            "y = 2",
+        ),
+    ],
+)
+def test_an_anchor_in_a_code_block_still_resolves(html: str, ref: str, quote: str) -> None:
+    resolved = resolve(PageText.parse(html, title="Page"), ref)
+    assert (resolved.status, resolved.quote) == ("resolved", quote)
 
 
 def test_refs_longer_than_bookstack_stores_are_refused() -> None:
@@ -643,7 +688,6 @@ def test_ordinary_content_above_an_include_is_anchored_on_its_stored_source() ->
         ("Nested", "bkmrk-ol"),
         ("Cell old", "bkmrk-t"),
         ("Quoted", "bkmrk-q"),
-        ("print(1)", "bkmrk-pre"),
         ("Task", "bkmrk-tasks"),
         ("In a div", "bkmrk-d"),
         ("An  image", "bkmrk-void"),
