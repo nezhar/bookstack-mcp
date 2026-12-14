@@ -456,15 +456,18 @@ async def test_text_that_joins_into_an_include_is_refused(
     assert SECRET not in message
 
 
+@pytest.mark.parametrize("between", ["</", "</b></"], ids=["lone", "beside-an-end-tag"])
 async def test_markup_libxml2_drops_in_a_page_saved_elsewhere_is_refused(
     bookstack: BookStackInstance,
     admin_client: httpx2.Client,
     books: Books,
     tinker: Callable[[str], str],
+    between: str,
 ) -> None:
-    # As libxml2 2.9 saves it: one comment. libxml2 2.13 ends the comment at "<!--->" and
-    # drops the "</", which no name follows, so the text after it reads "{{@<id>}}".
-    stored = f"<p>Intro</p><p><!--->{{</{{@{books.outside_page}}}}}--></p>"
+    # As libxml2 2.9 saves it: one comment. libxml2 2.13 ends the comment at "<!--->", leaves
+    # the end tag out of the text and drops the "</", which no name follows, so the text after
+    # it reads "{{@<id>}}".
+    stored = f"<p>Intro</p><p><!--->{{{between}{{@{books.outside_page}}}}}--></p>"
     host = create(admin_client, "/pages", book_id=books.inside, name="Moved", html="<p>x</p>")
     output = tinker(
         'echo "rows=" . \\Illuminate\\Support\\Facades\\DB::table("entity_page_data")'

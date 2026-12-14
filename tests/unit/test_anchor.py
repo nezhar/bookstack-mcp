@@ -557,6 +557,9 @@ def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() 
         ('<p id="bkmrk-a">Own text</p><p>{{</@90}}</p>', None),
         ('<p id="bkmrk-a">Own text</p><p><!--->{{</@90}}--></p>', None),
         ('<p id="bkmrk-a">Own text</p><p><!--->{<?{@90}}--></p>', None),
+        # A real end tag beside a lone `</` or `<?` stays markup.
+        ('<p id="bkmrk-a">Own text</p><p><!--->{</b></{@90}}--></p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>{<?{</b>@90}}</p>', None),
     ],
 )
 def test_include_tags_are_found_in_the_whole_stored_source(

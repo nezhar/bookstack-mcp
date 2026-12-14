@@ -16,8 +16,9 @@ that decode to nothing lies between them; libxml2 also drops malformed reference
 them, without waiting for a `>` (`{</{@5}}` reads `{{@5}}`). A page may hold an include when its
 content, as stored or with character references decoded (invalid ones removed, dropped
 characters removed), each of those again with every reference-like `&...;` removed, valid or
-not, and each of all those again with every `</` and `<?` removed (and those that removing them
-brings together, until none is left), has
+not, and each of all those again without the `</` and `<?` that no name follows (and those that
+removing them brings together, until none is left; an end tag such as `</b>` stays, as markup),
+has
 
 - `{{`, or
 - a `{` right before markup (`{<`) and, anywhere after it, a `{` right after markup (`>{`), or
@@ -108,26 +109,52 @@ def _tag_may_form(text: str) -> bool:
 
 
 def _without_vanishing_markup(text: str) -> str:
-    """`text` without every `</` and `<?`, which libxml2 up to 2.13 drops when no name follows
-    them, and without those that removing them brings together: `<</?/` reads as nothing."""
+    """`text` without the `</` and `<?` that libxml2 up to 2.13 drops, those no name follows
+    (`{</</{@5}}` reads `{{@5}}`), and without those that removing them brings together, until
+    none is left (`<</?{` reads `{`, where libxml2 keeps `<?{`, which only refuses more). One
+    that starts a name stays (`{</b></{@5}}` reads `{</b>{@5}}`): that is markup, or text."""
     if "</" not in text and "<?" not in text:
         return text
     return _MARKUP_RUN.sub(_reduce_run, text)
 
 
-# Runs of the characters `</` and `<?` are made of: only within one can removing a pair bring
-# another together.
-_MARKUP_RUN = re.compile(r"[</?]{2,}")
+# Runs of the characters `</` and `<?` are made of, and the character after the run: only within
+# one can removing a pair bring another together, and only its last pair can have a name after
+# it.
+_MARKUP_RUN = re.compile(r"[</?]{2,}(?=(.?))", re.DOTALL)
 
 
 def _reduce_run(run: re.Match[str]) -> str:
+    characters = run.group()
     kept: list[str] = []
-    for character in run.group():
+    for index, character in enumerate(characters):
         if character != "<" and kept and kept[-1] == "<":
-            kept.pop()
-        else:
-            kept.append(character)
+            after = characters[index + 1] if index + 1 < len(characters) else run.group(1)
+            if not _starts_name(character, after):
+                kept.pop()
+                continue
+        kept.append(character)
     return "".join(kept)
+
+
+def _starts_name(marker: str, character: str) -> bool:
+    """Whether libxml2 2.9 to 2.13 reads a name from `character` on, after `<` and `marker`.
+
+    An end tag's name (`htmlParseHTMLName`) starts with an ASCII letter, `_`, `:` or `.`; a
+    processing instruction's (`htmlParseName`) with an ASCII letter, `_`, `:` or a letter from
+    U+00C0 on, taken here as any character from there: a `<?` libxml2 drops then stays, before
+    a character libxml2 keeps (another reading has the ones it drops removed), which keeps the
+    braces apart either way, or reads as markup up to a `>`, which only refuses more.
+    """
+    if not character:
+        return False
+    if marker == "/":
+        return character in _END_TAG_NAME_START
+    return character in _NAME_START or character >= "\u00c0"
+
+
+_NAME_START = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_:"
+_END_TAG_NAME_START = _NAME_START + "."
 
 
 def readings(content: str) -> set[str]:

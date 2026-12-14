@@ -39,6 +39,8 @@ MAX_SIZE = 1_000_000  # characters
         (may_hold_include_tag, "&#"),
         (may_hold_include, "</"),
         (may_hold_include_tag, "<</?"),
+        (may_hold_include, "{</b></"),
+        (may_hold_include_tag, "{<?</i>"),
     ],
 )
 def test_time_grows_with_the_content(check: Callable[[str], object], unit: str) -> None:
