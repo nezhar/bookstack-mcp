@@ -105,6 +105,15 @@ def _revision_summary(tinker: Callable[[str], str], page_id: int) -> str:
     return output.strip().splitlines()[-1]
 
 
+def _system_editor(tinker: Callable[[str], str]) -> str:
+    """The instance's default editor: its "app-editor" setting, as BookStack reads it. From 26.12
+    a fresh install sets it to the new WYSIWYG editor
+    (migration 2026_11_03_122945_set_default_editor_for_new_instances); an upgraded one keeps
+    its setting."""
+    output = tinker("echo \\BookStack\\Entities\\Tools\\PageEditorType::getSystemDefault()->value;")
+    return output.strip().splitlines()[-1]
+
+
 async def _create(mcp: Client, **args: Any) -> dict[str, Any]:
     result = await mcp.call_tool("create_page", args)
     content: dict[str, Any] = result.structured_content
@@ -217,16 +226,14 @@ async def test_markdown_without_editor_change_permission_is_noted(
     admin_client: httpx2.Client,
     sandbox_book: int,
     author: Credentials,
+    tinker: Callable[[str], str],
 ) -> None:
     async with _mcp(bookstack, author) as mcp:
         created = await _create(mcp, name="Author page", book_id=sandbox_book, markdown="# Hi")
     page = _read(admin_client, created["page_id"])
-    # BookStack stores the markdown but keeps its default editor for this role. From 26.12 a
-    # fresh install defaults to the new WYSIWYG editor
-    # (migration 2026_11_03_122945_set_default_editor_for_new_instances).
-    default_editor = "wysiwyg2024" if _version(admin_client) >= (26, 12, 0) else "wysiwyg"
+    # BookStack stores the markdown but keeps its default editor for this role.
     assert page["markdown"] == "# Hi"
-    assert created["editor"] == page["editor"] == default_editor
+    assert created["editor"] == page["editor"] == _system_editor(tinker)
     assert created["source_field"] == "markdown"
     [note] = created["notes"]
     assert "editor-change" in note
