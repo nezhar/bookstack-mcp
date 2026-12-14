@@ -410,6 +410,19 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
         ("- a", "Text", "- a\n\nText"),
         ("```\n- a", "- b", "```\n- a\n\n- b"),  # inside an open fence
         ("- a\n<!-- x", "- b", "- a\n<!-- x\n\n- b"),  # inside an open comment
+        # Any line with a pipe would go on with the table: only rows join it.
+        (TABLE, "## Filters | Pipes\n\nText.", TABLE + "\n\n## Filters | Pipes\n\nText."),
+        (TABLE, "- Pipe it: `ls | wc -l`", TABLE + "\n\n- Pipe it: `ls | wc -l`"),
+        (TABLE, "> Tip: `a | b` works too.", TABLE + "\n\n> Tip: `a | b` works too."),
+        (TABLE, "Run `ls | wc -l` to count.", TABLE + "\n\nRun `ls | wc -l` to count."),
+        (TABLE, "3 | 4", TABLE + "\n\n3 | 4"),
+        (TABLE, "| 3 | 4 |\nText", TABLE + "\n\n| 3 | 4 |\nText"),
+        (TABLE, "| 3 | 4 |\n\n| 5 | 6 |", TABLE + "\n\n| 3 | 4 |\n\n| 5 | 6 |"),
+        (
+            "- a\n  | x | y |\n  |---|---|",
+            "  - b | c",
+            "- a\n  | x | y |\n  |---|---|\n\n  - b | c",
+        ),
     ],
 )
 def test_default_separator_joins_the_list_or_table_the_page_ends_with(

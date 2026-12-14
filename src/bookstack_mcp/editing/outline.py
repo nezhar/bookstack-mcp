@@ -239,22 +239,31 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
 
     ``"list"``: its first line starts a list item, either in a list open at the end of
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
-    number) or nested in the last open item. ``"table"``: its first line, holding a pipe,
-    is a row of the table that ends ``text``, and no line of it is a delimiter row (which
-    would start a table of its own). ``None`` otherwise. A blank line in between instead
-    would make the list loose (its items become paragraphs) or end the table.
+    number) or nested in the last open item. ``"table"``: it is rows of the table that ends
+    ``text``: each of its lines starts with a pipe, goes on with that table and is no
+    delimiter row (which would start a table of its own). Any line holding a pipe would go
+    on with the table, whatever block it starts ("## A | B" becomes a row), so other content
+    is not joined to it. ``None`` otherwise. A blank line in between instead would make the
+    list loose (its items become paragraphs) or end the table.
     """
     lines = [raw.rstrip("\r\n") for raw in _LINE.findall(following)]
-    line = lines[0] if lines else ""
-    if "|" not in line and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
-        return None  # neither a row nor an item: skip reading the text
+    while lines and not lines[-1].strip(" \t"):
+        lines.pop()
+    if not lines:
+        return None
+    line = lines[0]
+    rows = all(row.lstrip(" \t").startswith("|") and not _table_columns(row) for row in lines)
+    if not rows and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
+        return None  # neither rows nor an item: skip reading the text
     end = _scan_markdown(text)[1]
     if end.raw:
         return None
+    if rows:
+        return "table" if end.table is not None and all(_row(r, end) for r in lines) else None
     indent = _indent(line)
-    depth = 0
-    while depth < len(end.items) and indent >= end.items[depth][0]:
-        depth += 1
+    if end.table is not None and "|" in line and indent >= end.table:
+        return None  # the table would take the item as a row
+    depth = _open_items(end, indent)
     column = end.items[depth - 1][0] if depth else 0
     rest = _dedent(line, column)
     para = end.paragraph
@@ -264,8 +273,6 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
     )
-    if end.table is not None and "|" in line and (indent >= end.table or kind is None):
-        return None if any(_table_columns(row) for row in lines) else "table"
     item = _MD_LIST_ITEM.match(rest) if kind == "list" else None
     if item is None or not end.items:
         return None
@@ -273,6 +280,23 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
     if depth < len(end.items) and end.items[depth][1] != item.group(0)[-1]:
         return None
     return "list"
+
+
+def _open_items(end: _MarkdownEnd, indent: int) -> int:
+    """How many of the list items open at the end a line indented by ``indent`` continues."""
+    depth = 0
+    while depth < len(end.items) and indent >= end.items[depth][0]:
+        depth += 1
+    return depth
+
+
+def _row(line: str, end: _MarkdownEnd) -> bool:
+    """Whether ``line``, starting with a pipe, goes on with the table open at the end: in
+    the table's container, or lazily, out of it, unless it is indented code there."""
+    assert end.table is not None  # noqa: S101 - only asked with a table open
+    indent = _indent(line)
+    depth = _open_items(end, indent)
+    return indent >= end.table or indent - (end.items[depth - 1][0] if depth else 0) < 4
 
 
 def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
