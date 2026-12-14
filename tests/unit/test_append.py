@@ -445,17 +445,34 @@ WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 
         (ITEM_TABLE, "    | 3 | 4 |", ITEM_TABLE + "\n    | 3 | 4 |"),
         (WIDE_ITEM_TABLE, "   | 3 | 4 |", WIDE_ITEM_TABLE + "\n   | 3 | 4 |"),
         (WIDE_ITEM_TABLE, "    | 3 | 4 |", WIDE_ITEM_TABLE + "\n\n    | 3 | 4 |"),
-        # BookStack 26.05 only makes a table of a header paragraph holding a pipe.
-        ("| a |\n|---|", "| 5 |", "| a |\n|---|\n| 5 |"),
-        ("a | b\nhead\n|---|", "| 5 |", "a | b\nhead\n|---|\n| 5 |"),
-        ("head\n|---|", "| 5 |", "head\n|---|\n\n| 5 |"),
-        ("- head\n  |---|", "  | 5 |", "- head\n  |---|\n\n  | 5 |"),
     ],
 )
 def test_default_separator_joins_the_list_or_table_the_page_ends_with(
     text: str, content: str, expected: str
 ) -> None:
     assert insert(text, content, "markdown") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "before_26_09", "from_26_09"),
+    [
+        # Before BookStack 26.09 only a paragraph holding a pipe gives a table its header,
+        # which may have fewer cells than the delimiter row; from 26.09 the header has as
+        # many cells as the delimiter row, pipe or not.
+        ("| a |\n|---|", "| 5 |", True, True),
+        ("a | b\nhead\n|---|", "| 5 |", True, True),
+        ("head\n|---|", "| 5 |", False, True),
+        ("- head\n  |---|", "  | 5 |", False, True),
+        ("a | b\n|---|---|---|", "| 5 |", True, False),
+    ],
+)
+def test_default_separator_joins_a_table_by_the_versions_header_rule(
+    text: str, content: str, before_26_09: bool, from_26_09: bool
+) -> None:
+    for matched_header, joined in ((False, before_26_09), (True, from_26_09)):
+        separator = "\n" if joined else "\n\n"
+        rules = MarkdownRules(matched_header=matched_header)
+        assert insert(text, content, "markdown", rules=rules) == text + separator + content
 
 
 ITEM_TABLE_END = "- a\n  | x | y |\n  |---|---|"

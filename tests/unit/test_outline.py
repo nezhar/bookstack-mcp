@@ -1,5 +1,6 @@
 import pytest
 
+from bookstack_mcp.client import Features, parse_version
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import (
     Heading,
@@ -805,6 +806,31 @@ def test_an_item_with_one_character_has_its_content_one_column_past_the_marker(
 ) -> None:
     outline = build_outline(text, "markdown")
     assert [(h.level, h.text, h.list_items) for h in outline] == headings
+
+
+@pytest.mark.parametrize(
+    ("text", "before_26_09", "from_26_09"),
+    [
+        # Before BookStack 26.09 (league/commonmark 2.10.2) a table's header may have fewer
+        # cells than its delimiter row, but its paragraph must hold a pipe; from 26.09 the
+        # header has as many cells as the delimiter row, pipe or not.
+        ("Item | Cost\n---|---|---\nTea | 2\n---\n", [], ["Item | Cost ---|---|--- Tea | 2"]),
+        ("text\n|---|\n===\n", ["text |---|"], []),
+        ("a | b\nhead\n|---|\n===\n", [], []),
+        ("a | b\n|---|\nrow\n===\n", ["a | b |---| row"], ["a | b |---| row"]),
+        ("[x]: /u\na|b\n-|-|-\n===\n", [], ["a|b -|-|-"]),
+        # A pipe in a link reference definition before the header does not count.
+        ('[x]: /u "a|b"\nc\n-|-|-\n===\n', ["c -|-|-"], ["c -|-|-"]),
+        ("- a\n  b|c\n  -|-|-\n  ===\n", [], ["a b|c -|-|-"]),
+    ],
+)
+@pytest.mark.parametrize("version", ["26.05", "26.05.5", "26.09", "26.12"])
+def test_table_header_follows_the_versions_rule(
+    text: str, before_26_09: list[str], from_26_09: list[str], version: str
+) -> None:
+    rules = Features.from_version(version).markdown
+    headings = from_26_09 if parse_version(version) >= (26, 9, 0) else before_26_09
+    assert [h.text for h in build_outline(text, "markdown", rules=rules)] == headings
 
 
 def test_a_fence_in_a_list_item_closes_on_a_tab_that_stays_within_three_columns() -> None:

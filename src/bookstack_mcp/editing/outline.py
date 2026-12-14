@@ -123,6 +123,10 @@ class MarkdownRules:
     """Whether an ordered list item numbered 1 with leading zeros ("01.", "001)") may
     interrupt a paragraph, as "1." may (from league/commonmark 2.10.9, BookStack 26.12).
     Before, only a literal "1" may."""
+    matched_header: bool = False
+    """Whether a table's header row has as many cells as its delimiter row, as GFM has it
+    (from 2.10.2, BookStack 26.09). Before, it may have fewer, but the header paragraph
+    must hold a pipe."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -393,13 +397,21 @@ class _Paragraph:
     lines: list[str] = field(default_factory=list)
     offset: int = 0
     references: _References = field(default_factory=_References)
+    last_pipe: int = -1  # the index of the last line holding a pipe
 
     def add(self, line: str, offset: int) -> None:
         """Add ``line``, which starts at ``offset`` in the text."""
         if self.references.defined == len(self.lines):
             self.offset = offset  # the content starts here, unless this line is a definition
+        if "|" in line:
+            self.last_pipe = len(self.lines)
         self.lines.append(line.strip(" \t"))
         self.references.read(line.lstrip(" \t"))
+
+    @property
+    def has_pipe(self) -> bool:
+        """Whether a line after the definitions holds a pipe."""
+        return self.last_pipe >= self.references.defined
 
     @property
     def has_content(self) -> bool:
@@ -443,16 +455,13 @@ class _MarkdownEnd:
     bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
     open paragraph's container column, whether it is quoted and whether it has content past
     the link reference definitions it starts with. ``table``: an open table's
-    container column. ``table_pipe``: whether that table's header paragraph holds a pipe:
-    league/commonmark 2.10.1 (BookStack 26.05) only makes a table of one that does, 2.10.4
-    (26.09) of any. ``table_quoted``: the table sits in a block quote, so a line without
+    container column. ``table_quoted``: the table sits in a block quote, so a line without
     quote markers is out of its container. ``raw``: a fenced code or raw HTML block is open.
     """
 
     items: tuple[tuple[int, str], ...]
     paragraph: tuple[int, bool, bool] | None
     table: int | None
-    table_pipe: bool
     table_quoted: bool
     raw: bool
 
@@ -465,9 +474,8 @@ def continued_block(
     ``"list"``: its first line starts a list item, either in a list open at the end of
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
     number) or nested in the last open item. ``"table"``: it is rows of the table that ends
-    ``text``: each of its lines starts with a pipe, goes on with that table (``rules``)
-    and is no delimiter row (which would start a table of its own), and the table is one in
-    every BookStack version (its header paragraph holds a pipe). Before BookStack 26.12, any
+    ``text`` (``rules``): each of its lines starts with a pipe, goes on with that table
+    and is no delimiter row (which would start a table of its own). Before BookStack 26.12, any
     line holding a pipe in the table's container goes on with the table, whatever block it
     starts ("## A | B" becomes a row), so other content is not joined to it there. ``None``
     otherwise. A blank line in between instead would make the list loose (its items become
@@ -487,7 +495,7 @@ def continued_block(
     if end.raw:
         return None
     if rows:
-        table = end.table is not None and end.table_pipe
+        table = end.table is not None
         return "table" if table and all(_row(row, end, tables) for row in lines) else None
     indent = _indent(line)
     depth = _open_items(end, indent)
@@ -569,7 +577,6 @@ def _scan_markdown(
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
     table: int | None = None  # container column of an open table
     table_quotes = 0  # how many block quotes hold it: the quote markers before its rows
-    table_pipe = False  # whether its header paragraph holds a pipe
     para: _Paragraph | None = None
     offset = 0
     for raw in _LINE.findall(text):
@@ -655,8 +662,7 @@ def _scan_markdown(
                 para = None
                 continue
             columns = _table_columns(rest)
-            if content and columns and columns == _table_cells(para.lines[-1]):
-                table_pipe = any("|" in header for header in para.content())
+            if content and columns and _table_header(para, columns, rules):
                 table, table_quotes, para = column, 0, None
                 continue
             if kind is None:
@@ -715,10 +721,9 @@ def _scan_markdown(
                 and above is not None
                 and (above.column, above.quotes) == (column, marks)
                 and above.has_content
-                and columns == _table_cells(above.lines[-1])
+                and _table_header(above, columns, rules)
             ):
                 # A delimiter row in the same block quotes makes a table of the paragraph.
-                table_pipe = any("|" in header for header in above.content())
                 table, table_quotes = column, marks
                 continue
             if (
@@ -754,7 +759,6 @@ def _scan_markdown(
         items=tuple(zip(lists, kinds, strict=True)),
         paragraph=None if para is None else (para.column, para.quoted, para.has_content),
         table=table,
-        table_pipe=table_pipe,
         table_quoted=table is not None and table_quotes > 0,
         raw=fence is not None or html is not None,
     )
@@ -853,6 +857,15 @@ def _table_columns(line: str) -> int:
     row = row.removeprefix("|").removesuffix("|")
     cells = row.split("|")
     return len(cells) if all(_MD_TABLE_DELIMITER_CELL.fullmatch(c) for c in cells) else 0
+
+
+def _table_header(para: _Paragraph, columns: int, rules: MarkdownRules) -> bool:
+    """Whether ``para``, which has content, gives its last line as the header of a table
+    whose delimiter row declares ``columns`` (``MarkdownRules.matched_header``)."""
+    cells = _table_cells(para.lines[-1])
+    if rules.matched_header:
+        return cells == columns
+    return cells <= columns and para.has_pipe
 
 
 def _table_cells(line: str) -> int:
