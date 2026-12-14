@@ -46,7 +46,11 @@ class FakeTime:
 
 
 class GatedTime(FakeTime):
-    """A clock whose sleeps block until the test opens the gate, so that waiters overlap."""
+    """A clock whose sleeps block until the test opens the gate, so that waiters overlap.
+
+    A sleep the gate stays shut on fails after 10 s, so that a request that never ends (one
+    that took its cancel back) fails its test, rather than hanging it or its teardown.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -54,7 +58,8 @@ class GatedTime(FakeTime):
 
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
-        await self.gate.wait()
+        async with asyncio.timeout(10):
+            await self.gate.wait()
 
 
 class JumpyTime(FakeTime):
@@ -511,6 +516,13 @@ async def test_upload_503_is_not_retried() -> None:
 # Rate limiter.
 
 
+async def ended(*cancelled: asyncio.Future[Any]) -> None:
+    """Wait until the cancelled requests end; fail should one take its cancel back and sleep
+    on, as on a gate not yet open."""
+    _, pending = await asyncio.wait(cancelled, timeout=2)
+    assert not pending, f"{len(pending)} cancelled request(s) did not end"
+
+
 async def test_bucket_allows_burst_of_10_then_one_every_0_4_s() -> None:
     fake = FakeTime()
     bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
@@ -645,7 +657,7 @@ async def test_cancelled_waiters_give_their_slots_back() -> None:
     await asyncio.sleep(0)  # all 25 wait for their slots
     for waiter in waiters:
         waiter.cancel()
-    await asyncio.gather(*waiters, return_exceptions=True)
+    await ended(*waiters)
     gated.gate.set()
     # As if they had never queued: the next request waits one interval, not 26.
     assert await bucket.acquire() == pytest.approx(0.4)
@@ -658,7 +670,7 @@ async def test_a_slot_freed_inside_the_queue_moves_the_requests_behind_it_forwar
     first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
     await asyncio.sleep(0)  # slots in 1, 2 and 3 s
     second.cancel()
-    await asyncio.gather(second, return_exceptions=True)
+    await ended(second)
     late = asyncio.create_task(bucket.acquire())
     await asyncio.sleep(0)
     gated.gate.set()
@@ -684,7 +696,7 @@ async def test_a_request_behind_a_freed_slot_goes_before_a_new_one() -> None:
     first, second, third = (asyncio.create_task(request(n)) for n in ("1st", "2nd", "3rd"))
     await asyncio.sleep(0)  # slots in 1, 2 and 3 s
     second.cancel()
-    await asyncio.gather(second, return_exceptions=True)
+    await ended(second)
     late = asyncio.create_task(request("late"))
     await asyncio.sleep(0)
     gated.gate.set()  # all wake at once
@@ -772,10 +784,9 @@ async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancell
     await asyncio.sleep(0)  # slots in 1, 2 and 3 s
     first.cancel()
     if moved_first:
-        await asyncio.gather(first, return_exceptions=True)
+        await ended(first)
     third.cancel()
-    async with asyncio.timeout(5):  # a third that takes back the cancel would sleep for good
-        await asyncio.gather(first, third, return_exceptions=True)
+    await ended(first, third)
     assert first.cancelled()
     assert third.cancelled()
     gated.gate.set()
@@ -805,8 +816,7 @@ async def test_a_request_cancelled_before_its_slot_moves_forward_is_still_cancel
     for _ in range(3):
         await asyncio.sleep(0)
     gated.gate.set()
-    async with asyncio.timeout(5):
-        await asyncio.gather(ahead, request, return_exceptions=True)
+    await ended(ahead, request)
     assert ahead.cancelled()
     assert request.cancelled()
     assert await bucket.acquire() == pytest.approx(1.0)  # both slots were given back
@@ -840,6 +850,7 @@ async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
         call = asyncio.gather(*(client.get_json("/books") for _ in range(30)))
         await asyncio.sleep(0)  # all 30 wait for their slots
         call.cancel()
+        await ended(call)
         with pytest.raises(asyncio.CancelledError):
             await call
         gated.gate.set()
