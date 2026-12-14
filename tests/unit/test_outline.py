@@ -1,7 +1,13 @@
 import pytest
 
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
-from bookstack_mcp.editing.outline import Heading, build_outline, continued_block, find_section
+from bookstack_mcp.editing.outline import (
+    Heading,
+    _block_start,
+    build_outline,
+    continued_block,
+    find_section,
+)
 
 from .growth import assert_linear
 
@@ -571,3 +577,38 @@ def test_blank_text_continues_nothing(following: str) -> None:
 )
 def test_tab_after_a_list_marker(text: str, headings: list[str]) -> None:
     assert [h.text for h in build_outline(text, "markdown")] == headings
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        # Three or more of one mark, with only spaces and tabs between and around them.
+        ("---", "break"),
+        ("***", "break"),
+        ("___", "break"),
+        ("- - -", "break"),
+        ("_ _ _", "break"),
+        ("-\t-\t-", "break"),
+        ("--- \t", "break"),
+        ("-------", "break"),
+        ("   ***", "break"),
+        ("    ***", "code"),  # four spaces make indented code
+        ("\t---", "code"),
+        # Two marks are not enough, and the marks may not be mixed.
+        ("- -", "list"),
+        ("* *", "list"),
+        ("--", None),
+        ("**", None),
+        ("_ _", None),
+        ("-*-", None),
+        ("- * -", "list"),
+        ("_*_", None),
+        ("---x", None),
+        ("--- x", None),
+    ],
+)
+def test_thematic_break(line: str, kind: str | None) -> None:
+    assert _block_start(line, interrupts=False, paragraph=False, lazy=False) == kind
+    # The same, read from an offset as for an item nested on the line.
+    nested = _block_start("- " + line, interrupts=False, paragraph=False, lazy=False, at=2)
+    assert nested == kind
