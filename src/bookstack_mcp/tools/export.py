@@ -380,8 +380,10 @@ class _Kept:
     """A text export kept for the calls that read its later chunks, and the state it shows."""
 
     text: bytes
-    """The export, UTF-8 encoded and so at most `MAX_TEXT_BYTES`: as a `str`, mostly ASCII text
-    with one emoji in it takes four bytes a character."""
+    """The export, UTF-8 encoded, and kept only up to `MAX_TEXT_BYTES` that way: BookStack's
+    answer is at most that long, but decoded from another charset, or with a replacement
+    character (three bytes) for each byte that does not decode, it can grow. As a `str`,
+    mostly ASCII text with one emoji in it would take four bytes a character."""
     state: _State
 
 
@@ -412,9 +414,10 @@ async def _keep(
     check, or by `export` itself) gives its rows; others are read now. Under a scope the pages
     always come from before the export, so a page that left the item meanwhile changes the
     state on the next call. False when the export is not kept: the item or a row has no change
-    time, or a list is longer than `STATE_MAX_REQUESTS` answers.
+    time, a list is longer than `STATE_MAX_REQUESTS` answers, or the text is too long.
     """
-    if not item.updated:
+    encoded = text.encode()
+    if not item.updated or len(encoded) > MAX_TEXT_BYTES:
         return False
     rows: set[tuple[str, ...]] = set()
     for listed_kind, filters in _contents(kind, item_id):
@@ -423,7 +426,7 @@ async def _keep(
         if listed.rows is None:
             return False
         rows |= listed.rows
-    deps.exports.put(key, _Kept(text.encode(), (item.updated, frozenset(rows))))
+    deps.exports.put(key, _Kept(encoded, (item.updated, frozenset(rows))))
     return True
 
 
@@ -494,9 +497,9 @@ def _changed_note(kind: ExportKind) -> str:
 
 def _not_kept_note(kind: ExportKind) -> str:
     return (
-        "This export is not kept for later chunks: BookStack's lists do not show whether this "
-        f"{kind} changes. Each later chunk comes from a new export, which may not fit with this "
-        f"one if the {kind} changes meanwhile."
+        "This export is not kept for later chunks: it is too long, or BookStack's lists do not "
+        f"show whether this {kind} changes. Each later chunk comes from a new export, which may "
+        f"not fit with this one if the {kind} changes meanwhile."
     )
 
 

@@ -424,6 +424,19 @@ async def test_an_export_whose_state_is_unclear_is_not_kept(
     assert "This export is not kept for later chunks" in outs[0]["notes"][1]
 
 
+async def test_an_export_longer_than_the_limit_once_encoded_is_not_kept(
+    make_server: MakeServer, library: FileFakeBookStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bytes that do not decode as UTF-8 become replacement characters, three bytes each.
+    monkeypatch.setattr(export_module, "MAX_TEXT_BYTES", 100)
+    library.add_file("/api/pages/1/export/markdown", b"\xff" * 60)
+    server = make_server(tools=[export], **FILES)
+    outs = await chunks(server, 0, 10, kind="page", id=1)
+    assert [out["content"] for out in outs] == ["\ufffd" * 10] * 2
+    assert outs[0]["notes"][1].startswith("This export is not kept for later chunks")
+    assert len(exports(library)) == 2
+
+
 @pytest.mark.parametrize("kind", ["chapter", "book"])
 async def test_an_export_that_fits_one_chunk_lists_nothing_more(
     make_server: MakeServer, library: FileFakeBookStack, kind: str
