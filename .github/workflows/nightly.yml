@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   bookstack:
-    name: BookStack ${{ matrix.bookstack-image-tag }}
+    name: Nightly BookStack ${{ matrix.bookstack-image-tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
