@@ -774,9 +774,9 @@ def test_slots_given_back_one_by_one_cost_few_sleeps() -> None:
 async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancelled(
     moved_first: bool,
 ) -> None:
-    # The first request is cancelled, so the second and third move forward and wake; the
-    # third is cancelled too, before or after that move. It must end cancelled, and the
-    # second must go in the first one's slot.
+    # The first request is cancelled, so the second and third move forward (the second is
+    # woken for it); the third is cancelled too, before or after that move. It must end
+    # cancelled, and the second must go in the first one's slot.
     gated = GatedTime()
     bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
     assert await bucket.acquire() == 0

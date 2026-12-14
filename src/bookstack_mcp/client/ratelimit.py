@@ -211,11 +211,12 @@ class TokenBucket:
 
     async def _nap(self, slot: Reservation, deadline: float | None) -> bool:
         """Sleep until the slot comes. Should ``release`` move the request to another slot
-        meanwhile, it wakes the request through ``slot.wake``, and the request then sleeps
-        until that slot's time instead; ``False`` when that is past ``deadline``.
+        meanwhile, the request is woken through ``slot.wake`` (by ``release``, or by the
+        request asleep ahead of it), and then sleeps until that slot's time instead; ``False``
+        when that is past ``deadline``.
 
         The sleep runs in a task of its own, raced against ``slot.wake`` (as in
-        ``_wait_through``), so ``release`` never touches the request's task: a cancel of the
+        ``_wait_through``), so waking the request never touches its task: a cancel of the
         request reaches it as in any other wait. That task starts at once, so the sleep starts
         in the same step as it would in this task.
         """
@@ -241,7 +242,7 @@ class TokenBucket:
             until = slot.at
 
     async def _alarm(self, seconds: float, wake: asyncio.Future[bool]) -> None:
-        """Sleep ``seconds``, then set ``wake`` unless ``release`` already did."""
+        """Sleep ``seconds``, then set ``wake``, unless the request was woken meanwhile."""
         try:
             await self._sleep(seconds)
         except Exception as error:  # the request fails with it, as it would sleeping itself
