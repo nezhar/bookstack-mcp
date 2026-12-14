@@ -13,12 +13,13 @@ visibility filters, in this order (a later filter wins):
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
-the lifespan context and `CurrentDeps()` injects.
+the lifespan context and `CurrentDeps()` injects, as a snapshot for each call.
 
 When BookStack did not tell its version at startup, the server runs with the oldest supported
 one and, given `late_system`, asks again in the background without holding up the handshake.
-An answer replaces the assumed version in `Deps` and in the `VersionGate`, and clients that
-made the handshake get `notifications/tools/list_changed` when that changes their tools.
+An answer replaces the assumed version in `Deps` and in the `VersionGate` (calls already
+running keep the version they started with), and clients that made the handshake get
+`notifications/tools/list_changed` when that changes their tools.
 """
 
 from __future__ import annotations
