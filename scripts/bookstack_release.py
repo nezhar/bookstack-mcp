@@ -28,8 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "nightly.yml"
 MATRIX_KEY = "bookstack-image-tag"
 HUB_URL = (
-    "https://hub.docker.com/v2/repositories/linuxserver/bookstack/tags?page_size=50&name=version-v"
+    "https://hub.docker.com/v2/repositories/linuxserver/bookstack/tags"
+    "?page_size=50&name=version-v&ordering=last_updated"
 )
+"""The 50 tags containing `version-v` that were pushed last: a new release is among them."""
 HUB_TIMEOUT_S = 30.0
 
 _RELEASE_TAG = re.compile(r"version-v(\d{2})\.(\d{2})(?:\.(\d+))?")
@@ -104,9 +106,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workflow", type=Path, default=WORKFLOW, help="the nightly workflow")
     parser.add_argument("--github-output", type=Path, help="append tag= and tested= here")
     args = parser.parse_args(argv)
-    tested = matrix_tags(args.workflow.read_text(encoding="utf-8"))
+    try:
+        tested = matrix_tags(args.workflow.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return _fail(f"cannot read the tested versions from {args.workflow}: {error}")
     newest = max(tested, key=lambda tag: release_version(tag) or (0, 0, 0))
-    tag = newer_tag(tested, hub_tags(fetch()))
+    try:
+        published = hub_tags(fetch())
+    except (OSError, ValueError) as error:  # URLError, HTTPError and timeouts are OSErrors
+        return _fail(f"cannot read the BookStack tags on Docker Hub ({HUB_URL}): {error}")
+    tag = newer_tag(tested, published)
     print(
         f"newest tested: {newest}; newer on Docker Hub: {tag or 'none'}",
         file=sys.stderr,
@@ -117,6 +126,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         with args.github_output.open("a", encoding="utf-8") as output:
             output.write(f"tag={tag or ''}\ntested={newest}\n")
     return 0
+
+
+def _fail(message: str) -> int:
+    print("error: " + " ".join(message.split()), file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
