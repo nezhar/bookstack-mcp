@@ -250,11 +250,12 @@ whether the re-read page holds the change (verified); it never contains the page
 Export a page, chapter or book as markdown, plain text, HTML or PDF, as BookStack does.
 
 Text comes in chunks: when truncated is true, call again with offset=next_offset; those
-calls read the same export, kept 10 minutes after the last of them while nothing in it
-changes, and a note says when a chunk comes from a new one. Prefer markdown; HTML exports
-embed every image and style and get large. A PDF is attached as an embedded resource
-(application/pdf) up to the server's size limit; a larger one fails with a link to export
-it in BookStack. Exports need the "Export content" role permission.
+calls read the same export, kept 10 minutes after the last of them while the item, its
+pages and its chapters stay as they were (changes elsewhere, such as to an included page
+or an image file, go unnoticed); a note says when a chunk comes from a new one. Prefer
+markdown; HTML exports embed every image and style and get large. A PDF is attached as an
+embedded resource (application/pdf) up to the server's size limit; a larger one fails with
+a link to export it in BookStack. Exports need the "Export content" role permission.
 While the server is limited to some books, an HTML, plain-text or PDF export, or a book's
 markdown, is refused when a page in it may contain a page include ({{@...}}), and an HTML
 or PDF export when it shows an image of a page outside those books; a page's or chapter's

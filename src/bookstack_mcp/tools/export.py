@@ -45,7 +45,11 @@ compares. The kept text passed the check when it was made; the item is read and 
 the scope on every call, a page moved out of the item changes the list, and each page outside
 the item that an image in a kept HTML export belongs to is read again and must still be in the
 scope, so a kept export shows nothing that has since left the scope. Otherwise the call makes
-and checks a new export, and says so in a note.
+and checks a new export, and says so in a note. A kept export can still be older than what it
+shows from elsewhere, which those lists do not track: the pages it includes (only where no scope
+is set, as a scope refuses includes), an image file replaced in the gallery under the same path
+(`ImageService::replaceExistingFromUpload`), and settings such as the custom HTML head content
+(`exports/parts/custom-head`).
 """
 
 from __future__ import annotations
@@ -198,11 +202,12 @@ async def export(
     """Export a page, chapter or book as markdown, plain text, HTML or PDF, as BookStack does.
 
     Text comes in chunks: when truncated is true, call again with offset=next_offset; those
-    calls read the same export, kept 10 minutes after the last of them while nothing in it
-    changes, and a note says when a chunk comes from a new one. Prefer markdown; HTML exports
-    embed every image and style and get large. A PDF is attached as an embedded resource
-    (application/pdf) up to the server's size limit; a larger one fails with a link to export
-    it in BookStack. Exports need the "Export content" role permission.
+    calls read the same export, kept 10 minutes after the last of them while the item, its
+    pages and its chapters stay as they were (changes elsewhere, such as to an included page
+    or an image file, go unnoticed); a note says when a chunk comes from a new one. Prefer
+    markdown; HTML exports embed every image and style and get large. A PDF is attached as an
+    embedded resource (application/pdf) up to the server's size limit; a larger one fails with
+    a link to export it in BookStack. Exports need the "Export content" role permission.
     While the server is limited to some books, an HTML, plain-text or PDF export, or a book's
     markdown, is refused when a page in it may contain a page include ({{@...}}), and an HTML
     or PDF export when it shows an image of a page outside those books; a page's or chapter's
