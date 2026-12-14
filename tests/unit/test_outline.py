@@ -528,3 +528,17 @@ def test_heading_text_with_the_separator_matches_exactly() -> None:
     outline = build_outline("# a > b\n## c\n", "markdown")
     assert find_section(outline, "a > b") is outline[0]
     assert find_section(outline, "a > b > c") is outline[1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["- {}x\n", "- {}x -\n", "* {}x\n", "- {}* * *\n"],
+)
+def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: str) -> None:
+    def page(markers: int) -> str:
+        return line.format("- " * markers)
+
+    assert build_outline(page(1000), "markdown") == []
+    # Asking whether each nested item's line is a thematic break once took time in
+    # proportion to the rest of the line: about 14 s for 20,000 markers.
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)

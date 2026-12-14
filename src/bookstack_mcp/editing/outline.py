@@ -25,7 +25,7 @@
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from bookstack_mcp.editing._text import plain_text
@@ -37,7 +37,6 @@ _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 _MD_ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 # A setext underline turns the paragraph above it into a level 1 (=) or 2 (-) heading.
 _MD_SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
-_MD_THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|(\d{1,9})[.)])(?=[ \t]|$)")
 _MD_QUOTE = re.compile(r" {0,3}> ?")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
@@ -218,6 +217,23 @@ class _Paragraph:
     quoted: bool = False
 
 
+@dataclass(slots=True)
+class _LineTail:
+    """The end of one source line, shared by the parts of it that nested list items leave:
+    for each thematic break mark, how long a run of that mark, spaces and tabs ends the
+    line. Each run is found once, so that asking for every nested item whether the rest of
+    the line is a thematic break takes time in proportion to the line, not to its square.
+    """
+
+    line: str
+    runs: dict[str, int] = field(default_factory=dict)
+
+    def run(self, mark: str) -> int:
+        if mark not in self.runs:
+            self.runs[mark] = len(self.line) - len(self.line.rstrip(f"{mark} \t"))
+        return self.runs[mark]
+
+
 @dataclass(frozen=True, slots=True)
 class _MarkdownEnd:
     """What is still open at the end of markdown text.
@@ -364,7 +380,10 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
         lazy = para is not None or table is not None
-        kind = _block_start(rest, interrupts=here_para, paragraph=para is not None, lazy=lazy)
+        tail = _LineTail(line)
+        kind = _block_start(
+            rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
+        )
         if table is not None:
             # A table row holds a pipe; a line starting no block is a row too (lazily).
             if ("|" in line and indent >= table) or kind is None:
@@ -413,7 +432,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
             kinds.append(item.group(0)[-1])
             item_ends.append([None])
             empty_item = not rest.strip(" \t")
-            kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
+            kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False, tail=tail)
         if kind == "fence":
             fence_match = _MD_FENCE.match(rest)
             assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
@@ -432,7 +451,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
         elif kind == "quote":
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
-                quoted, interrupts=False, paragraph=False, lazy=False
+                quoted, interrupts=False, paragraph=False, lazy=False, tail=tail
             ) in (None, "list", "quote"):
                 para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
         elif kind is None and rest.strip(" \t"):
@@ -450,13 +469,20 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
     )
 
 
-def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) -> str | None:
+def _block_start(
+    line: str,
+    *,
+    interrupts: bool,
+    paragraph: bool,
+    lazy: bool,
+    tail: _LineTail | None = None,
+) -> str | None:
     """What block ``line`` (relative to its container) starts, or ``None`` for text.
 
     ``interrupts``: a paragraph is open in the same container, so only some list items may
     start. ``paragraph``: a paragraph is open, so indented code may not start. ``lazy``: a
     paragraph or a table is open and would take the line, so a lone tag (HTML block kind 7)
-    may not start.
+    may not start. ``tail``: the source line that ``line`` is the end of, if it is one.
     """
     if _indent(line) >= 4:
         return None if paragraph else "code"
@@ -466,7 +492,7 @@ def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) ->
         return "atx"
     if _MD_QUOTE.match(line):
         return "quote"
-    if _MD_THEMATIC_BREAK.match(line):
+    if _thematic_break(line, tail):
         return "break"
     if item := _MD_LIST_ITEM.match(line):
         empty = not line[item.end() :].strip(" \t")
@@ -475,6 +501,23 @@ def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) ->
     if _html_block_start(line, lone_tag=not lazy) is not None:
         return "html"
     return None
+
+
+def _thematic_break(line: str, tail: _LineTail | None = None) -> bool:
+    """Whether ``line``, indented by less than four columns, is a thematic break: three or
+    more of one of ``-``, ``*`` and ``_``, with nothing but spaces and tabs around them.
+
+    ``tail``: the source line that ``line`` is the end of (``line`` may start with more
+    spaces), whose closing run of the mark tells whether all of ``line`` is made of it.
+    """
+    lead = 0
+    while line[lead : lead + 1] == " ":
+        lead += 1
+    mark = line[lead : lead + 1]
+    if mark not in ("-", "*", "_"):
+        return False
+    run = (tail or _LineTail(line)).run(mark)
+    return run >= len(line) - lead and line.count(mark, lead) >= 3
 
 
 def _html_block_start(line: str, *, lone_tag: bool = True) -> tuple[re.Pattern[str] | None] | None:

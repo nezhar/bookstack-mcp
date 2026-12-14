@@ -481,3 +481,17 @@ def test_unknown_section_message_is_a_sentence(text: str, message: str) -> None:
     with pytest.raises(SectionNotFound) as err:
         insert(text, "x", "markdown", position="section_end", section="Nope")
     assert str(err.value) == message
+
+
+@pytest.mark.parametrize("line", ["- {}x\n", "- {}x -\n", "- {}* * *\n"])
+def test_appending_an_item_after_a_line_of_many_list_markers_takes_linear_time(
+    line: str,
+) -> None:
+    from .growth import assert_linear
+
+    def page(markers: int) -> str:
+        return line.format("- " * markers)
+
+    text = page(1000)
+    assert insert(text, "- c", "markdown") == text[:-1] + "\n- c\n"  # the outer list goes on
+    assert_linear(page, lambda text: insert(text, "- c", "markdown"), size=1000, max_size=200_000)
