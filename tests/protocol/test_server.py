@@ -158,6 +158,9 @@ async def test_tool_result_with_output_model(make_server: MakeServer) -> None:
 def test_tool_decorator_rejects_bad_declarations() -> None:
     with pytest.raises(ValueError, match="unknown features"):
         tool(Toolset.CORE, needs={"time_travel"})
+    # A field of `Features` that is not yes or no is no feature a tool can need.
+    with pytest.raises(ValueError, match="unknown features"):
+        tool(Toolset.CORE, needs={"markdown"})
 
     async def undocumented() -> None:
         pass
