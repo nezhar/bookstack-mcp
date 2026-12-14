@@ -96,9 +96,9 @@ async def rename_page(
   - Annotations follow: `readOnlyHint = not write`, `destructiveHint = destructive`,
     `idempotentHint = idempotent or not write`, `openWorldHint = open_world` (only for
     tools reaching beyond BookStack).
-  - `needs` lists `Features` field names (`client/version.py`); on an instance without them
-    the tool is hidden and listed in one log line, at startup or when BookStack reports its
-    version only after startup.
+  - `needs` lists names of the yes-or-no `Features` fields (`client/version.py`); on an
+    instance without them the tool is hidden and listed in one log line, at startup or when
+    BookStack reports its version only after startup.
   - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
     narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
     outside the scope); it is hidden while a scope is set.
