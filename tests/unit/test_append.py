@@ -278,6 +278,8 @@ def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
         ),
         ("- Install\n  ---\n", "Install", "- Install\n  ---\n\n  New instructions.\n"),
         ("-\t## Install\n", "Install", "-\t## Install\n\n    New instructions.\n"),
+        ("-  x\n  ## Install\n", "Install", "-  x\n  ## Install\n\n  New instructions.\n"),
+        ("-\tx\n  ## Install\n", "Install", "-\tx\n  ## Install\n\n  New instructions.\n"),
         ("- a\n- ## Install\n", "Install", "- a\n- ## Install\n\n  New instructions.\n"),
     ],
 )

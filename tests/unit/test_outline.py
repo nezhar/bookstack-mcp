@@ -720,6 +720,29 @@ def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit:
     assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
 
 
+@pytest.mark.parametrize(
+    ("text", "headings"),
+    [
+        # league/commonmark takes an item with at most one character after its marker and
+        # gap for blank: its content starts one column past the marker, not past the gap.
+        ("-  x\n  # H\n", [(1, "H", ((2, None),))]),
+        ("-\tx\n  # H\n", [(1, "H", ((2, None),))]),
+        ("- \tx\n  # H\n", [(1, "H", ((2, None),))]),
+        ("1.  x\n   # H\n", [(1, "H", ((3, None),))]),
+        ("-\tt\n  ===\n", [(1, "t", ((2, None),))]),
+        # With more than one character, including a space after it, the gap counts.
+        ("-  xy\n  # H\n", [(1, "H", ())]),
+        ("-  x \n  # H\n", [(1, "H", ())]),
+        ("-\txy\n  # H\n", [(1, "H", ())]),
+    ],
+)
+def test_an_item_with_one_character_has_its_content_one_column_past_the_marker(
+    text: str, headings: list[tuple[int, str, tuple[tuple[int, int | None], ...]]]
+) -> None:
+    outline = build_outline(text, "markdown")
+    assert [(h.level, h.text, h.list_items) for h in outline] == headings
+
+
 def test_a_fence_in_a_list_item_closes_on_a_tab_that_stays_within_three_columns() -> None:
     text = "- a\n  ```\n  \t```\n  # After\n"
     assert [h.text for h in build_outline(text, "markdown")] == ["After"]

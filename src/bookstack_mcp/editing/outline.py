@@ -510,7 +510,13 @@ def _scan_markdown(
             assert item is not None  # noqa: S101 - kind "list" means it matched
             start = column + item.end() - at
             gap = _indent(rest, start, at=item.end())
-            skip = 1 if gap > 4 or tail.blank_from(item.end()) else gap
+            # The content starts one column past the marker when the gap is wider than four,
+            # or when at most one character follows it: league/commonmark takes an item for
+            # blank when nothing comes after the character past the gap ("-  x" has its
+            # content at column 2, "-  xy" at 3).
+            past = _SPACES.match(rest, item.end())
+            assert past is not None  # noqa: S101 - the pattern matches the empty string
+            skip = 1 if gap > 4 or len(rest) - past.end() <= 1 else gap
             column = start + skip
             cut, at = _skip_columns(rest, item.end(), skip, start)
             if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
