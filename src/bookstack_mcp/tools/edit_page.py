@@ -111,6 +111,7 @@ async def edit_page(
         page_id,
         compute,
         changelog=changelog or f"Edited via bookstack-mcp: {len(edits)} change(s)",
+        changelog_given=changelog is not None,
         dry_run=dry_run,
         expected_updated_at=expected_updated_at,
         allow_shrink=allow_shrink,

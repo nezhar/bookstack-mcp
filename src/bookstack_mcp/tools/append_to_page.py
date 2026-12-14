@@ -88,13 +88,13 @@ async def append_to_page(
         Field(description="The page's updated_at from your read; a changed page is refused."),
     ] = None,
     changelog: Annotated[
-        str,
+        str | None,
         Field(
             description=f'Revision note (BookStack 26.09+). Default "{DEFAULT_CHANGELOG}".',
             min_length=1,
             max_length=180,
         ),
-    ] = DEFAULT_CHANGELOG,
+    ] = None,
     deps: Deps = CurrentDeps(),
 ) -> AppendResult:
     """Add content to a page, at its end or at a section, then verify the write.
@@ -134,7 +134,8 @@ async def append_to_page(
         deps,
         page_id,
         compute,
-        changelog=changelog,
+        changelog=changelog or DEFAULT_CHANGELOG,
+        changelog_given=changelog is not None,
         dry_run=dry_run,
         expected_updated_at=expected_updated_at,
     )

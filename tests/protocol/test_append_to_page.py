@@ -286,11 +286,15 @@ async def test_changelog_is_not_sent_before_26_09(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:
     fake_bookstack.page(7, markdown="text")
-    result = await call(
-        make_server(tools=[append_to_page], version="v26.05.5"), page_id=7, content="more"
-    )
+    server = make_server(tools=[append_to_page], version="v26.05.5")
+    result = await call(server, page_id=7, content="more", changelog="Add more")
     assert fake_bookstack.puts == [{"markdown": "text\n\nmore"}]
     assert any("changelog not sent" in n for n in result.structured_content["notes"])
+
+    # The default revision note goes unsaid: there is nothing to tell.
+    result = await call(server, page_id=7, content="again")
+    assert fake_bookstack.puts[-1] == {"markdown": "text\n\nmore\n\nagain"}
+    assert result.structured_content["notes"] == []
 
 
 async def test_unstored_append_is_reported_unverified(

@@ -334,9 +334,11 @@ async def test_changelog_is_the_revision_note(
 
     assert not result.is_error, result.content
     notes = result.structured_content["notes"]
-    if _has_changelog(admin_client):
-        assert notes == []
+    has_changelog = _has_changelog(admin_client)
+    if has_changelog:
         assert _revision_summary(tinker, page["id"]) == (changelog or DEFAULT_CHANGELOG)
+    if has_changelog or changelog is None:
+        assert notes == []  # the default note goes unsaid where it cannot be sent
     else:
         [note] = notes
         assert note.startswith("changelog not sent")

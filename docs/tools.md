@@ -118,7 +118,7 @@ sizes, a diff, where the content landed and whether the re-read page holds it
 | `separator` | string or null | no | `null` | Text between the existing content and the new content. Default for markdown: a blank line, but a single line break when the content goes on with the list or table right before it (an item with the same bullet, or the same delimiter after its number; rows only, each line starting with a pipe, with no delimiter row), because BookStack's markdown makes a list with blank lines between items loose (each item a paragraph) and ends a table at a blank line (a row after it is text). Default for HTML: a newline. With "after_heading" on a markdown page it must start with a line break (spaces or tabs may come before it), and a blank line separates the content from text right below the heading. |
 | `dry_run` | boolean | no | `false` | Preview the sizes and the diff without writing. |
 | `expected_updated_at` | string or null | no | `null` | The page's updated_at from your read; a changed page is refused. |
-| `changelog` | string (1-180 chars) | no | `"Appended via bookstack-mcp"` | Revision note (BookStack 26.09+). Default "Appended via bookstack-mcp". |
+| `changelog` | string (1-180 chars) or null | no | `null` | Revision note (BookStack 26.09+). Default "Appended via bookstack-mcp". |
 
 ## `browse`
 
