@@ -386,6 +386,8 @@ def test_after_heading_html_takes_any_separator() -> None:
 
 
 TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
+ITEM_TABLE = "- | a | b |\n  |---|---|\n  | 1 | 2 |"
+WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 2 |"
 
 
 @pytest.mark.parametrize(
@@ -434,6 +436,12 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
             "  - b | c",
             "- a\n  | x | y |\n  |---|---|\n\n  - b | c",
         ),
+        # A row out of the table's list item goes on with the table lazily, unless it is
+        # indented code where it falls out.
+        (ITEM_TABLE, "| 3 | 4 |", ITEM_TABLE + "\n| 3 | 4 |"),
+        (ITEM_TABLE, "    | 3 | 4 |", ITEM_TABLE + "\n    | 3 | 4 |"),
+        (WIDE_ITEM_TABLE, "   | 3 | 4 |", WIDE_ITEM_TABLE + "\n   | 3 | 4 |"),
+        (WIDE_ITEM_TABLE, "    | 3 | 4 |", WIDE_ITEM_TABLE + "\n\n    | 3 | 4 |"),
         # BookStack 26.05 only makes a table of a header paragraph holding a pipe.
         ("| a |\n|---|", "| 5 |", "| a |\n|---|\n| 5 |"),
         ("a | b\nhead\n|---|", "| 5 |", "a | b\nhead\n|---|\n| 5 |"),
