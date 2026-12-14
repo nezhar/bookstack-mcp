@@ -984,6 +984,31 @@ def test_an_awake_request_is_not_overtaken_when_the_one_ahead_is_cancelled() -> 
     assert went == pytest.approx({"0": 0, "1": 250, "3": 310, "new": 370})
 
 
+def test_a_request_moved_twice_past_a_stall_reports_its_wait_from_when_it_asked() -> None:
+    # 1 request a minute; slots at 60, 120, 180 and 240 s, and a stall to 200 s: request 1
+    # goes then, request 2 is held to 260 s, request 3, awake, waits for it, and request 4
+    # still sleeps. Requests 3 and 2 are cancelled at once: request 4 moves into the slot at
+    # 180 s, already past, and then into the one held to 260 s. It goes at 260 s, and waited
+    # 260 s since it asked, which is what a retry counts against its budget.
+    async def main() -> tuple[float, float | None]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        queued = [asyncio.create_task(bucket.acquire()) for _ in range(4)]
+        await asyncio.sleep(0)
+        stall(200)
+        await asyncio.sleep(1)
+        queued[2].cancel()
+        queued[1].cancel()
+        await asyncio.gather(*queued[1:3], return_exceptions=True)
+        waited = await queued[3]
+        return loop.time(), waited
+
+    went, waited = on_virtual_time(main)
+    assert went == pytest.approx(260)
+    assert waited == pytest.approx(260)
+
+
 @pytest.mark.parametrize("ticks", [0, 1, 2])
 def test_a_bounded_wait_is_not_overtaken_by_a_new_request_when_the_one_ahead_is_cancelled(
     ticks: int,

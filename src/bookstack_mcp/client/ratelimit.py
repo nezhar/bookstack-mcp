@@ -33,6 +33,8 @@ class Reservation:
     wait: float
     undo: tuple[float, float]
     """The schedule before this slot was added: ``_next`` and ``_last``."""
+    asked: float
+    """When the request asked for the slot, by the bucket's clock."""
     released: bool = False
     through: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     """Set once the request stops waiting in ``reserve``: its turn came, or it gave up."""
@@ -100,6 +102,7 @@ class TokenBucket:
         if slot is not None and (max_wait is None or slot.at - now <= max_wait):
             slot.released = False
             slot.wait = slot.at - now
+            slot.asked = now
             slot.through = asyncio.Event()
             return slot
         at = max(now, self._last, self._next - (self.burst - 1) * self._interval)
@@ -111,7 +114,7 @@ class TokenBucket:
             wait = 0.0
         if max_wait is not None and wait > max_wait:
             return None
-        slot = Reservation(at, wait, (self._next, self._last))
+        slot = Reservation(at, wait, (self._next, self._last), now)
         self._next = max(self._next, at) + self._interval
         self._last = at
         self._open.append(slot)
@@ -298,9 +301,8 @@ class TokenBucket:
             self._open[index], self._open[later] = waiter, slot
             slot.undo, waiter.undo = waiter.undo, slot.undo  # the schedule stays with places
             if waiter.wake is not None and waiter.at != slot.at:
-                reserved = waiter.at - waiter.wait
                 slot.at, waiter.at = waiter.at, slot.at
-                waiter.wait = max(waiter.at, now) - reserved
+                waiter.wait = max(waiter.at, now) - waiter.asked
                 if not waiter.wake.done():
                     waiter.wake.set_result(False)
             index = later
