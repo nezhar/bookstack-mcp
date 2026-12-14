@@ -423,6 +423,11 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
             "  - b | c",
             "- a\n  | x | y |\n  |---|---|\n\n  - b | c",
         ),
+        # BookStack 26.05 only makes a table of a header paragraph holding a pipe.
+        ("| a |\n|---|", "| 5 |", "| a |\n|---|\n| 5 |"),
+        ("a | b\nhead\n|---|", "| 5 |", "a | b\nhead\n|---|\n| 5 |"),
+        ("head\n|---|", "| 5 |", "head\n|---|\n\n| 5 |"),
+        ("- head\n  |---|", "  | 5 |", "- head\n  |---|\n\n  | 5 |"),
     ],
 )
 def test_default_separator_joins_the_list_or_table_the_page_ends_with(

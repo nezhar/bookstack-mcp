@@ -225,12 +225,15 @@ class _MarkdownEnd:
     ``items``: the open list items, outermost first, as (content column, list kind: the
     bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
     open paragraph's container column and whether it is quoted. ``table``: an open table's
-    container column. ``raw``: a fenced code or raw HTML block is open.
+    container column. ``table_pipe``: whether that table's header paragraph holds a pipe:
+    league/commonmark 2.10.1 (BookStack 26.05) only makes a table of one that does, 2.10.4
+    (26.09) of any. ``raw``: a fenced code or raw HTML block is open.
     """
 
     items: tuple[tuple[int, str], ...]
     paragraph: tuple[int, bool] | None
     table: int | None
+    table_pipe: bool
     raw: bool
 
 
@@ -241,7 +244,8 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
     number) or nested in the last open item. ``"table"``: it is rows of the table that ends
     ``text``: each of its lines starts with a pipe, goes on with that table and is no
-    delimiter row (which would start a table of its own). Any line holding a pipe would go
+    delimiter row (which would start a table of its own), and the table is one in both
+    BookStack versions (its header paragraph holds a pipe). Any line holding a pipe would go
     on with the table, whatever block it starts ("## A | B" becomes a row), so other content
     is not joined to it. ``None`` otherwise. A blank line in between instead would make the
     list loose (its items become paragraphs) or end the table.
@@ -259,7 +263,8 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
     if end.raw:
         return None
     if rows:
-        return "table" if end.table is not None and all(_row(r, end) for r in lines) else None
+        table = end.table is not None and end.table_pipe
+        return "table" if table and all(_row(row, end) for row in lines) else None
     indent = _indent(line)
     if end.table is not None and "|" in line and indent >= end.table:
         return None  # the table would take the item as a row
@@ -319,6 +324,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
     table: int | None = None  # container column of an open table
+    table_pipe = False  # whether its header paragraph holds a pipe
     para: _Paragraph | None = None
     offset = 0
     for raw in _LINE.findall(text):
@@ -383,6 +389,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
                 continue
             columns = _table_columns(rest)
             if columns and columns == _table_cells(para.lines[-1]):
+                table_pipe = any("|" in header for header in para.lines)
                 table, para = column, None
                 continue
             if kind is None:
@@ -438,6 +445,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
         items=tuple(zip(lists, kinds, strict=True)),
         paragraph=None if para is None else (para.column, para.quoted),
         table=table,
+        table_pipe=table_pipe,
         raw=fence is not None or html is not None,
     )
 
