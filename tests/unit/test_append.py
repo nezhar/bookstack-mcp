@@ -464,6 +464,9 @@ def test_default_separator_joins_the_list_or_table_the_page_ends_with(
         ("head\n|---|", "| 5 |", False, True),
         ("- head\n  |---|", "  | 5 |", False, True),
         ("a | b\n|---|---|---|", "| 5 |", True, False),
+        # A delimiter row in fewer block quotes than its paragraph goes on with it lazily.
+        (">> x\n> a | b\n> --- | --- | ---", "| 5 | 6 |", False, False),
+        (">> x\n> a | b\n> --- | ---", "| 5 | 6 |", False, False),
     ],
 )
 def test_default_separator_joins_a_table_by_the_versions_header_rule(
