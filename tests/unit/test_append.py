@@ -505,4 +505,12 @@ def test_appending_an_item_after_a_line_of_many_list_markers_takes_linear_time(
 
     text = page(1000)
     assert insert(text, "- c", "markdown") == text[:-1] + "\n- c\n"  # the outer list goes on
-    assert_linear(page, lambda text: insert(text, "- c", "markdown"), size=1000, max_size=200_000)
+    # Copying the rest of the line for each nested item only shows from tens of thousands
+    # of markers on: start at 50 ms.
+    assert_linear(
+        page,
+        lambda text: insert(text, "- c", "markdown"),
+        size=1000,
+        max_size=200_000,
+        base_seconds=0.05,
+    )

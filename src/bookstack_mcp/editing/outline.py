@@ -42,7 +42,7 @@ _MD_QUOTE = re.compile(r" {0,3}> ?")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
 # A fence: a backtick fence's info string may not hold a backtick ("```a`b" is a code span).
-_MD_FENCE = re.compile(r"^ {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
+_MD_FENCE = re.compile(r" {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 _MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
 _MD_TABLE_DELIMITER_CELL = re.compile(r"[ \t]*:?-+:?[ \t]*")
 _MD_TABLE_PIPE = re.compile(r"(?<!\\)\|")
@@ -219,19 +219,25 @@ class _Paragraph:
 
 @dataclass(slots=True)
 class _LineTail:
-    """The end of one source line, shared by the parts of it that nested list items leave:
-    for each thematic break mark, how long a run of that mark, spaces and tabs ends the
-    line. Each run is found once, so that asking for every nested item whether the rest of
-    the line is a thematic break takes time in proportion to the line, not to its square.
+    """The end of a line that the scanner looks at from several offsets, one for each list
+    item nested on it ("- - - x"): how long a run of spaces and tabs ends it, and a run of
+    each thematic break mark, spaces and tabs. Each run is found once, so that asking at
+    every offset whether the rest of the line is blank or a thematic break takes time in
+    proportion to the line, not to its square.
     """
 
     line: str
     runs: dict[str, int] = field(default_factory=dict)
 
     def run(self, mark: str) -> int:
+        """How long a run of ``mark`` (``""``: none), spaces and tabs ends the line."""
         if mark not in self.runs:
             self.runs[mark] = len(self.line) - len(self.line.rstrip(f"{mark} \t"))
         return self.runs[mark]
+
+    def blank_from(self, at: int) -> bool:
+        """Whether the line holds nothing but spaces and tabs from ``at`` on."""
+        return at >= len(self.line) - self.run("")
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,7 +386,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
         lazy = para is not None or table is not None
-        tail = _LineTail(line)
+        tail = _LineTail(rest)
         kind = _block_start(
             rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
         )
@@ -416,23 +422,28 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
                 continue
         para = None
 
+        # The items nested on this line are followed by an offset into rest, which is only
+        # cut where they end: cutting it for each would copy the line once per item.
+        at = 0
         while kind == "list":
             # The item's content starts a container at its own column, on this same line.
-            item = _MD_LIST_ITEM.match(rest)
+            item = _MD_LIST_ITEM.match(rest, at)
             assert item is not None  # noqa: S101 - kind "list" means it matched
-            after, start = rest[item.end() :], column + item.end()
-            gap = _indent(after, start)
-            if not after.strip(" \t") or gap > 4:
-                column = start + 1
-                rest = _dedent(after, 1, start)
-            else:
-                column = start + gap
-                rest = _dedent(after, gap, start)
+            start = column + item.end() - at
+            gap = _indent(rest, start, at=item.end())
+            skip = 1 if gap > 4 or tail.blank_from(item.end()) else gap
+            column = start + skip
+            cut, at = _skip_columns(rest, item.end(), skip, start)
+            if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
+                rest, tail = cut, _LineTail(cut)
             lists.append(column)
             kinds.append(item.group(0)[-1])
             item_ends.append([None])
-            empty_item = not rest.strip(" \t")
-            kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False, tail=tail)
+            empty_item = tail.blank_from(at)
+            kind = _block_start(
+                rest, interrupts=False, paragraph=False, lazy=False, tail=tail, at=at
+            )
+        rest = rest[at:]
         if kind == "fence":
             fence_match = _MD_FENCE.match(rest)
             assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
@@ -451,7 +462,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
         elif kind == "quote":
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
-                quoted, interrupts=False, paragraph=False, lazy=False, tail=tail
+                quoted, interrupts=False, paragraph=False, lazy=False
             ) in (None, "list", "quote"):
                 para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
         elif kind is None and rest.strip(" \t"):
@@ -476,43 +487,44 @@ def _block_start(
     paragraph: bool,
     lazy: bool,
     tail: _LineTail | None = None,
+    at: int = 0,
 ) -> str | None:
-    """What block ``line`` (relative to its container) starts, or ``None`` for text.
+    """What block ``line[at:]`` (relative to its container) starts, or ``None`` for text.
 
     ``interrupts``: a paragraph is open in the same container, so only some list items may
     start. ``paragraph``: a paragraph is open, so indented code may not start. ``lazy``: a
     paragraph or a table is open and would take the line, so a lone tag (HTML block kind 7)
-    may not start. ``tail``: the source line that ``line`` is the end of, if it is one.
+    may not start. ``tail``: the ``_LineTail`` of ``line``, when it is asked from several
+    offsets.
     """
-    if _indent(line) >= 4:
+    if _indent(line, at=at) >= 4:
         return None if paragraph else "code"
-    if _MD_FENCE.match(line):
+    if _MD_FENCE.match(line, at):
         return "fence"
-    if _MD_ATX_START.match(line):
+    if _MD_ATX_START.match(line, at):
         return "atx"
-    if _MD_QUOTE.match(line):
+    if _MD_QUOTE.match(line, at):
         return "quote"
-    if _thematic_break(line, tail):
+    tail = tail or _LineTail(line)
+    if _thematic_break(line, tail, at):
         return "break"
-    if item := _MD_LIST_ITEM.match(line):
-        empty = not line[item.end() :].strip(" \t")
+    if item := _MD_LIST_ITEM.match(line, at):
+        empty = tail.blank_from(item.end())
         if not interrupts or not (empty or (item.group(1) is not None and int(item.group(1)) != 1)):
             return "list"
-    if _html_block_start(line, lone_tag=not lazy) is not None:
+    if _html_block_start(line, lone_tag=not lazy, at=at) is not None:
         return "html"
     return None
 
 
-def _thematic_break(line: str, tail: _LineTail | None = None) -> bool:
-    """Whether ``line``, indented by less than four columns, is a thematic break: three or
-    more of one of ``-``, ``*`` and ``_``, with nothing but spaces and tabs around them.
+def _thematic_break(line: str, tail: _LineTail | None = None, at: int = 0) -> bool:
+    """Whether ``line[at:]``, indented by less than four columns, is a thematic break: three
+    or more of one of ``-``, ``*`` and ``_``, with nothing but spaces and tabs around them.
 
-    ``tail``: the source line that ``line`` is the end of (``line`` may start with more
-    spaces), whose closing run of the mark tells whether all of ``line`` is made of it.
+    The run of the mark, spaces and tabs that ends ``line`` (``tail``'s, when given) tells
+    whether all of it is made of them, before its marks are counted.
     """
-    lead = 0
-    while line[lead : lead + 1] == " ":
-        lead += 1
+    lead = _past_spaces(line, at)
     mark = line[lead : lead + 1]
     if mark not in ("-", "*", "_"):
         return False
@@ -520,16 +532,18 @@ def _thematic_break(line: str, tail: _LineTail | None = None) -> bool:
     return run >= len(line) - lead and line.count(mark, lead) >= 3
 
 
-def _html_block_start(line: str, *, lone_tag: bool = True) -> tuple[re.Pattern[str] | None] | None:
-    """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``.
+def _html_block_start(
+    line: str, *, lone_tag: bool = True, at: int = 0
+) -> tuple[re.Pattern[str] | None] | None:
+    """The closing pattern of the raw HTML block ``line[at:]`` opens, wrapped, or ``None``.
 
     ``lone_tag``: whether a lone tag may open one (the seventh kind).
     """
-    tag = line.lstrip(" ")  # up to three spaces: four make indented code
+    tag = _past_spaces(line, at)  # up to three spaces: four make indented code
     for opens, closes in _MD_HTML_BLOCKS:
-        if opens.match(tag):
+        if opens.match(line, tag):
             return (closes,)
-    if lone_tag and _MD_LONE_TAG.match(tag):
+    if lone_tag and _MD_LONE_TAG.match(line, tag):
         return (None,)
     return None
 
@@ -564,18 +578,34 @@ def _table_cells(line: str) -> int:
     return len(cells) - (cells[-1] == "")
 
 
-def _indent(line: str, start: int = 0) -> int:
-    """The width of ``line``'s leading spaces and tabs, ``line`` starting at column ``start``;
-    a tab reaches the next multiple of 4."""
+def _indent(line: str, start: int = 0, *, at: int = 0) -> int:
+    """The width of the spaces and tabs ``line[at:]`` starts with, ``line[at:]`` starting at
+    column ``start``; a tab reaches the next multiple of 4."""
     width = start
-    for char in line:
-        if char == " ":
-            width += 1
-        elif char == "\t":
-            width += 4 - width % 4
-        else:
-            break
+    while at < len(line) and line[at] in " \t":
+        width += 1 if line[at] == " " else 4 - width % 4
+        at += 1
     return width - start
+
+
+def _past_spaces(line: str, at: int) -> int:
+    """The offset past the spaces at ``line[at:]``."""
+    while line[at : at + 1] == " ":
+        at += 1
+    return at
+
+
+def _skip_columns(line: str, at: int, columns: int, start: int) -> tuple[str, int]:
+    """Skip ``columns`` columns of the spaces and tabs at ``line[at:]`` (starting at column
+    ``start``), as ``_dedent`` does: ``line`` and the offset past them, or, when a tab only
+    partly falls inside, a new line that starts with the rest of its width as spaces."""
+    width, i = 0, at
+    while i < len(line) and width < columns and line[i] in " \t":
+        width += 1 if line[i] == " " else 4 - (start + width) % 4
+        i += 1
+    if width > columns:
+        return " " * (width - columns) + line[i:], 0
+    return line, i
 
 
 def _dedent(line: str, columns: int, start: int = 0) -> str:

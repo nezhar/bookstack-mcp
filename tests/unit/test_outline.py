@@ -540,10 +540,34 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
 
     assert build_outline(page(1000), "markdown") == []
     # Asking whether each nested item's line is a thematic break once took time in
-    # proportion to the rest of the line: about 14 s for 20,000 markers.
-    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+    # proportion to the rest of the line: about 14 s for 20,000 markers. Copying the rest
+    # of the line for each item only shows from tens of thousands of markers on: start at
+    # 50 ms.
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown"),
+        size=1000,
+        max_size=200_000,
+        base_seconds=0.05,
+    )
 
 
 @pytest.mark.parametrize("following", ["", "\n", " \n\t\n"])
 def test_blank_text_continues_nothing(following: str) -> None:
     assert continued_block("- a\n- b", following) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "headings"),
+    [
+        ("-\t# H\n", ["H"]),
+        ("- -\t# H\n", ["H"]),
+        # Past a list marker and a tab wider than four columns, the item holds indented
+        # code: one column of the tab is the item's, the rest of it indents the code.
+        ("-\t\t# H\n", []),
+        ("- -\t\t# H\n", []),
+        ("- -  \t# H\n", []),
+    ],
+)
+def test_tab_after_a_list_marker(text: str, headings: list[str]) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == headings
