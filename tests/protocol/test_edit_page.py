@@ -300,6 +300,7 @@ async def test_parallel_edits_with_the_same_read_refuse_the_second() -> None:
 async def test_another_save_between_read_and_write_is_reported(
     bookstack_client: BookStackClient,
     fake_bookstack: PageStore,
+    registry_check: RegistryCheck,
     version: str,
     assumed: bool,
     certain: bool,
@@ -307,6 +308,7 @@ async def test_another_save_between_read_and_write_is_reported(
     fake_bookstack.page(7, markdown="Hello world.\n")
     fake_bookstack.other_save_before_put = "Hello world. Someone else's line.\n"
     system = system_info(version).model_copy(update={"version_assumed": assumed})
+    registry_check.features = system.features
     server = build_server(make_settings(), bookstack_client, system, tools=[edit_page])
     result = await call(server, page_id=7, edits=[{"old_string": "world", "new_string": "there"}])
     data = result.structured_content
