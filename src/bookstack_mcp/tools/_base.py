@@ -16,7 +16,7 @@ import logging
 import secrets
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Hashable, Iterable
 from dataclasses import dataclass
 from typing import Any, get_type_hints
 
@@ -39,6 +39,7 @@ __all__ = [
     "FEATURE_NAMES",
     "CurrentDeps",
     "Deps",
+    "Recent",
     "ToolSpec",
     "get_deps",
     "quote_error",
@@ -80,6 +81,52 @@ class PageLocks:
         return lock
 
 
+class Recent[K, V]:
+    """A few values kept for the next calls, each until it has gone unused for `seconds`.
+
+    Holds at most `size` values and forgets the one used longest ago to make room. `clock` is
+    `time.monotonic`; tests pass a fake one.
+    """
+
+    def __init__(
+        self, *, size: int, seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._size = size
+        self._seconds = seconds
+        self._clock = clock
+        self._values: dict[K, tuple[float, V]] = {}
+
+    def get(self, key: K) -> V | None:
+        """The value kept under `key`, now kept for another `seconds`; None if there is none."""
+        self._forget_unused()
+        kept = self._values.pop(key, None)
+        if kept is None:
+            return None
+        self._values[key] = (self._clock(), kept[1])
+        return kept[1]
+
+    def put(self, key: K, value: V) -> None:
+        self._forget_unused()
+        self._values.pop(key, None)
+        self._values[key] = (self._clock(), value)
+        while len(self._values) > self._size:
+            del self._values[next(iter(self._values))]
+
+    def drop(self, key: K) -> None:
+        self._values.pop(key, None)
+
+    def _forget_unused(self) -> None:
+        now = self._clock()
+        for key in [key for key, (used, _) in self._values.items() if now - used >= self._seconds]:
+            del self._values[key]
+
+
+EXPORTS_KEPT = 2
+"""How many text exports `Deps.exports` keeps; each holds up to 20 MiB."""
+EXPORT_KEPT_SECONDS = 600.0
+"""How long `Deps.exports` keeps an export after its last chunk was read."""
+
+
 @dataclass(frozen=True)
 class Deps:
     """What a tool may use. Request it with a `deps: Deps = CurrentDeps()` parameter."""
@@ -95,6 +142,11 @@ class Deps:
     """Serialises page writes (`tools.page_write.write_page`) within this process."""
     shelf_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
     """Serialises shelf updates (`tools.update_item`) within this process, by shelf id."""
+    exports: Recent[Hashable, object] = dataclasses.field(
+        default_factory=lambda: Recent(size=EXPORTS_KEPT, seconds=EXPORT_KEPT_SECONDS),
+        compare=False,
+    )
+    """Text exports read in chunks (`tools.export`), kept for the calls that read the rest."""
 
     @property
     def features(self) -> Features:

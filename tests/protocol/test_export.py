@@ -66,7 +66,7 @@ class FileFakeBookStack(FakeBookStack):
         """`GET /api/pages`, `/api/chapters` or `/api/books`, from the item routes, with
         BookStack's `filter[...]` equality."""
         prefix = request.url.path + "/"
-        fields = ("id", "book_id", "chapter_id", "updated_at")
+        fields = ("id", "book_id", "chapter_id", "priority", "updated_at")
         items = [
             {k: body.get(k) for k in fields if k in body}
             for (method, path), (status, body) in self.routes.items()
@@ -236,6 +236,200 @@ async def test_long_export_pages_through_with_next_offset(
 
     assert "".join(parts) == text
     assert len(parts) == 4
+    assert exports(library) == ["/api/books/3/export/plaintext"]
+
+
+# -- exports read in chunks ---------------------------------------------------------------
+
+FIRST = "First export: " + "a" * 40
+SECOND = "Second export: " + "b" * 40
+ITEMS = [("page", 1), ("chapter", 5), ("book", 3)]
+
+
+def two_exports(fake: FileFakeBookStack, path: str) -> None:
+    """Export `FIRST` at the first request for `path`, `SECOND` at each later one."""
+
+    def answer(request: httpx2.Request) -> bytes:
+        return (SECOND if f"/api{path}" in exports(fake)[:-1] else FIRST).encode()
+
+    fake.add_file(f"/api{path}", answer)
+
+
+async def chunks(server: Any, *offsets: int, **args: Any) -> list[dict[str, Any]]:
+    """The structured results for `offsets`, 10 characters each."""
+    return [
+        (await call(server, offset=offset, max_chars=10, **args)).structured_content
+        for offset in offsets
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "plaintext", "html"])
+@pytest.mark.parametrize(("kind", "item_id"), ITEMS)
+async def test_later_chunks_come_from_the_export_of_the_first(
+    make_server: MakeServer, library: FileFakeBookStack, kind: str, item_id: int, fmt: str
+) -> None:
+    two_exports(library, f"/{kind}s/{item_id}/export/{fmt}")
+    server = make_server(tools=[export], **FILES)
+
+    outs = await chunks(server, 0, 10, 20, kind=kind, id=item_id, format=fmt)
+
+    assert "".join(out["content"] for out in outs) == FIRST[:30]
+    assert len(exports(library)) == 1
+    assert not [note for out in outs for note in out["notes"] if "new export" in note]
+
+
+async def test_offset_0_makes_a_new_export(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    two_exports(library, "/books/3/export/markdown")
+    server = make_server(tools=[export], **FILES)
+    outs = await chunks(server, 0, 0, 10, kind="book", id=3)
+    assert [out["content"] for out in outs] == [FIRST[:10], SECOND[:10], SECOND[10:20]]
+
+
+def later(fields: dict[str, Any]) -> dict[str, Any]:
+    return {**fields, "updated_at": "2026-12-01T10:00:01.000000Z"}
+
+
+def change_page(fake: FileFakeBookStack, page_id: int, **fields: Any) -> None:
+    _status, body = fake.routes[("GET", f"/api/pages/{page_id}")]
+    fake.add("GET", f"/api/pages/{page_id}", {**body, **fields})
+
+
+CHANGES: dict[str, Callable[[FileFakeBookStack], None]] = {
+    "page-edited": lambda fake: change_page(fake, 20, **later({})),
+    "page-moved-to-chapter": lambda fake: change_page(fake, 20, chapter_id=5),
+    # BookStack's sort keeps updated_at.
+    "page-sorted": lambda fake: change_page(fake, 20, priority=3),
+    "page-added": lambda fake: fake.add("GET", "/api/pages/21", page(21, chapter_id=5)),
+    "page-removed": lambda fake: fake.routes.pop(("GET", "/api/pages/20")),
+    "chapter-edited": lambda fake: fake.add(
+        "GET", "/api/chapters/5", later(fake.routes[("GET", "/api/chapters/5")][1])
+    ),
+    "chapter-sorted": lambda fake: fake.add(
+        "GET", "/api/chapters/5", {**fake.routes[("GET", "/api/chapters/5")][1], "priority": 2}
+    ),
+    "book-edited": lambda fake: fake.add(
+        "GET", "/api/books/3", later(fake.routes[("GET", "/api/books/3")][1])
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "change"),
+    [
+        pytest.param("page", 1, lambda fake: change_page(fake, 1, **later({})), id="page"),
+        *[
+            pytest.param("chapter", 5, CHANGES[name], id=f"chapter-{name}")
+            for name in ("page-edited", "page-sorted", "page-added", "page-removed")
+        ],
+        pytest.param("chapter", 5, CHANGES["chapter-edited"], id="chapter-edited"),
+        *[pytest.param("book", 3, change, id=f"book-{name}") for name, change in CHANGES.items()],
+    ],
+)
+async def test_a_change_brings_a_new_export(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    change: Callable[[FileFakeBookStack], None],
+) -> None:
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5 if kind == "chapter" else 0))
+    two_exports(library, f"/{kind}s/{item_id}/export/markdown")
+    server = make_server(tools=[export], **FILES)
+    [first] = await chunks(server, 0, kind=kind, id=item_id)
+
+    change(library)
+    [second] = await chunks(server, 10, kind=kind, id=item_id)
+
+    assert (first["content"], second["content"]) == (FIRST[:10], SECOND[10:20])
+    assert second["notes"][0].startswith("This chunk comes from a new export")
+    assert "read again from offset=0" in second["notes"][0]
+
+
+async def test_an_export_no_longer_kept_is_made_again(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    for kind, item_id in ITEMS:
+        two_exports(library, f"/{kind}s/{item_id}/export/markdown")
+    server = make_server(tools=[export], **FILES)
+    for kind, item_id in ITEMS:  # two are kept: the page's export makes room
+        await chunks(server, 0, kind=kind, id=item_id)
+
+    [out] = await chunks(server, 10, kind="page", id=1)
+
+    assert out["content"] == SECOND[10:20]
+    assert "keeps its 2 latest exports, each for 10 minutes after its last" in out["notes"][0]
+    [kept] = await chunks(server, 10, kind="book", id=3)
+    assert kept["content"] == FIRST[10:20]
+
+
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        # Too many pages to list in one answer.
+        lambda fake: fake.add("GET", "/api/pages", {"data": [], "total": 501}),
+        # A page without a change time.
+        lambda fake: fake.add("GET", "/api/pages/20", page(20, updated_at=None)),
+        lambda fake: fake.add("GET", "/api/books/3", {"id": 3, "name": "Manual", "slug": "m"}),
+    ],
+)
+async def test_an_export_whose_state_is_unclear_is_not_kept(
+    make_server: MakeServer, library: FileFakeBookStack, unclear: Callable[..., None]
+) -> None:
+    library.add("GET", "/api/pages/20", page(20))
+    unclear(library)
+    two_exports(library, "/books/3/export/markdown")
+    server = make_server(tools=[export], **FILES)
+    outs = await chunks(server, 0, 10, kind="book", id=3)
+    assert [out["content"] for out in outs] == [FIRST[:10], SECOND[10:20]]
+
+
+async def test_a_later_chunk_under_a_scope_comes_from_the_checked_export(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    library.add("GET", "/api/pages/20", page(20))
+    two_exports(library, "/books/3/export/html")
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    await chunks(server, 0, kind="book", id=3, format="html")
+    before = len(library.requests)
+
+    [out] = await chunks(server, 10, kind="book", id=3, format="html")
+
+    assert out["content"] == FIRST[10:20]
+    # The book is read and checked against the scope again, and its pages and chapters are
+    # listed as before the export; their content is not read again.
+    paths = [r.url.path for r in library.requests[before:]]
+    assert paths == ["/api/books/3", "/api/pages", "/api/chapters"]
+
+    # A page moved to another book, keeping its change time: a new export, checked again.
+    change_page(library, 20, book_id=9)
+    [out] = await chunks(server, 20, kind="book", id=3, format="html")
+    assert out["content"] == SECOND[20:30]
+    assert "/api/pages/1" in [r.url.path for r in library.requests[before + 3 :]]
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "html"])
+async def test_a_later_chunk_of_a_chapter_moved_out_of_the_scope_fails(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str
+) -> None:
+    two_exports(library, f"/chapters/5/export/{fmt}")
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    await chunks(server, 0, kind="chapter", id=5, format=fmt)
+    _status, body = library.routes[("GET", "/api/chapters/5")]
+    library.add("GET", "/api/chapters/5", {**body, "book_id": 9})  # keeping its change time
+
+    message = await error(server, kind="chapter", id=5, format=fmt, offset=10, max_chars=10)
+
+    assert message == await error(server, kind="chapter", id=99, format=fmt)
+    assert len(exports(library)) == 1
+
+
+async def test_a_pdf_is_not_kept(make_server: MakeServer, library: FileFakeBookStack) -> None:
+    server = make_server(tools=[export], **FILES)
+    for offset in (0, 10):
+        await call(server, kind="page", id=1, format="pdf", offset=offset)
+    assert exports(library) == ["/api/pages/1/export/pdf"] * 2
 
 
 async def test_export_requests_get_a_longer_timeout(
@@ -593,10 +787,12 @@ async def test_markdown_export_of_a_page_or_chapter_is_not_checked(
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     await call(server, kind="page", id=1)
     await call(server, kind="chapter", id=5)
+    # The chapter's pages are listed, to tell later whether its export changed, not read.
     assert [r.url.path for r in library.requests] == [
         "/api/pages/1",
         "/api/pages/1/export/markdown",
         "/api/chapters/5",
+        "/api/pages",
         "/api/chapters/5/export/markdown",
     ]
 
@@ -920,8 +1116,9 @@ async def test_description_changed_during_the_export_throws_it_away(
     message = await error(server, kind="book", id=3, format="html")
 
     assert message.startswith("Export refused: pages in this book changed while BookStack made")
+    # Listed for the check, for the state a later chunk compares, and after the export.
     relisted = [r.url.params for r in library.requests if r.url.path == "/api/chapters"]
-    assert [p.get("filter[book_id]") for p in relisted] == ["3", "3"]
+    assert [p.get("filter[book_id]") for p in relisted] == ["3", "3", "3"]
 
 
 # -- slow exports ---------------------------------------------------------------------------

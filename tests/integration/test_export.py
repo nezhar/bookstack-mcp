@@ -197,6 +197,30 @@ async def test_long_export_pages_through_with_next_offset(
     assert "".join(parts) == whole
 
 
+async def test_later_chunks_come_from_one_export_until_a_page_changes(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. " * 3
+    markdown = "\n\n".join(f"{n}. {paragraph}" for n in range(300)).strip()
+    create(admin_client, "/pages", book_id=sandbox_book, name="Long", markdown=markdown)
+    other = create(admin_client, "/pages", book_id=sandbox_book, name="Other", markdown="Before.")
+    args = {"kind": "book", "id": sandbox_book, "max_chars": 20000}
+    async with _mcp(bookstack) as mcp:
+        first = await out(mcp, **args)
+        second = await out(mcp, **args, offset=first["next_offset"])
+        # BookStack's change times count whole seconds.
+        await asyncio.sleep(1.1)
+        edit = {"markdown": "After."}
+        _expect(api(admin_client, "PUT", f"/pages/{other['id']}", json=edit), 200)
+        third = await out(mcp, **args, offset=second["next_offset"])
+    whole = bookstack_export(admin_client, f"/books/{sandbox_book}/export/markdown")
+
+    assert not [note for note in second["notes"] if "new export" in note]
+    assert third["notes"][0].startswith("This chunk comes from a new export")
+    assert whole[third["offset"] :].startswith(third["content"])
+    assert "After." in whole and "Before." not in whole
+
+
 async def test_without_the_export_permission(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
