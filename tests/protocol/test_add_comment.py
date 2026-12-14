@@ -168,6 +168,16 @@ async def test_quotes_that_cannot_anchor_are_refused(
     assert writes(bookstack) == []
 
 
+async def test_quotes_in_a_code_block_are_refused(
+    make_server: MakeServer, bookstack: FakeBookStack
+) -> None:
+    html = PAGE_HTML + '<pre id="bkmrk-code"><code>make install</code></pre>'
+    bookstack.add("GET", "/api/pages/5", page(html=html, raw_html=html))
+    message = await error(server(make_server), page_id=5, text="x", quote="make install")
+    assert message.startswith("The quote is in a code block (<pre>)")
+    assert writes(bookstack) == []
+
+
 async def test_a_dropped_anchor_is_reported(
     make_server: MakeServer, bookstack: FakeBookStack
 ) -> None:
@@ -444,15 +454,31 @@ async def test_quotes_never_match_includes_in_another_charset(
     assert unscoped.structured_content["quote"] == SECRET
 
 
-async def test_a_page_showing_double_braces_is_quoted_by_its_title_only_under_a_scope(
+async def test_a_page_showing_template_braces_is_quoted_under_a_scope(
     make_server: MakeServer, bookstack: FakeBookStack
 ) -> None:
-    # No include, but BookStack may read one in such a page: under a scope only the title.
+    # Braces without an @ after them cannot start an include tag: the page view's text is used.
     html = (
         '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
-        '<pre id="bkmrk-tpl"><code>Hello {{ name }}!</code></pre>'
+        '<p id="bkmrk-tpl">Hello {{ name }}, {{name}} and {<b>x</b>{</p>'
     )
     bookstack.add("GET", "/api/pages/5", page(html=html, raw_html=html))
+    srv = server(make_server, scope=SCOPE)
+    intro = await call(srv, page_id=5, text="x", quote="the intro")
+    assert writes(bookstack)[0][2]["content_ref"] == INTRO_REF
+    assert intro.structured_content["quote"] == "the intro"
+    await call(srv, page_id=5, text="x", quote="Hello {{ name }}")
+    assert writes(bookstack)[1][2]["content_ref"].startswith("bkmrk-tpl:")
+
+
+@pytest.mark.parametrize("form", ["{{&#0;@90}}", "{&#0;{@90}}", "{{\x01@90}}"])
+async def test_a_page_with_an_include_tag_the_parse_cannot_place_is_quoted_by_its_title_only(
+    make_server: MakeServer, bookstack: FakeBookStack, form: str
+) -> None:
+    # libxml2 drops what lies between the braces and the @, and resolves the tag.
+    intro = '<p id="bkmrk-intro">Hello world, this is the intro.</p>'
+    rendered = f'{intro}<p id="bkmrk-secret">{SECRET}</p>'
+    bookstack.add("GET", "/api/pages/5", page(html=rendered, raw_html=f"{intro}<p>{form}</p>"))
     srv = server(make_server, scope=SCOPE)
     assert (await error(srv, page_id=5, text="x", quote="the intro")).startswith(TITLE_ONLY)
     assert writes(bookstack) == []

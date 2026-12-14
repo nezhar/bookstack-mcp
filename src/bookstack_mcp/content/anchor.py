@@ -34,7 +34,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal
 
-from bookstack_mcp.content.includes import may_hold_include
+from bookstack_mcp.content.includes import may_hold_include_tag
 
 __all__ = [
     "JS_WHITESPACE",
@@ -208,13 +208,16 @@ _RAW_TEXT = frozenset(
 class _Open:
     """An open element while parsing."""
 
-    __slots__ = ("first", "index", "plain", "seen", "stage", "start", "tag", "valid")
+    __slots__ = ("first", "index", "plain", "pres", "seen", "stage", "start", "tag", "valid")
 
-    def __init__(self, tag: str, index: int | None, start: int, first: int, valid: bool) -> None:
+    def __init__(
+        self, tag: str, index: int | None, start: int, first: int, valid: bool, pres: int
+    ) -> None:
         self.tag = tag
         self.index = index  # in _Builder.elements, for an element with an id
         self.start = start  # text offset
         self.first = first  # the number of elements recorded before it
+        self.pres = pres  # the number of <pre> elements opened before it
         self.valid = valid  # allowed where it is, inside elements that are
         self.plain = valid  # ...and so far everything inside it is as well
         self.seen: set[str] = set()  # the tags of its children
@@ -228,7 +231,10 @@ class Element:
     `before_include` is false for an element that holds the page's first include tag or comes
     after it in the document, and for every element in a paragraph that holds it. `plain` is
     true for an element that BookStack shows as stored (see `_PHRASING`): allowed where it is,
-    holding only such elements, and closed by its own end tag.
+    holding only such elements, and closed by its own end tag. `code` is true for a `<pre>`, an
+    element inside one and an element holding one: once the page view has loaded, it replaces
+    every `<pre>` in the content with a code viewer (`highlight` in `resources/js/code`), which
+    removes the elements inside and changes the text of those around it.
     """
 
     id: str
@@ -237,20 +243,33 @@ class Element:
     depth: int
     before_include: bool = True
     plain: bool = True
+    code: bool = False
 
 
 class _Builder(HTMLParser):
-    """Collects the text content of an HTML fragment and the span of each element with an id."""
+    """Collects the text content of an HTML fragment and the span of each element with an id.
 
-    def __init__(self) -> None:
+    With `stored`, for a page's stored source, it also tracks what the page view may show
+    differently (`Element.plain`) and where the first include tag is (`include_at`); for
+    rendered HTML it leaves that out, as nothing reads it there.
+    """
+
+    def __init__(self, *, stored: bool) -> None:
         super().__init__(convert_charrefs=True)
+        self._stored = stored
         self.parts: list[str] = []
         self.length = 0
-        # [id, start, end, depth, before_include, plain]; ends and plain are set on close
+        # [id, start, end, depth, before_include, plain, code]; end, plain and code (for an
+        # element holding a <pre>) are set on close
         self.elements: list[list[Any]] = []
         self._stack: list[_Open] = []
+        # The stack positions of the open elements, by tag name, innermost last: finding the
+        # one an end tag closes must not walk the stack, which can be thousands deep.
+        self._open: dict[str, list[int]] = {}
         self._skip_newline = False
         self._inert = 0  # depth inside <template>, whose content is not part of the text
+        self._pres = 0  # <pre> elements opened so far, outside templates
+        self._in_pre = 0  # <pre> elements open now
         self.include_at: int | None = None  # text offset of the first include tag
         # Whether, before the first include tag, the parse had to repair the HTML or met
         # something parsers read differently, so that libxml2 may place the tag elsewhere.
@@ -268,7 +287,7 @@ class _Builder(HTMLParser):
         self.length += len(text)
 
     def _irregularity(self) -> None:
-        if self.include_at is None:
+        if self._stored and self.include_at is None:
             self.irregular = True
 
     def _spoil(self) -> None:
@@ -276,15 +295,28 @@ class _Builder(HTMLParser):
         if self._stack:
             self._stack[-1].plain = False
 
+    def _push(self, node: _Open) -> None:
+        self._open.setdefault(node.tag, []).append(len(self._stack))
+        self._stack.append(node)
+
     def _pop(self, *, by_end_tag: bool = False) -> None:
         node = self._stack.pop()
+        self._open[node.tag].pop()
         self._closed_early = min(self._closed_early, len(self._stack))
+        if node.index is not None and self._pres > node.pres:
+            self.elements[node.index][6] = True  # it holds a <pre>
         if node.tag == "template":
             self._inert -= 1
+        elif node.tag == "pre" and not self._inert:
+            self._in_pre -= 1
         elif node.tag == "a":
             self._links -= 1
         elif node.tag == "caption":
             self._captions -= 1
+        if not self._stored:
+            if node.index is not None:
+                self.elements[node.index][2] = self.length
+            return
         required = _REQUIRED.get(node.tag)
         plain = node.plain and by_end_tag and (required is None or bool(required & node.seen))
         if node.index is not None:
@@ -293,16 +325,18 @@ class _Builder(HTMLParser):
         if not plain:
             self._spoil()
 
+    def _innermost(self, tags: frozenset[str]) -> int:
+        """The stack position of the innermost open element named in `tags`, or -1."""
+        positions = [self._open[tag][-1] for tag in tags if self._open.get(tag)]
+        return max(positions, default=-1)
+
     def _pop_to(self, tags: frozenset[str], stop: frozenset[str]) -> None:
         """Close the innermost open element named in `tags`, unless one in `stop` comes first."""
-        for position in range(len(self._stack) - 1, -1, -1):
-            name = self._stack[position].tag
-            if name in tags:
-                while len(self._stack) > position:
-                    self._pop()
-                return
-            if name in stop:
-                return
+        position = self._innermost(tags)
+        if position < 0 or self._innermost(stop) > position:
+            return
+        while len(self._stack) > position:
+            self._pop()
 
     def _valid(self, tag: str, attrs: list[tuple[str, str | None]], element_id: str | None) -> bool:
         """Whether an element starting here, with these attributes, is shown as stored."""
@@ -346,31 +380,37 @@ class _Builder(HTMLParser):
             self._pop_to(frozenset({"p"}), _BUTTON_SCOPE)
         if tag in _HEADINGS and self._stack and self._stack[-1].tag in _HEADINGS:
             self._pop()
-        # A <meta> may name a charset, which libxml2 2.9 reads the rest of the page in.
-        if len(self._stack) < depth or tag in _RAW_TEXT or tag == "meta":
-            self._irregularity()
         element_id = next((value for name, value in attrs if name == "id"), None)
-        valid = self._valid(tag, attrs, element_id)
-        if self._inert and element_id is not None:
-            self._names.add(element_id)
-        self._names.update(value for name, value in attrs if name == "name" and value)
+        valid = True
+        if self._stored:
+            # A <meta> may name a charset, which libxml2 2.9 reads the rest of the page in.
+            if len(self._stack) < depth or tag in _RAW_TEXT or tag == "meta":
+                self._irregularity()
+            valid = self._valid(tag, attrs, element_id)
+            if self._inert and element_id is not None:
+                self._names.add(element_id)
+            self._names.update(value for name, value in attrs if name == "name" and value)
         index = None
         if element_id is not None and not self._inert:
             index = len(self.elements)
             before = self.include_at is None
+            code = self._in_pre > 0 or tag == "pre"
             self.elements.append(
-                [element_id, self.length, self.length, len(self._stack), before, valid]
+                [element_id, self.length, self.length, len(self._stack), before, valid, code]
             )
         if tag in _VOID:
             if not valid:
                 self._spoil()
             return
         first = len(self.elements) if index is None else index
-        self._stack.append(_Open(tag, index, self.length, first, valid))
+        self._push(_Open(tag, index, self.length, first, valid, self._pres))
         if tag == "template":
             if not self._inert:
                 self._inert_tail = ""
             self._inert += 1
+        elif tag == "pre" and not self._inert:
+            self._pres += 1
+            self._in_pre += 1
         elif tag == "a":
             self._links += 1
         elif tag == "caption":
@@ -384,20 +424,22 @@ class _Builder(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         self._skip_newline = False
-        for position in range(len(self._stack) - 1, -1, -1):
-            if self._stack[position].tag == tag:
-                if position < len(self._stack) - 1:
-                    self._irregularity()  # it closes elements inside it too
-                while len(self._stack) > position + 1:
-                    self._pop()
-                self._pop(by_end_tag=True)
-                return
-        self._irregularity()  # an end tag without its element
+        positions = self._open.get(tag)
+        if not positions:
+            self._irregularity()  # an end tag without its element
+            return
+        position = positions[-1]
+        if position < len(self._stack) - 1:
+            self._irregularity()  # it closes elements inside it too
+        while len(self._stack) > position + 1:
+            self._pop()
+        self._pop(by_end_tag=True)
 
     def _not_text(self) -> None:
         """A comment, declaration or processing instruction: parsers differ on odd ones."""
-        self._irregularity()
-        self._spoil()
+        if self._stored:
+            self._irregularity()
+            self._spoil()
 
     def handle_comment(self, data: str) -> None:
         self._not_text()
@@ -415,6 +457,13 @@ class _Builder(HTMLParser):
         if self._skip_newline and data.startswith("\n"):
             data = data[1:]
         self._skip_newline = False
+        if self._stored:
+            self._check_data(data)
+        if not self._inert:
+            self.add_text(data)
+
+    def _check_data(self, data: str) -> None:
+        """Look for the first include tag in text, and spoil the element holding odd text."""
         if self._inert:
             window = self._inert_tail + data
             if INCLUDE_MARK in window:
@@ -430,7 +479,6 @@ class _Builder(HTMLParser):
             or (self._stack[-1].tag in _NO_TEXT and not _HTML_SPACE.fullmatch(data))
         ):
             self._spoil()
-        self.add_text(data)
 
     def _include_found(self, at: int) -> None:
         """The first include tag, at text offset `at` (a template's, for one inside it)."""
@@ -470,7 +518,9 @@ class PageText:
 
     `limit` is set for a page read from its stored source. Anchors must then end there at the
     latest, in elements that close before the first include tag (`Element.before_include`) and
-    that BookStack shows as stored (`Element.plain`).
+    that BookStack shows as stored (`Element.plain`). `parse` works both out only with `stored`
+    (the default); for rendered HTML (`stored=False`) every element is plain and before any
+    include, and `first_include` is None.
     """
 
     text: str
@@ -480,9 +530,9 @@ class PageText:
     first_include: int | None = None
 
     @classmethod
-    def parse(cls, html: str, *, title: str = "") -> PageText:
-        builder = _Builder()
-        builder.elements.append([TITLE_ID, 0, len(title), 0, True, True])
+    def parse(cls, html: str, *, title: str = "", stored: bool = True) -> PageText:
+        builder = _Builder(stored=stored)
+        builder.elements.append([TITLE_ID, 0, len(title), 0, True, True, False])
         builder.add_text(title + "\n")
         content_start = builder.length
         # The HTML parser reads every CR LF and lone CR as LF before anything else.
@@ -603,21 +653,22 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
             limit = stored.content_start if first is None else max(first, stored.content_start)
             return replace(stored, limit=limit)
     rendered = page.get("html")
-    return PageText.parse(rendered if isinstance(rendered, str) else "", title=title)
+    return PageText.parse(rendered if isinstance(rendered, str) else "", title=title, stored=False)
 
 
 def _has_include_tag(raw_html: str, markdown: object) -> bool:
     """Whether the stored source may hold an include: `{{@` anywhere, entities decoded and NULs
-    dropped, or what `may_hold_include` cannot rule out, such as `{{` or a `<meta>` naming a
-    charset (libxml2 2.9 reads the rest of the page in that charset when BookStack renders it,
-    where `+AHsAewBA-` is `{{@` in UTF-7, while 2.13 saves such a page as written).
+    dropped, or what `may_hold_include_tag` cannot rule out, such as `{{` and `@` with markup
+    between them, or a `<meta>` naming a charset (libxml2 2.9 reads the rest of the page in that
+    charset when BookStack renders it, where `+AHsAewBA-` is `{{@` in UTF-7, while 2.13 saves
+    such a page as written). Braces without an `@` after them, as in `{{ name }}`, do not count.
 
     Wider than what BookStack resolves (it looks in text nodes only), so it errs towards
     treating a page as one with includes.
     """
     sources = [raw_html, markdown] if isinstance(markdown, str) else [raw_html]
     return any(
-        INCLUDE_MARK in unescape(source).replace("\0", "") or may_hold_include(source)
+        INCLUDE_MARK in unescape(source).replace("\0", "") or may_hold_include_tag(source)
         for source in sources
     )
 
@@ -657,7 +708,15 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
         )
     start, end = matches[0]
     containing = [e for e in page.elements if e.start <= start and end <= e.end]
-    around = [e for e in containing if page.anchorable(e)]
+    anchorable = [e for e in containing if page.anchorable(e)]
+    around = [e for e in anchorable if not e.code]
+    if anchorable and not around:
+        raise AnchorError(
+            "The quote is in a code block (<pre>), or in a part of the page that holds one: "
+            "BookStack's page view replaces code blocks with a code viewer once it has loaded, "
+            "so an anchor there would show as outdated. Quote a passage outside code blocks, "
+            "or leave out quote."
+        )
     if not around:
         if any(
             page.refers_to(e) and page.above_limit(e) and not page.shown_as_stored(e)
@@ -676,9 +735,9 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
                 raise AnchorError(
                     "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted: "
                     "its stored source may include another page where this server cannot tell, "
-                    "as it shows {{ (an include tag reads {{@...}}) outside the page's text or "
-                    "in another form, or has a <meta> naming a charset, in which BookStack may "
-                    "read one. Quote the title, or leave out quote."
+                    "as it shows {{@ (how an include tag starts) outside the page's text or in "
+                    "another form, or has a <meta> naming a charset, in which BookStack may read "
+                    "one. Quote the title, or leave out quote."
                 )
             raise AnchorError(
                 "The quote is not above the page's first page include ({{@...}}). With "

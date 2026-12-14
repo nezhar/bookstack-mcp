@@ -2,8 +2,9 @@
 
 The scope tests also prove what the check in tools/export.py is built for: BookStack resolves page
 includes in rendered exports, the markdown export of a page or chapter keeps them as written, a
-book's markdown export renders the HTML pages at its top level, the page id is PHP's intval of the
-tag's text, and text around tags can join into a new tag.
+book's markdown export renders the HTML pages at its top level and shows the markdown of the
+others, the page id is PHP's intval of the tag's text, and text around tags can join into a new
+tag.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import re
 import struct
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -196,6 +197,32 @@ async def test_long_export_pages_through_with_next_offset(
     assert "".join(parts) == whole
 
 
+async def test_later_chunks_come_from_one_export_until_a_page_changes(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. " * 3
+    markdown = "\n\n".join(f"{n}. {paragraph}" for n in range(300)).strip()
+    create(admin_client, "/pages", book_id=sandbox_book, name="Long", markdown=markdown)
+    other = create(admin_client, "/pages", book_id=sandbox_book, name="Other", markdown="Before.")
+    # An export is kept only when its pages changed more than a few seconds before it.
+    await asyncio.sleep(4)
+    args = {"kind": "book", "id": sandbox_book, "max_chars": 20000}
+    async with _mcp(bookstack) as mcp:
+        first = await out(mcp, **args)
+        second = await out(mcp, **args, offset=first["next_offset"])
+        # BookStack's change times count whole seconds.
+        await asyncio.sleep(1.1)
+        edit = {"markdown": "After."}
+        _expect(api(admin_client, "PUT", f"/pages/{other['id']}", json=edit), 200)
+        third = await out(mcp, **args, offset=second["next_offset"])
+    whole = bookstack_export(admin_client, f"/books/{sandbox_book}/export/markdown")
+
+    assert not [note for note in second["notes"] if "new export" in note]
+    assert "changed since the export earlier chunks came from" in third["notes"][0]
+    assert whole[third["offset"] :].startswith(third["content"])
+    assert "After." in whole and "Before." not in whole
+
+
 async def test_without_the_export_permission(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
@@ -278,6 +305,25 @@ async def test_rendered_exports_inside_the_scope_without_includes(
     assert "Clean." in html["content"]
     assert "Clean." in text["content"] and "Deep." in text["content"]
     assert pdf.structured_content["mime_type"] == "application/pdf"
+
+
+async def test_html_exports_show_the_id_of_each_page_and_chapter(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    # The check compares these ids with the pages and chapters it read.
+    chapter = create(admin_client, "/chapters", book_id=books.inside, name="Id chapter")
+    top = create(admin_client, "/pages", book_id=books.inside, name="Top", markdown="Top.")
+    deeper = create(admin_client, "/pages", chapter_id=chapter["id"], name="In", html="<p>In.</p>")
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        book = await out(mcp, kind="book", id=books.inside, format="html")
+        in_chapter = await out(mcp, kind="chapter", id=chapter["id"], format="html")
+
+    def shown(html: str) -> set[str]:
+        return set(re.findall(r'<h1 id="((?:page|chapter)-[0-9]+)">', html))
+
+    pages = {f"page-{top['id']}", f"page-{deeper['id']}"}
+    assert shown(book["content"]) == {*pages, f"chapter-{chapter['id']}"}
+    assert shown(in_chapter["content"]) == {f"page-{deeper['id']}"}
 
 
 async def test_include_from_outside_is_refused_in_rendered_exports(
@@ -368,6 +414,28 @@ async def test_book_markdown_renders_html_pages_at_the_top_level(
     assert "# Deep" in allowed["content"]
 
 
+async def test_book_markdown_keeps_the_include_tags_of_markdown_pages(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    create(
+        admin_client, "/pages", book_id=books.inside, name="Notes",
+        markdown=f"Our notes.\n\n{books.tag}",
+    )  # fmt: skip
+    # A book's markdown export shows a markdown page's stored markdown, not its rendered HTML.
+    book_md = bookstack_export(admin_client, f"/books/{books.inside}/export/markdown")
+    assert books.tag in book_md
+    assert SECRET not in book_md
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        allowed = await out(mcp, kind="book", id=books.inside, format="markdown")
+        refused = await error(mcp, kind="book", id=books.inside, format="plaintext")
+    assert "Our notes." in allowed["content"]
+    assert books.tag in allowed["content"]
+    assert SECRET not in allowed["content"]
+    assert refused.startswith("Export refused: page ")
+    assert SECRET not in refused
+
+
 async def test_text_that_joins_into_an_include_is_refused(
     bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
 ) -> None:
@@ -383,6 +451,34 @@ async def test_text_that_joins_into_an_include_is_refused(
     # No tag in any page names the outside page, yet BookStack includes it: the section's
     # text joins the "{{@" and "}}" around its tag once the block include splits the paragraph.
     assert SECRET in rendered(admin_client, host["id"])
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        message = await error(mcp, kind="page", id=host["id"], format="html")
+    assert message.startswith(f"Export refused: page {host['id']} may contain a page include")
+    assert SECRET not in message
+
+
+@pytest.mark.parametrize("between", ["</", "</b></"], ids=["lone", "beside-an-end-tag"])
+async def test_markup_libxml2_drops_in_a_page_saved_elsewhere_is_refused(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    books: Books,
+    tinker: Callable[[str], str],
+    between: str,
+) -> None:
+    # As libxml2 2.9 saves it: one comment. libxml2 2.13 ends the comment at "<!--->", leaves
+    # the end tag out of the text and drops the "</", which no name follows, so the text after
+    # it reads "{{@<id>}}".
+    stored = f"<p>Intro</p><p><!--->{{{between}{{@{books.outside_page}}}}}--></p>"
+    host = create(admin_client, "/pages", book_id=books.inside, name="Moved", html="<p>x</p>")
+    output = tinker(
+        'echo "rows=" . \\Illuminate\\Support\\Facades\\DB::table("entity_page_data")'
+        f'->where("page_id", {host["id"]})->update(["html" => \'{stored}\']) . PHP_EOL;'
+        'echo "libxml=" . LIBXML_DOTTED_VERSION . PHP_EOL;'
+    )
+    assert "rows=1" in output, output
+    if "libxml=2.13." in output:  # the libxml2 of the linuxserver images
+        assert SECRET in rendered(admin_client, host["id"])
 
     async with _mcp(bookstack, scope=books.scope) as mcp:
         message = await error(mcp, kind="page", id=host["id"], format="html")

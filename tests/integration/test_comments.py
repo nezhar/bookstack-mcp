@@ -259,18 +259,24 @@ async def test_anchored_comment_is_stored_and_resolves(
 async def test_anchor_on_a_markdown_page(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
-    markdown = "# Retention\n\nKeep logs for **six  months**, then delete them.\n\n- one\n- two\n"
+    markdown = (
+        "# Retention\n\nKeep logs for **six  months**, then delete them.\n\n- one\n- two\n\n"
+        "```sh\nmake purge\n```\n"
+    )
     page_id = create_page(admin_client, sandbox_book, markdown=markdown)
     async with mcp_client(bookstack) as mcp:
         added = await call(
             mcp, "add_comment", page_id=page_id, text="Too long?", quote="six months, then"
         )
         title = await call(mcp, "add_comment", page_id=page_id, text="Name", quote="Comments")
+        code = await error(mcp, "add_comment", page_id=page_id, text="x", quote="make purge")
         listed = await call(mcp, "list_comments", page_id=page_id)
 
     ref = read_comment(admin_client, added["id"])["content_ref"]
     assert STORED_REF.match(ref), ref
     assert read_comment(admin_client, title["id"])["content_ref"].startswith("bkmrk-page-title:")
+    # BookStack renders the fenced block as a <pre>, which its page view replaces.
+    assert code.startswith("The quote is in a code block (<pre>)")
     threads = by_id(listed["comments"])
     assert (threads[added["id"]]["quote"], threads[added["id"]]["quote_status"]) == (
         "six months, then",
@@ -418,7 +424,6 @@ ORDINARY_QUOTES = {
     "Nested": "bkmrk-ol",
     "Cell old": "bkmrk-t",
     "Quoted": "bkmrk-q",
-    "print(1)": "bkmrk-pre",
     "Task": "bkmrk-tasks",
 }
 
@@ -446,6 +451,25 @@ async def test_under_a_scope_anchors_above_an_include_resolve_in_the_page_view(
         ref = read_comment(admin_client, made[quote]["id"])["content_ref"]
         assert ref.startswith(f"{element_id}:")
         assert (resolve(view, ref).status, resolve(view, ref).quote) == ("resolved", quote)
+
+
+async def test_template_braces_do_not_limit_quotes_under_a_scope(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    scoped_books: tuple[int, int, int, int],
+) -> None:
+    read_book, write_book, _, _ = scoped_books
+    scope = f"book:{read_book}=read,book:{write_book}=write"
+    html = '<p id="bkmrk-greet">Hello {{ name }}, welcome aboard.</p><p id="bkmrk-end">Bye.</p>'
+    host = create_page(admin_client, write_book, html=html)
+    async with mcp_client(bookstack, scope=scope) as mcp:
+        added = await call(mcp, "add_comment", page_id=host, text="x", quote="welcome aboard")
+        listed = await call(mcp, "list_comments", page_id=host)
+
+    assert added["quote"] == "welcome aboard"
+    assert read_comment(admin_client, added["id"])["content_ref"].startswith("bkmrk-greet:")
+    [comment] = listed["comments"]
+    assert (comment["quote"], comment["quote_status"]) == ("welcome aboard", "resolved")
 
 
 @pytest.mark.parametrize("holder", ["em", "section"])

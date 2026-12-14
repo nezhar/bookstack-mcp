@@ -60,7 +60,7 @@ async def add_comment(
         Field(
             description="Anchor the comment to this passage: the page's text exactly as it "
             "reads (whitespace may differ), from within one paragraph, heading, list item or "
-            "table cell, long enough to appear only once.",
+            "table cell, not from a code block, long enough to appear only once.",
             min_length=1,
             max_length=QUOTE_MAX_CHARS,
         ),

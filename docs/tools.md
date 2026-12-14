@@ -87,7 +87,7 @@ Comments are visible to everyone who can see the page.
 | `page_id` | integer (≥ 1) | yes |  | The page's id. |
 | `text` | string (1-10000 chars) or null | no | `null` | The comment as plain text; each line becomes a paragraph. |
 | `reply_to` | integer (≥ 1) or null | no | `null` | Reply to the comment with this local_id (list_comments shows it), not its id. |
-| `quote` | string (1-1000 chars) or null | no | `null` | Anchor the comment to this passage: the page's text exactly as it reads (whitespace may differ), from within one paragraph, heading, list item or table cell, long enough to appear only once. |
+| `quote` | string (1-1000 chars) or null | no | `null` | Anchor the comment to this passage: the page's text exactly as it reads (whitespace may differ), from within one paragraph, heading, list item or table cell, not from a code block, long enough to appear only once. |
 | `archive_comment_id` | integer (≥ 1) or null | no | `null` | Instead of commenting: archive or unarchive the thread that starts with this comment (its id from list_comments). |
 | `archived` | boolean or null | no | `null` | With archive_comment_id: true archives the thread, false restores it. |
 
@@ -249,7 +249,10 @@ whether the re-read page holds the change (verified); it never contains the page
 
 Export a page, chapter or book as markdown, plain text, HTML or PDF, as BookStack does.
 
-Text comes in chunks: when truncated is true, call again with offset=next_offset. Prefer
+Text comes in chunks: when truncated is true, call again with offset=next_offset; those
+calls read the same export, kept 10 minutes after the last of them while the item, its
+pages and its chapters stay as they were (changes elsewhere, such as to an included page
+or an image file, go unnoticed); a note says when a chunk comes from a new one. Prefer
 markdown; HTML exports embed every image and style and get large. A PDF is attached as an
 embedded resource (application/pdf) up to the server's size limit; a larger one fails with
 a link to export it in BookStack. Exports need the "Export content" role permission.

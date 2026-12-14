@@ -23,6 +23,8 @@ from bookstack_mcp.content.anchor import (
     utf16_len,
 )
 
+from .growth import assert_linear
+
 STORED_REF = re.compile(r"^bkmrk-(.*?):\d+:(\d*-\d*)?$")
 """The pattern BookStack's `CommentRepo::create` stores refs for."""
 
@@ -117,6 +119,46 @@ def test_parse_keeps_script_text_and_ignores_stray_end_tags() -> None:
     assert spans(page)["a"] == 'Avar x = "</p>";B'
 
 
+def test_a_start_tag_closes_an_open_element_only_within_its_scope() -> None:
+    html = (
+        '<ul><li id="a">one<ul><li id="b">two<li id="c">three</ul>four</ul>'
+        '<p id="p">five<button><div id="d">six</div></button>seven</p>'
+        '<dl><dt id="t">term<div><dd id="e">def</div></dl>'
+    )
+    assert spans(PageText.parse(html)) == {
+        TITLE_ID: "",
+        "a": "onetwothreefour",  # an <li> in a nested list leaves the outer <li> open
+        "b": "two",
+        "c": "three",
+        "p": "fivesixseven",  # a <div> inside a <button> leaves the <p> around it open
+        "d": "six",
+        "t": "term",  # a <dd> closes the open <dt>, through a <div>
+        "e": "def",
+    }
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        "<hr>",  # closes an open <p>, if there is one before a <button> or <table>
+        "</p>",  # closes nothing: no <p> is open
+        "<li>x",  # closes an open <li> and an open <p>
+        "<dd>x",
+    ],
+)
+def test_parsing_deeply_nested_html_takes_linear_time(inner: str) -> None:
+    # Looking for the element a tag closes walked the open elements: 4,000 of these inside
+    # 4,000 <div> elements took about a second, 4.8 MB of <hr> inside 255 of them 37 s.
+    def page(count: int) -> str:
+        return "<div>" * count + inner * count + "</div>" * count
+
+    assert spans(PageText.parse('<div id="a">' + page(3) + "</div>")) == {
+        TITLE_ID: "",
+        "a": "xxx" if "x" in inner else "",
+    }
+    assert_linear(page, PageText.parse, size=500, max_size=50_000, base_seconds=0.01)
+
+
 def test_by_id_finds_the_first_element_with_an_id() -> None:
     page = PageText.parse('<p id="bkmrk-x">first</p><p id="bkmrk-x">second</p>')
     found = page.by_id("bkmrk-x")
@@ -166,16 +208,6 @@ BROWSER_REFS = [
         '<table id="bkmrk-t"><tbody><tr><td>A1</td><td>Cell B1 text</td></tr></tbody></table>',
         "B1 text",
         "bkmrk-t:7386792389911320:7-14",
-    ),
-    (
-        '<pre id="bkmrk-code">\n\nline one\nline two</pre>',
-        "line two",
-        "bkmrk-code:7629841439716578:10-18",
-    ),
-    (
-        '<pre id="bkmrk-code"><code class="language-py">\nx = 1\ny = 2</code></pre>',
-        "y = 2",
-        "bkmrk-code:6534406992853026:7-12",
     ),
     (
         '<p id="bkmrk-p">before<div id="bkmrk-d">inside div</div>after</p><p id="bkmrk-q">tail</p>',
@@ -311,6 +343,61 @@ def test_shadowed_element_falls_back_to_its_anchorable_parent() -> None:
     assert anchor.content_ref.endswith(":0-8")
 
 
+CODE_PAGE = (
+    '<p id="bkmrk-run">Run this:</p>'
+    '<pre id="bkmrk-make"><code class="language-sh">make install</code></pre>'
+    '<pre><code id="bkmrk-code">make check</code></pre>'
+    '<div id="bkmrk-box"><p>Then this:</p><pre>make clean</pre></div>'
+    '<div id="bkmrk-tip"><p id="bkmrk-tip-text">Tip: one target</p><pre>make all</pre></div>'
+)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("quote", ["make install", "make check", "Then this", "make clean"])
+def test_a_quote_in_or_around_a_code_block_is_refused(scoped: bool, quote: str) -> None:
+    # BookStack's page view replaces each <pre> with a code viewer once it has loaded: the
+    # elements inside are gone, and the text of those around it changes.
+    raw_html = CODE_PAGE + ("<p>{{@90}}</p>" if scoped else "")
+    page = anchor_text({"name": "P", "raw_html": raw_html, "html": CODE_PAGE}, scoped=scoped)
+    with pytest.raises(AnchorError, match=r"code block \(<pre>\)"):
+        find_anchor(page, quote)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_a_quote_beside_a_code_block_is_anchored(scoped: bool) -> None:
+    raw_html = CODE_PAGE + ("<p>{{@90}}</p>" if scoped else "")
+    page = anchor_text({"name": "P", "raw_html": raw_html, "html": CODE_PAGE}, scoped=scoped)
+    assert find_anchor(page, "Run this").element_id == "bkmrk-run"
+    assert find_anchor(page, "one target").element_id == "bkmrk-tip-text"
+
+
+def test_a_code_block_in_a_template_does_not_count() -> None:
+    page = PageText.parse('<div id="bkmrk-tpl">Not code<template><pre>make</pre></template></div>')
+    assert find_anchor(page, "Not code").element_id == "bkmrk-tpl"  # a template is not shown
+
+
+@pytest.mark.parametrize(
+    ("html", "ref", "quote"),
+    [
+        # Refs the page view made (as for test_find_anchor_matches_the_page_view) before
+        # its code viewer replaced the <pre>.
+        (
+            '<pre id="bkmrk-code">\n\nline one\nline two</pre>',
+            "bkmrk-code:7629841439716578:10-18",
+            "line two",
+        ),
+        (
+            '<pre id="bkmrk-code"><code class="language-py">\nx = 1\ny = 2</code></pre>',
+            "bkmrk-code:6534406992853026:7-12",
+            "y = 2",
+        ),
+    ],
+)
+def test_an_anchor_in_a_code_block_still_resolves(html: str, ref: str, quote: str) -> None:
+    resolved = resolve(PageText.parse(html, title="Page"), ref)
+    assert (resolved.status, resolved.quote) == ("resolved", quote)
+
+
 def test_refs_longer_than_bookstack_stores_are_refused() -> None:
     long_id = "bkmrk-" + "x" * MAX_REF_LENGTH
     page = PageText.parse(f'<p id="{long_id}">Some text</p>')
@@ -368,6 +455,24 @@ def test_with_a_scope_a_page_without_includes_uses_the_rendered_html() -> None:
     text = anchor_text(page, scoped=True)
     assert "Shown" in text.text
     assert text.limit is None
+
+
+def test_rendered_html_is_parsed_without_the_stored_source_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What BookStack may show differently from a stored source only matters there, and
+    # tracking it made parsing rendered html 15 to 45 % slower.
+    def checked(*args: object) -> bool:
+        raise AssertionError("a stored-source check ran on rendered html")
+
+    monkeypatch.setattr(anchor_module._Builder, "_valid", checked)
+    monkeypatch.setattr(anchor_module._Builder, "_spoil", checked)
+    rendered = '<p id="bkmrk-a">Shown <b>text</b><!-- note --><button>x</button></p><br>'
+    page = {"name": "P", "raw_html": "<p>Text</p>", "html": rendered}
+    for scoped in (False, True):
+        text = anchor_text(page, scoped=scoped)
+        assert text.limit is None
+        assert find_anchor(text, "Shown text").element_id == "bkmrk-a"
 
 
 def test_with_a_scope_a_page_without_stored_html_has_only_its_title() -> None:
@@ -443,7 +548,18 @@ def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() 
         ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{{@90}}"),
         # BookStack may read an include in these: in UTF-7, "+AHsAewBA-" is "{{@"
         ('<meta charset="utf-7"><p id="bkmrk-a">Own text</p><p>+AHsAewBA-90+AH0AfQ-</p>', None),
-        ('<p id="bkmrk-a">Own text</p><p>Hello {{ name }}</p>', None),
+        # libxml2 drops what lies between the braces and the @
+        ('<p id="bkmrk-a">Own text</p><p>{{&#0;@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>{\x01{@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{&#xD800;{@90}}"),
+        # libxml2 up to 2.13 drops `</` and `<?` when no name follows them; 2.9 saves the
+        # comment as written, and 2.13 ends it at `<!--->`, so the tag is read there.
+        ('<p id="bkmrk-a">Own text</p><p>{{</@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p><!--->{{</@90}}--></p>', None),
+        ('<p id="bkmrk-a">Own text</p><p><!--->{<?{@90}}--></p>', None),
+        # A real end tag beside a lone `</` or `<?` stays markup.
+        ('<p id="bkmrk-a">Own text</p><p><!--->{</b></{@90}}--></p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>{<?{</b>@90}}</p>', None),
     ],
 )
 def test_include_tags_are_found_in_the_whole_stored_source(
@@ -457,6 +573,28 @@ def test_include_tags_are_found_in_the_whole_stored_source(
         assert text.limit == text.content_start
         with pytest.raises(AnchorError, match="only the title of this page can be quoted"):
             find_anchor(text, "Own text")
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "markdown"),
+    [
+        ('<p id="bkmrk-a">Hello {{ name }}</p>', None),
+        ('<p id="bkmrk-a">Hello {{name}} and {<b>x</b>{</p>', None),
+        ('<pre><code>{{ "@" }}</code></pre><p id="bkmrk-a">Hello</p>', None),
+        ('<p id="bkmrk-a">Hello</p>', "Hello {{ name }}"),
+    ],
+)
+def test_braces_no_include_tag_can_start_with_do_not_count(
+    raw_html: str, markdown: str | None
+) -> None:
+    # Every include tag starts with {{@: without an @ after the braces, BookStack resolves
+    # nothing, and the page view's text is used under a scope as well.
+    html = '<p id="bkmrk-a">Hello shown</p>'
+    page = anchor_text(
+        {"name": "P", "raw_html": raw_html, "markdown": markdown, "html": html}, scoped=True
+    )
+    assert page.limit is None
+    assert find_anchor(page, "Hello shown").element_id == "bkmrk-a"
 
 
 # -- under a scope, a page with includes: its stored source only -------------------------
@@ -583,7 +721,6 @@ def test_ordinary_content_above_an_include_is_anchored_on_its_stored_source() ->
         ("Nested", "bkmrk-ol"),
         ("Cell old", "bkmrk-t"),
         ("Quoted", "bkmrk-q"),
-        ("print(1)", "bkmrk-pre"),
         ("Task", "bkmrk-tasks"),
         ("In a div", "bkmrk-d"),
         ("An  image", "bkmrk-void"),
