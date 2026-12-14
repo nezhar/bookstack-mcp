@@ -73,26 +73,45 @@ def unregistered(request: httpx2.Request) -> list[str]:
     return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields)]
 
 
+class RegistryCheck:
+    """A fake BookStack's handler for `httpx2.MockTransport` that first notes what each request
+    sends outside `bookstack_mcp.client.endpoints`; `verify()` fails the test if anything.
+
+    Every request a tool sends must be in the registry the contract test checks against
+    BookStack's API docs. `bookstack_client` checks every protocol test this way; wrap the
+    handler of a transport built in a test the same way.
+    """
+
+    def __init__(self, handler: Callable[[httpx2.Request], Any]) -> None:
+        self.handler = handler
+        self.outside: list[str] = []
+
+    def __call__(self, request: httpx2.Request) -> Any:
+        self.outside += unregistered(request)
+        return self.handler(request)
+
+    def verify(self) -> None:
+        assert not self.outside, (
+            "requests outside bookstack_mcp.client.endpoints; register them there: "
+            f"{sorted(set(self.outside))}"
+        )
+
+
 @dataclass
 class FakeBookStack:
     """Canned responses by `(method, path)`; unknown routes answer 404 like BookStack.
 
-    A callable body is called with the request, for answers that depend on its query. A
-    request to an endpoint, or with a field, missing from `bookstack_mcp.client.endpoints`
-    fails the test: every request a tool sends must be in the registry the contract test
-    checks against BookStack's API docs.
+    A callable body is called with the request, for answers that depend on its query.
     """
 
     routes: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
     requests: list[httpx2.Request] = field(default_factory=list)
-    outside_registry: list[str] = field(default_factory=list)
 
     def add(self, method: str, path: str, body: Any, status: int = 200) -> None:
         self.routes[(method.upper(), path)] = (status, body)
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
-        self.outside_registry += unregistered(request)
         status, body = self.routes.get(
             (request.method, request.url.path),
             (404, {"error": {"code": 404, "message": "Not found"}}),
@@ -103,22 +122,24 @@ class FakeBookStack:
 
 
 @pytest.fixture
-def fake_bookstack() -> Iterator[FakeBookStack]:
-    fake = FakeBookStack()
-    yield fake
-    assert not fake.outside_registry, (
-        "requests outside bookstack_mcp.client.endpoints; register them there: "
-        f"{sorted(set(fake.outside_registry))}"
-    )
+def fake_bookstack() -> FakeBookStack:
+    return FakeBookStack()
 
 
 @pytest.fixture
-async def bookstack_client(fake_bookstack: FakeBookStack) -> AsyncIterator[BookStackClient]:
+def registry_check(fake_bookstack: FakeBookStack) -> RegistryCheck:
+    return RegistryCheck(fake_bookstack.handler)
+
+
+@pytest.fixture
+async def bookstack_client(registry_check: RegistryCheck) -> AsyncIterator[BookStackClient]:
+    """The client on `fake_bookstack` (or a module's own fake), through `registry_check`."""
     client = BookStackClient(
-        BASE_URL, "id", "secret", transport=httpx2.MockTransport(fake_bookstack.handler)
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(registry_check)
     )
     yield client
     await client.aclose()
+    registry_check.verify()
 
 
 MakeServer = Callable[..., FastMCP[Any]]

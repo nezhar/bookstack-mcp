@@ -13,7 +13,14 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.browse import browse, escape_like
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
+from .conftest import (
+    BASE_URL,
+    FakeBookStack,
+    MakeServer,
+    RegistryCheck,
+    make_settings,
+    system_info,
+)
 
 
 async def _call(make_server: MakeServer, args: dict[str, Any]) -> Any:
@@ -234,7 +241,8 @@ async def test_library_stops_the_other_list_when_one_fails(failing: str, scope: 
         await other_started.wait()
         return httpx2.Response(403, json={"error": {"code": 403, "message": "No list for you"}})
 
-    transport = httpx2.MockTransport(handler)
+    check = RegistryCheck(handler)
+    transport = httpx2.MockTransport(check)
     async with BookStackClient(BASE_URL, "id", "secret", transport=transport) as client:
         server = build_server(make_settings(scope=scope), client, system_info(), tools=[browse])
         async with Client(server) as mcp:
@@ -243,3 +251,4 @@ async def test_library_stops_the_other_list_when_one_fails(failing: str, scope: 
             assert other_cancelled.is_set()
     assert result.is_error
     assert result.content[0].text.startswith("BookStack error (HTTP 403): No list for you")
+    check.verify()

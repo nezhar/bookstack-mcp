@@ -1,10 +1,30 @@
-"""The fake BookStack reports requests the endpoint registry does not list."""
+"""The protocol tests' client reports requests the endpoint registry does not list."""
 
 from typing import Any
 
 import httpx2
+import pytest
 
-from .conftest import BASE_URL, unregistered
+from bookstack_mcp.client import BookStackClient
+
+from .conftest import BASE_URL, RegistryCheck, unregistered
+
+
+class OwnFake:
+    """A module's own fake BookStack, as some protocol modules have: it answers every request
+    itself, without the shared `FakeBookStack`."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
+        self.paths.append(request.url.path)
+        return httpx2.Response(200, json={})
+
+
+@pytest.fixture
+def fake_bookstack() -> OwnFake:
+    return OwnFake()
 
 
 def _request(method: str, path: str, **kwargs: Any) -> httpx2.Request:
@@ -47,3 +67,16 @@ def test_query_fields_count_and_list_parameters_do_not() -> None:
     assert unregistered(search) == []
     tags = _request("GET", "/api/tags/values-for-name", params={"name": "a", "value": "b"})
     assert unregistered(tags) == ["GET api/tags/values-for-name: field 'value'"]
+
+
+async def test_requests_to_a_module_s_own_fake_are_checked(
+    bookstack_client: BookStackClient, registry_check: RegistryCheck, fake_bookstack: OwnFake
+) -> None:
+    await bookstack_client.get_json("/pages/1/export/zip")
+    await bookstack_client.put_json("/pages/1", {"markdwn": "x"})
+    assert fake_bookstack.paths == ["/api/pages/1/export/zip", "/api/pages/1"]
+    with pytest.raises(AssertionError, match="register them there") as failed:
+        registry_check.verify()
+    assert "GET /api/pages/1/export/zip" in str(failed.value)
+    assert "PUT api/pages/{id}: field 'markdwn'" in str(failed.value)
+    registry_check.outside.clear()

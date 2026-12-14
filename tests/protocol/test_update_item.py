@@ -16,7 +16,14 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_item import update_item
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
+from .conftest import (
+    BASE_URL,
+    FakeBookStack,
+    MakeServer,
+    RegistryCheck,
+    make_settings,
+    system_info,
+)
 
 STRUCTURE = "structure"
 MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
@@ -375,7 +382,8 @@ async def test_shelf_changes_wait_for_each_other(fake_bookstack: FakeBookStack) 
         await asyncio.sleep(0.05)  # both calls would read the shelf before either writes
         return fake_bookstack.handler(request)
 
-    transport = httpx2.MockTransport(slow)
+    check = RegistryCheck(slow)
+    transport = httpx2.MockTransport(check)
     async with BookStackClient(BASE_URL, "id", "secret", transport=transport) as client:
         settings = make_settings(toolsets=STRUCTURE)
         server = build_server(settings, client, system_info(), tools=[update_item])
@@ -386,6 +394,7 @@ async def test_shelf_changes_wait_for_each_other(fake_bookstack: FakeBookStack) 
             )
     assert sorted(store.books) == [1, 2, 3]
     assert [out.structured_content["verified"] for out in outs] == [True, True]
+    check.verify()
 
 
 # -- the scope -------------------------------------------------------------------------
