@@ -549,6 +549,18 @@ def _scan_markdown(
                 table_pipe = any("|" in header for header in above.lines)
                 table, table_quotes = column, marks
                 continue
+            if (
+                above is not None
+                and above.column == column
+                and above.quotes > marks
+                and inner.strip(" \t")
+                and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
+            ):
+                # Fewer quote markers than the paragraph's, and no block: a lazy continuation
+                # line of it, which no delimiter row after it can make a table.
+                above.lines.append(inner.strip(" \t"))
+                para = above
+                continue
             quoted = _MD_QUOTE.sub("", rest, count=1)
             if quoted.strip(" \t") and _block_start(
                 quoted, interrupts=False, paragraph=False, lazy=False

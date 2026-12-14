@@ -506,6 +506,15 @@ _TABLE_LINES = [
     ("> x | y\n> --- | ---\n<br>\n# Hidden\n", ["Hidden"], [], []),
     # A quote marker alone is a blank line in the quote: it ends the table.
     ("> x | y\n> --- | ---\n>\nTitle\n---\n", ["Title"], ["Title"], ["Title"]),
+    # A line with fewer quote markers than the paragraph above goes on with it lazily, so the
+    # delimiter row after it makes no table.
+    (
+        "# Intro\n\n> > Q: a | b\n> c | d\n> --- | ---\n<br>\n## Setup\n",
+        ["Intro", "Setup"],
+        ["Intro", "Setup"],
+        ["Intro", "Setup"],
+    ),
+    ("> > x | y\n  > q | r\n>   --- | ---\n<span> | x\n  ===\n", [], [], []),
 ]
 
 
@@ -609,6 +618,7 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
         "{q}x | y\n{q}--- | ---\n{q}a | b\n{q}# B | C\nlazy | row\n",  # deep quotes
         "> x | y\n> --- | ---\n" + "> a | b\n{q}\n" * 4,  # rows with many markers
         "- {q}x | y\n  {q}--- | ---\n  {q}a | b\n  <br>\n",  # quotes in a list item
+        "{q}x | y\n" + "> a | b\n" * 4 + "> --- | ---\n<br>\n",  # lazy quoted lines
     ],
 )
 @pytest.mark.parametrize("tables", ["pipe", "contained", "no_block"])
