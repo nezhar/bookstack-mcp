@@ -349,6 +349,9 @@ def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str, 
         # A blank line below the heading already does.
         ("# H\n\nPara\n", "H", "\n", "# H\nNew text\n\nPara\n"),
         ("# H", "H", "\n", "# H\nNew text"),
+        # Spaces and tabs before the separator's line break end the heading line.
+        ("# H\nPara\n", "H", " \t\n", "# H \t\nNew text\n\nPara\n"),
+        ("Intro\n===\nPara\n", "Intro", "  \r\n", "Intro\n===  \r\nNew text\n\nPara\n"),
     ],
 )
 def test_after_heading_markdown_keeps_a_blank_line_after_the_content(
@@ -361,8 +364,10 @@ def test_after_heading_markdown_keeps_a_blank_line_after_the_content(
     assert [h.text for h in build_outline(out, "markdown")] == [section]
 
 
-@pytest.mark.parametrize("separator", ["", " ", "\t", " -- "])
-def test_after_heading_markdown_refuses_a_separator_without_a_line_break(separator: str) -> None:
+@pytest.mark.parametrize("separator", ["", " ", "\t", " -- ", "x\n", " -- \n\n", "\u00a0\n"])
+def test_after_heading_markdown_refuses_a_separator_not_starting_with_a_line_break(
+    separator: str,
+) -> None:
     with pytest.raises(InvalidArgument, match="line break"):
         insert(
             "# H\nPara\n",

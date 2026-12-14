@@ -37,6 +37,8 @@ _BLANK_LINE = re.compile(r"\n[ \t]*(?:\r?\n)+")
 _STARTS_BLANK = re.compile(r"[ \t]*(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)")
 _LINE_BREAK = re.compile(r"^(?:\r\n|\r|\n)")
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+# What a separator below a markdown heading starts with: the end of the heading line.
+_ENDS_LINE = re.compile(r"[ \t]*(?:\r\n|\r|\n)")
 # A line break followed by a line with something on it.
 _BEFORE_LINE = re.compile(r"(?:\r\n|\r(?!\n)|\n)(?=[^\r\n])")
 # An HTML start tag; quoted attribute values may hold '>'.
@@ -82,9 +84,10 @@ def insert(
     to a blank line, or to one line break when the content continues the list or table the
     text ends with (``outline.continued_block``): a blank line would make the list loose
     or end the table. For HTML it defaults to ``"\\n"``. Below a markdown heading it must
-    hold a line break, or the content would join the heading line, and text right below
-    the heading is kept a blank line away from the content (a line break when the content
-    ends in an item of the list there), whatever the separator. On an HTML page, content
+    start with a line break (after spaces or tabs at most), or what comes before one would
+    join the heading line; text right below the heading is kept a blank line away from the
+    content (a line break when the content ends in an item of the list there), whatever the
+    separator. On an HTML page, content
     with no HTML tag is treated as plain text and wrapped in escaped ``<p>`` paragraphs.
     Raises ``InvalidArgument``, ``SectionNotFound`` or ``SectionAmbiguous``.
     """
@@ -105,10 +108,11 @@ def insert(
     join = separator is None and field == "markdown"  # pick the separator from the text
     if separator is None:
         separator = "\n\n" if field == "markdown" else "\n"
-    elif field == "markdown" and position == "after_heading" and not _NEWLINE.search(separator):
+    elif field == "markdown" and position == "after_heading" and not _ENDS_LINE.match(separator):
         raise InvalidArgument(
-            'With position "after_heading" on a markdown page, separator must hold a line '
-            "break: without one, the content would join the heading line."
+            'With position "after_heading" on a markdown page, separator must start with a '
+            "line break (spaces or tabs may come before it): anything else before it would "
+            "join the heading line."
         )
     content = prepare_content(content, field)
 

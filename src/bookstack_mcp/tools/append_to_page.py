@@ -74,7 +74,8 @@ async def append_to_page(
                 "because BookStack's markdown makes a list with blank lines between items "
                 "loose (each item a paragraph) and ends a table at a blank line (a row "
                 'after it is text). Default for HTML: a newline. With "after_heading" on '
-                "a markdown page it must hold a line break, and a blank line separates the "
+                "a markdown page it must start with a line break (spaces or tabs may come "
+                "before it), and a blank line separates the "
                 "content from text right below the heading."
             )
         ),
