@@ -291,14 +291,67 @@ def _equal(stored: str, sent: str, field: SourceField) -> tuple[bool, int]:
 
 
 def _around_embedded_images(markdown: str) -> list[str]:
-    """Split ``markdown`` around the data URIs of its embedded images, as BookStack finds them."""
+    """Split ``markdown`` around the data URIs of its embedded images, where BookStack
+    replaces them: every occurrence of each URI, wherever it is, one URI after another."""
     uris = _embedded_image_uris(markdown)
     if not uris or _MARKER in markdown:
         return [markdown]
-    # BookStack replaces every occurrence of each data URI, wherever it is, one after another.
-    for uri in uris:
-        markdown = markdown.replace(uri, _MARKER)
-    return markdown.split(_MARKER)
+    spans = _replaced_spans(markdown, uris)
+    if spans is None:
+        for uri in uris:
+            markdown = markdown.replace(uri, _MARKER)
+        return markdown.split(_MARKER)
+    pieces, at = [], 0
+    for start, end in spans:
+        pieces.append(markdown[at:start])
+        at = end
+    pieces.append(markdown[at:])
+    return pieces
+
+
+def _replaced_spans(markdown: str, uris: list[str]) -> list[tuple[int, int]] | None:
+    """Where replacing each of ``uris`` everywhere in turn replaces them, found in one pass
+    over ``markdown`` rather than one per URI; ``None`` when a run (below) holds another.
+
+    A data URI can only occur where one starts, as the start of the run from there to the
+    next ``)``, space, line feed or ``"`` (past the ``data:image/...;base64,`` that starts it).
+    While no run holds another, the runs lie apart, and the URI replaced in a run is the
+    first of ``uris`` that starts it.
+    """
+    runs: list[tuple[int, str]] = []
+    at = run_end = 0
+    while (start := markdown.find("data:image/", at)) != -1:
+        at = start + 1
+        found = _MD_DATA_URI.match(markdown, start)
+        if found is None:
+            continue
+        if start < run_end:
+            return None
+        end = _MD_DATA_URI_END.search(markdown, found.end())
+        run_end = len(markdown) if end is None else end.start()
+        runs.append((start, markdown[start:run_end]))
+    first: dict[str, int] = {}
+    for index, uri in enumerate(uris):
+        first.setdefault(uri, index)
+    # Sorted, the URIs a run starts with come before it, each starting the next, and every
+    # entry between starts with them too: a stack holds them as the sweep reaches the run.
+    entries = sorted(
+        [(uri, False, index) for uri, index in first.items()]
+        + [(run, True, number) for number, (_, run) in enumerate(runs)]
+    )
+    chain: list[tuple[str, int, int]] = []  # each URI, and the first URI's index and length
+    replaced: dict[int, int] = {}  # run number -> length of the URI replaced in it
+    for text, is_run, value in entries:
+        while chain and not text.startswith(chain[-1][0]):
+            chain.pop()
+        if is_run:
+            if chain:
+                replaced[value] = chain[-1][2]
+        elif chain and chain[-1][1] < value:
+            chain.append((text, chain[-1][1], chain[-1][2]))
+        else:
+            chain.append((text, value, len(text)))
+    return [(runs[n][0], runs[n][0] + length) for n, length in sorted(replaced.items())]
 
 
 def _embedded_image_uris(markdown: str) -> list[str]:

@@ -4,9 +4,12 @@ from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
+    _MARKER,
     Checks,
     Removed,
     Verification,
+    _around_embedded_images,
+    _embedded_image_uris,
     checks_for_edits,
     checks_for_insert,
     contains,
@@ -465,6 +468,43 @@ def test_full_markdown_replacement_allows_for_extracted_images(
     sent: str, stored: str, verified: bool
 ) -> None:
     assert verify(stored, "markdown", Checks([], [], must_equal=sent)).verified is verified
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "![a](data:image/png;base64,AA) ![b](data:image/png;base64,BB) data:image/png;base64,BB",
+        "![a](data:image/png;base64,AA==) ![b](data:image/png;base64,AA==)",
+        # The first URI starts the second's run: it is replaced there, and the second is not.
+        "![a](data:image/png;base64,AB) ![b](data:image/png;base64,ABCD)",
+        "![b](data:image/png;base64,ABCD) ![a](data:image/png;base64,AB) x",
+        "data:image/png;base64,AB ![a](data:image/png;base64,AB)\ndata:image/png;base64,ABC",
+        '![a](data:image/a b;base64,AA) data:image/a b;base64,AA"',
+        # A run holding another URI start.
+        "![a](data:image/png;base64,AAdata:image/png;base64,BB) ![b](data:image/png;base64,BB)",
+    ],
+)
+def test_embedded_images_are_found_where_replacing_each_uri_in_turn_finds_them(
+    markdown: str,
+) -> None:
+    expected = markdown
+    for uri in _embedded_image_uris(markdown):
+        expected = expected.replace(uri, _MARKER)
+    assert _around_embedded_images(markdown) == expected.split(_MARKER)
+
+
+def test_markdown_with_many_embedded_images_is_checked_in_linear_time() -> None:
+    def page(count: int) -> tuple[str, str]:
+        uris = [f"data:image/png;base64,{n:08d}{'A' * 400}" for n in range(count)]
+        stored = "\n".join(f"![{n}]({UPLOAD})" for n in range(count))
+        return stored, "\n".join(f"![{n}]({uri})" for n, uri in enumerate(uris))
+
+    def verified(stored_and_sent: tuple[str, str]) -> bool:
+        stored, sent = stored_and_sent
+        return verify(stored, "markdown", Checks([], [], must_equal=sent)).verified
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=10, max_size=100_000, base_seconds=0.02)
 
 
 def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
