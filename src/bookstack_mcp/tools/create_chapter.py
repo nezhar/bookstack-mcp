@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body, template_note
-from bookstack_mcp.tools.create_page import TagInput
+from bookstack_mcp.tools.create_page import NAME_LIMIT, TagInput, name_limit
 
 
 class CreatedChapter(BaseModel):
@@ -23,7 +23,11 @@ class CreatedChapter(BaseModel):
 @tool(Toolset.STRUCTURE, write=True)
 async def create_chapter(
     book_id: Annotated[int, Field(description="The book to create the chapter in.", ge=1)],
-    name: Annotated[str, Field(description="The chapter's name.", min_length=1, max_length=255)],
+    name: Annotated[
+        str,
+        Field(description=f"The chapter's name, {NAME_LIMIT}.", min_length=1),
+        name_limit("chapter name"),
+    ],
     description: Annotated[
         str | None,
         Field(description="Plain-text description of the chapter.", max_length=DESCRIPTION_MAX),

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.scope import ScopeError
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.create_page import TagInput
+from bookstack_mcp.tools.create_page import NAME_LIMIT, TagInput, name_limit
 
 DESCRIPTION_MAX = 1900
 """BookStack's limit for a plain-text `description` on books, chapters and shelves."""
@@ -42,7 +42,11 @@ def template_note(item: Mapping[str, Any], template_id: int | None, what: str) -
 
 @tool(Toolset.STRUCTURE, write=True, instance_wide=True)
 async def create_book(
-    name: Annotated[str, Field(description="The book's name.", min_length=1, max_length=255)],
+    name: Annotated[
+        str,
+        Field(description=f"The book's name, {NAME_LIMIT}.", min_length=1),
+        name_limit("book name"),
+    ],
     description: Annotated[
         str | None,
         Field(description="Plain-text description of the book.", max_length=DESCRIPTION_MAX),

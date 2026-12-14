@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import secrets
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import httpx2
@@ -13,16 +15,29 @@ from fastmcp import Client, FastMCP
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.update_page import update_page
+from bookstack_mcp.tools.create_page import NAME_MAX_CHARS
+from bookstack_mcp.tools.update_page import DEFAULT_CHANGELOG, update_page
 
-from .conftest import BookStackInstance, _expect, api
+from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
+from .test_create_page import _has_changelog, _revision_summary
 
 pytestmark = pytest.mark.integration
 
+# A role that may update pages but not change the page editor ("editor-change").
+UPDATER = Credentials("bsmcp-it-updater-00000000000000", "bsmcp-it-updater-secret-0000000")
+UPDATER_EMAIL = "updater@example.test"
+UPDATER_ROLE = "MCP Updater without editor-change"
+UPDATER_PERMISSIONS = [
+    "access-api",
+    "bookshelf-view-all",
+    "book-view-all",
+    "chapter-view-all",
+    "page-view-all",
+    "page-update-all",
+]
 
-@pytest.fixture
-async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
-    creds = bookstack.admin
+
+async def _server(bookstack: BookStackInstance, creds: Credentials) -> AsyncIterator[FastMCP[Any]]:
     settings = Settings(
         url=bookstack.base_url,
         token_id=creds.token_id,
@@ -32,6 +47,43 @@ async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
     async with BookStackClient(bookstack.base_url, creds.token_id, creds.token_secret) as client:
         system = await client.system()
         yield build_server(settings, client, system, tools=[update_page])
+
+
+@pytest.fixture
+async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
+    async for built in _server(bookstack, bookstack.admin):
+        yield built
+
+
+@pytest.fixture(scope="module")
+def updater(admin_client: httpx2.Client) -> Credentials:
+    """A user whose role may update pages but lacks "editor-change", with an API token."""
+    roles = api(admin_client, "GET", "/roles", params={"filter[display_name]": UPDATER_ROLE})
+    found = _expect(roles, 200)["data"]
+    if found:
+        role_id = found[0]["id"]
+    else:
+        body = {"display_name": UPDATER_ROLE, "permissions": UPDATER_PERMISSIONS}
+        role_id = _expect(api(admin_client, "POST", "/roles", json=body), 200)["id"]
+    users = api(admin_client, "GET", "/users", params={"filter[email]": UPDATER_EMAIL})
+    if not _expect(users, 200)["data"]:
+        body = {
+            "name": "MCP Updater",
+            "email": UPDATER_EMAIL,
+            "password": secrets.token_urlsafe(18),
+            "roles": [role_id],
+        }
+        _expect(api(admin_client, "POST", "/users", json=body), 200)
+    _provision_token(UPDATER_EMAIL, UPDATER)
+    return UPDATER
+
+
+@pytest.fixture
+async def updater_server(
+    bookstack: BookStackInstance, updater: Credentials
+) -> AsyncIterator[FastMCP[Any]]:
+    async for built in _server(bookstack, updater):
+        yield built
 
 
 @pytest.fixture
@@ -72,6 +124,42 @@ async def test_rename(server: FastMCP[Any], admin_client: httpx2.Client, sandbox
     assert result.structured_content["updated_at"] == stored["updated_at"]
 
 
+async def test_rename_is_limited_to_what_bookstack_keeps(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="Body text.")
+    # Why: BookStack accepts a name of up to 255 characters and stores the first 191.
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": "p" * 200}), 200)
+    assert read_page(admin_client, page["id"])["name"] == "p" * NAME_MAX_CHARS
+
+    longest = "n" * NAME_MAX_CHARS
+    result = await update(server, page_id=page["id"], name=" " + longest + "\ufeff")
+    assert not result.is_error, result.content
+    assert result.structured_content["verified"] is True
+    assert read_page(admin_client, page["id"])["name"] == longest
+
+    result = await update(server, page_id=page["id"], name=longest + "x")
+    assert result.is_error
+    assert f"only the first {NAME_MAX_CHARS}" in result.content[0].text
+    assert read_page(admin_client, page["id"])["name"] == longest
+
+
+async def test_blank_name_is_refused(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="Body text.")
+    # Why: BookStack trims the name of an update and stores an empty one.
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": " \u200b "}), 200)
+    assert read_page(admin_client, page["id"])["name"] == ""
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"name": "Named"}), 200)
+
+    result = await update(server, page_id=page["id"], name="\u3000\ufeff")
+
+    assert result.is_error
+    assert "page name must not be blank" in result.content[0].text
+    assert read_page(admin_client, page["id"])["name"] == "Named"
+
+
 async def test_replace_markdown_content(
     server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
@@ -93,6 +181,31 @@ async def test_replace_markdown_content(
     assert stored["markdown"] == "# New\n\nA new body text."
     assert stored["revision_count"] == before["revision_count"] + 1
     assert data["revision_count"] == stored["revision_count"]
+
+
+@pytest.mark.parametrize("changelog", [None, "Reworded the intro"])
+async def test_changelog_is_the_revision_note(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    tinker: Callable[[str], str],
+    changelog: str | None,
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="The old intro.")
+    args = {} if changelog is None else {"changelog": changelog}
+
+    result = await update(server, page_id=page["id"], markdown="The new intro.", **args)
+
+    assert not result.is_error, result.content
+    notes = result.structured_content["notes"]
+    if _has_changelog(admin_client):
+        assert notes == []
+        assert _revision_summary(tinker, page["id"]) == (changelog or DEFAULT_CHANGELOG)
+    else:
+        # BookStack 26.05 takes no revision note: say so only when one was given.
+        assert len(notes) == (0 if changelog is None else 1)
+        assert all(note.startswith("changelog not sent") for note in notes)
+    assert read_page(admin_client, page["id"])["markdown"] == "The new intro."
 
 
 async def test_replacement_under_half_the_size_needs_allow_shrink(
@@ -128,6 +241,66 @@ async def test_tags_are_replaced(
     assert stored == {("status", "final"), ("x", "")}
     returned = {(t["name"], t["value"]) for t in result.structured_content["tags"]}
     assert returned == stored
+
+
+async def test_tags_are_cleared_with_an_empty_list(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    tags = [{"name": "status", "value": "draft"}, {"name": "team", "value": "docs"}]
+    page = create_page(admin_client, sandbox_book, markdown="Text.", tags=tags)
+
+    result = await update(server, page_id=page["id"], tags=[])
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["changed"], data["tags"]) == (True, ["tags"], [])
+    stored = read_page(admin_client, page["id"])
+    assert stored["tags"] == []
+    assert stored["markdown"] == "Text."
+
+
+async def test_priority_sets_the_place_in_the_book(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    first = create_page(admin_client, sandbox_book, markdown="One.")
+    second = create_page(admin_client, sandbox_book, markdown="Two.")
+    priority = read_page(admin_client, second["id"])["priority"] + 5
+
+    result = await update(server, page_id=first["id"], priority=priority)
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["changed"]) == (True, ["priority"])
+    assert read_page(admin_client, first["id"])["priority"] == priority
+    book = _expect(api(admin_client, "GET", f"/books/{sandbox_book}"), 200)
+    assert [item["id"] for item in book["contents"]] == [second["id"], first["id"]]
+
+
+@pytest.mark.parametrize(
+    "args", [{"name": "Too late"}, {"markdown": "A replacement written too late."}]
+)
+async def test_page_changed_since_the_read_is_refused(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int, args: dict[str, str]
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="The first text.")
+    read = read_page(admin_client, page["id"])
+    await asyncio.sleep(1.1)  # updated_at has whole seconds
+    other = {"markdown": "Someone else's text."}
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json=other), 200)
+    changed = read_page(admin_client, page["id"])
+    assert changed["updated_at"] != read["updated_at"]
+
+    result = await update(
+        server, page_id=page["id"], expected_updated_at=read["updated_at"], **args
+    )
+
+    assert result.is_error
+    message = result.content[0].text
+    assert "changed since it was read" in message
+    assert read["updated_at"] in message and changed["updated_at"] in message
+    after = read_page(admin_client, page["id"])
+    assert (after["name"], after["markdown"]) == (changed["name"], "Someone else's text.")
+    assert after["updated_at"] == changed["updated_at"]
 
 
 async def test_move_between_books_and_into_a_chapter(
@@ -181,6 +354,56 @@ async def test_format_change_is_refused_without_the_flag(
     stored = read_page(admin_client, page["id"])
     assert stored["markdown"] == ""
     assert "HTML text, longer." in stored["raw_html"]
+
+
+HTML_PAGE = "<h2>Install</h2>\n<p>Run the <strong>installer</strong> as administrator.</p>"
+AS_MARKDOWN = "## Install\n\nRun the **installer** as administrator."
+
+
+async def test_html_page_converted_to_markdown_opens_in_the_markdown_editor(
+    server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html=HTML_PAGE)
+    assert read_page(admin_client, page["id"])["editor"] != "markdown"
+
+    result = await update(
+        server, page_id=page["id"], markdown=AS_MARKDOWN, allow_format_change=True
+    )
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is True
+    assert data["content"]["source_field"] == "markdown"
+    stored = read_page(admin_client, page["id"])
+    assert stored["markdown"] == AS_MARKDOWN
+    assert "<strong>installer</strong>" in stored["html"]
+    assert stored["editor"] == data["editor"] == "markdown"
+    assert [n for n in data["notes"] if "converted" in n] == [
+        "The page was converted from html to markdown. BookStack opens it in the markdown "
+        "editor now."
+    ]
+
+
+async def test_conversion_without_editor_change_keeps_the_editor_and_says_so(
+    updater_server: FastMCP[Any], admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    page = create_page(admin_client, sandbox_book, html=HTML_PAGE)
+    editor = read_page(admin_client, page["id"])["editor"]
+
+    result = await update(
+        updater_server, page_id=page["id"], markdown=AS_MARKDOWN, allow_format_change=True
+    )
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is True
+    stored = read_page(admin_client, page["id"])
+    # BookStack stores the markdown but leaves the editor for a role without editor-change.
+    assert stored["markdown"] == AS_MARKDOWN
+    assert stored["editor"] == data["editor"] == editor != "markdown"
+    [note] = [n for n in data["notes"] if "converted" in n]
+    assert f"Its editor is still {editor}" in note
+    assert "editor-change" in note
 
 
 async def test_links_to_headings_whose_ids_bookstack_escapes_are_verified(

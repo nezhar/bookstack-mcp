@@ -102,6 +102,24 @@ async def test_create_chapter(make_server: MakeServer, fake_bookstack: FakeBookS
     }
 
 
+async def test_name_is_limited_to_what_bookstack_keeps(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error
+    # (tests/integration/test_structure.py proves it).
+    server = make_server(tools=[create_chapter], toolsets=STRUCTURE)
+    for name in ("n" * 192, "\u200b" + "n" * 192 + " "):
+        result = await _call(server, "create_chapter", {"book_id": 2, "name": name})
+        assert result.is_error
+        assert "191" in result.content[0].text
+    assert fake_bookstack.requests == []
+
+    fake_bookstack.add("POST", "/api/chapters", _chapter())
+    result = await _call(server, "create_chapter", {"book_id": 2, "name": "n" * 191})
+    assert not result.is_error, result.content
+    assert _posted(fake_bookstack)["name"] == "n" * 191
+
+
 async def test_chapter_template_not_kept_is_noted(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:

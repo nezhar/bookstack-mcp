@@ -13,9 +13,11 @@ from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 DEFAULT_CHANGELOG = "Created via bookstack-mcp"
 NAME_MAX_CHARS = 191
-"""Longest page name, tag name and tag value BookStack keeps once it has trimmed them (see
-`BOOKSTACK_TRIMMED`): it stores them in 191-character columns and, as its database runs
-without strict mode, cuts longer text without an error."""
+"""Longest name of a book, chapter, shelf or page, and longest tag name and tag value, that
+BookStack keeps once it has trimmed them (see `BOOKSTACK_TRIMMED`): it stores them in
+191-character columns (Laravel's string columns under `Schema::defaultStringLength(191)`)
+and, as its database runs without strict mode, cuts longer text without an error. Its own
+validation allows 255."""
 BOOKSTACK_TRIMMED = (
     "\x00\x09\x0a\x0b\x0c\x0d\x20\x85\xa0\xad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180e"
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b\u200c\u200d"
@@ -28,6 +30,7 @@ or stores it: its TrimStrings middleware calls Laravel 12's `Str::trim`, which s
 PCRE's Unicode `\\s`, `Str::INVISIBLE_CHARACTERS` and PHP's `trim` remove. The control
 characters U+001C to U+001F, which Python's `str.strip` also removes, are kept."""
 ROOM_HINT = "not counting whitespace or invisible characters at either end"
+NAME_LIMIT = f"at most {NAME_MAX_CHARS} characters ({ROOM_HINT})"
 
 
 def bookstack_trim(text: str) -> str:
@@ -46,8 +49,25 @@ def _fits(what: str, text: str) -> str:
     return text
 
 
-def _page_name_fits(name: str) -> str:
-    return _fits("page name", name)
+def name_limit(what: str, *, refuse_blank: bool = False) -> AfterValidator:
+    """The validator for the name of a book, chapter, shelf or page (`what`, as in "book
+    name"): at most `NAME_MAX_CHARS` characters once BookStack trims it. A `None` passes.
+
+    `refuse_blank` for updates: BookStack refuses a name that is blank once trimmed when it
+    creates an item, but stores it as an empty name on an update.
+    """
+
+    def check(name: str | None) -> str | None:
+        if name is None:
+            return None
+        if refuse_blank and not bookstack_trim(name):
+            raise ValueError(
+                f"{what} must not be blank: BookStack trims whitespace and invisible characters "
+                f"from both ends and would store an empty {what}"
+            )
+        return _fits(what, name)
+
+    return AfterValidator(check)
 
 
 class TagInput(BaseModel):
@@ -106,11 +126,8 @@ class CreatedPage(BaseModel):
 async def create_page(
     name: Annotated[
         str,
-        Field(
-            description=f"The page name, at most {NAME_MAX_CHARS} characters ({ROOM_HINT}).",
-            min_length=1,
-        ),
-        AfterValidator(_page_name_fits),
+        Field(description=f"The page name, {NAME_LIMIT}.", min_length=1),
+        name_limit("page name"),
     ],
     book_id: Annotated[
         int | None,

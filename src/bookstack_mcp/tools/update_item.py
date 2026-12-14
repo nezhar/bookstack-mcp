@@ -12,8 +12,15 @@ from pydantic import BaseModel, Field
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools._base import quote_error
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
-from bookstack_mcp.tools.create_page import StoredTag, TagInput
+from bookstack_mcp.tools.create_page import (
+    NAME_LIMIT,
+    StoredTag,
+    TagInput,
+    bookstack_trim,
+    name_limit,
+)
 
 ItemKind = Literal["book", "chapter", "shelf"]
 BookId = Annotated[int, Field(ge=1)]
@@ -56,7 +63,9 @@ async def update_item(
     kind: Annotated[ItemKind, Field(description="What to update: book, chapter or shelf.")],
     id: Annotated[int, Field(description="The book's, chapter's or shelf's id.", ge=1)],
     name: Annotated[
-        str | None, Field(description="New name.", min_length=1, max_length=255)
+        str | None,
+        Field(description=f"New name, {NAME_LIMIT}.", min_length=1),
+        name_limit("name", refuse_blank=True),
     ] = None,
     description: Annotated[
         str | None,
@@ -122,8 +131,6 @@ async def update_item(
     both = sorted(set(add_books or ()) & set(remove_books or ()))
     if both:
         raise ToolError(f"Books {_ids(both)} are in both add_books and remove_books; pick one.")
-    if name is not None and not name.strip():
-        raise ToolError("name must not be blank.")
 
     body: dict[str, Any] = {}
     if name is not None:
@@ -192,8 +199,8 @@ async def _update_shelf(
         except BookStackError as exc:
             await deps.scope.refresh_shelf(shelf_id, None)
             notes.append(
-                f"The shelf was updated, but reading it back to verify failed ({exc}). Browse the "
-                "shelf before retrying."
+                "The shelf was updated, but reading it back to verify failed "
+                f"({quote_error(exc)}). Browse the shelf before retrying."
             )
             return _result("shelf", shelf_id, url, body, stored, notes, read_back=False)
         await deps.scope.refresh_shelf(shelf_id, reread)
@@ -290,7 +297,9 @@ def _check(
 ) -> list[str]:
     """Compare the stored item with what was sent; one note per mismatch."""
     problems: list[str] = []
-    if "name" in body and str(stored.get("name", "")).strip() != body["name"].strip():
+    if "name" in body and bookstack_trim(str(stored.get("name", ""))) != bookstack_trim(
+        body["name"]
+    ):
         problems.append(f"name: sent {body['name']!r}, but it is named {stored.get('name')!r}.")
     if "description" in body and (
         str(stored.get("description") or "").strip() != body["description"].strip()

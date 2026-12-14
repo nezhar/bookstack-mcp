@@ -336,3 +336,189 @@ def test_section_end_in_a_list_item_stays_in_the_item(text: str, expected: str, 
     text, expected = text.removesuffix("\n") + final, expected.removesuffix("\n") + final
     out = insert(text, "New.\n```\n<b>\n```", "markdown", position="section_end", section="Install")
     assert out == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "section", "separator", "expected"),
+    [
+        # Text right below the heading: a blank line keeps it apart from the content.
+        ("# H\nPara\n", "H", "\n", "# H\nNew text\n\nPara\n"),
+        ("# H\r\nPara\r\n", "H", "\n", "# H\nNew text\n\nPara\r\n"),
+        ("# H\nPara\n", "H", "\n---\n", "# H\n---\nNew text\n\nPara\n"),
+        ("Intro\n===\nPara\n", "Intro", "\n", "Intro\n===\nNew text\n\nPara\n"),
+        # A blank line below the heading already does.
+        ("# H\n\nPara\n", "H", "\n", "# H\nNew text\n\nPara\n"),
+        ("# H", "H", "\n", "# H\nNew text"),
+        # Spaces and tabs before the separator's line break end the heading line.
+        ("# H\nPara\n", "H", " \t\n", "# H \t\nNew text\n\nPara\n"),
+        ("Intro\n===\nPara\n", "Intro", "  \r\n", "Intro\n===  \r\nNew text\n\nPara\n"),
+    ],
+)
+def test_after_heading_markdown_keeps_a_blank_line_after_the_content(
+    text: str, section: str, separator: str, expected: str
+) -> None:
+    out = insert(
+        text, "New text", "markdown", position="after_heading", section=section, separator=separator
+    )
+    assert out == expected
+    assert [h.text for h in build_outline(out, "markdown")] == [section]
+
+
+@pytest.mark.parametrize("separator", ["", " ", "\t", " -- ", "x\n", " -- \n\n", "\u00a0\n"])
+def test_after_heading_markdown_refuses_a_separator_not_starting_with_a_line_break(
+    separator: str,
+) -> None:
+    with pytest.raises(InvalidArgument, match="line break"):
+        insert(
+            "# H\nPara\n",
+            "x",
+            "markdown",
+            position="after_heading",
+            section="H",
+            separator=separator,
+        )
+
+
+def test_after_heading_html_takes_any_separator() -> None:
+    html = "<h2>H</h2>\n<p>P</p>"
+    out = insert(html, "<p>N</p>", "html", position="after_heading", section="H", separator="")
+    assert out == "<h2>H</h2><p>N</p><p>P</p>"
+
+
+TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
+ITEM_TABLE = "- | a | b |\n  |---|---|\n  | 1 | 2 |"
+WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 2 |"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "expected"),
+    [
+        # An item of the list the page ends with: one line break keeps the list tight.
+        ("- a\n- b", "- c", "- a\n- b\n- c"),
+        ("1. a\n2. b\n", "3. c", "1. a\n2. b\n3. c\n"),
+        ("1) a", "2) b", "1) a\n2) b"),
+        ("- [ ] a", "- [ ] b", "- [ ] a\n- [ ] b"),
+        ("Text\n- a", "- b", "Text\n- a\n- b"),
+        ("- a\n  - b", "- c", "- a\n  - b\n- c"),  # back to the outer list
+        ("- a", "  - b", "- a\n  - b"),  # a list nested in the last item
+        ("1. a", "   - b", "1. a\n   - b"),
+        ("- a\n  | x | y |\n  |---|---|", "- b", "- a\n  | x | y |\n  |---|---|\n- b"),
+        # Rows of the table the page ends with.
+        (TABLE, "| 3 | 4 |", TABLE + "\n| 3 | 4 |"),
+        (TABLE + "\n", "| 3 | 4 |\n| 5 | 6 |", TABLE + "\n| 3 | 4 |\n| 5 | 6 |\n"),
+        (TABLE, "| 3 | 4 |\n\n", TABLE + "\n| 3 | 4 |\n\n"),
+        # A blank line otherwise: another kind of list, a table of its own, other text.
+        ("- a\n- b", "* c", "- a\n- b\n\n* c"),
+        ("1. a", "1) b", "1. a\n\n1) b"),
+        ("- a", "2. b", "- a\n\n2. b"),
+        (TABLE, "| x | y |\n|---|---|\n| 1 | 2 |", TABLE + "\n\n| x | y |\n|---|---|\n| 1 | 2 |"),
+        (TABLE, "More text.", TABLE + "\n\nMore text."),
+        ("Para", "- c", "Para\n\n- c"),
+        ("Para | with a pipe", "| 3 |", "Para | with a pipe\n\n| 3 |"),
+        ("- a", "Text", "- a\n\nText"),
+        ("```\n- a", "- b", "```\n- a\n\n- b"),  # inside an open fence
+        ("- a\n  <div>", "  - b", "- a\n  <div>\n\n  - b"),  # inside an open HTML block
+        # Only an item numbered 1 may interrupt the paragraph of the last item.
+        ("1. a", "   2. x", "1. a\n\n   2. x"),
+        ("- a", "  2. x", "- a\n\n  2. x"),
+        ("1. a", "   1. x", "1. a\n   1. x"),
+        ("- a\n<!-- x", "- b", "- a\n<!-- x\n\n- b"),  # inside an open comment
+        # Any line with a pipe would go on with the table: only rows join it.
+        (TABLE, "## Filters | Pipes\n\nText.", TABLE + "\n\n## Filters | Pipes\n\nText."),
+        (TABLE, "- Pipe it: `ls | wc -l`", TABLE + "\n\n- Pipe it: `ls | wc -l`"),
+        (TABLE, "> Tip: `a | b` works too.", TABLE + "\n\n> Tip: `a | b` works too."),
+        (TABLE, "Run `ls | wc -l` to count.", TABLE + "\n\nRun `ls | wc -l` to count."),
+        (TABLE, "3 | 4", TABLE + "\n\n3 | 4"),
+        (TABLE, "| 3 | 4 |\nText", TABLE + "\n\n| 3 | 4 |\nText"),
+        (TABLE, "| 3 | 4 |\n\n| 5 | 6 |", TABLE + "\n\n| 3 | 4 |\n\n| 5 | 6 |"),
+        (
+            "- a\n  | x | y |\n  |---|---|",
+            "  - b | c",
+            "- a\n  | x | y |\n  |---|---|\n\n  - b | c",
+        ),
+        # A row out of the table's list item goes on with the table lazily, unless it is
+        # indented code where it falls out.
+        (ITEM_TABLE, "| 3 | 4 |", ITEM_TABLE + "\n| 3 | 4 |"),
+        (ITEM_TABLE, "    | 3 | 4 |", ITEM_TABLE + "\n    | 3 | 4 |"),
+        (WIDE_ITEM_TABLE, "   | 3 | 4 |", WIDE_ITEM_TABLE + "\n   | 3 | 4 |"),
+        (WIDE_ITEM_TABLE, "    | 3 | 4 |", WIDE_ITEM_TABLE + "\n\n    | 3 | 4 |"),
+        # BookStack 26.05 only makes a table of a header paragraph holding a pipe.
+        ("| a |\n|---|", "| 5 |", "| a |\n|---|\n| 5 |"),
+        ("a | b\nhead\n|---|", "| 5 |", "a | b\nhead\n|---|\n| 5 |"),
+        ("head\n|---|", "| 5 |", "head\n|---|\n\n| 5 |"),
+        ("- head\n  |---|", "  | 5 |", "- head\n  |---|\n\n  | 5 |"),
+    ],
+)
+def test_default_separator_joins_the_list_or_table_the_page_ends_with(
+    text: str, content: str, expected: str
+) -> None:
+    assert insert(text, content, "markdown") == expected
+
+
+def test_default_separator_joins_the_list_of_a_section_in_a_list_item() -> None:
+    text = "- ## Install\n  - step\n- ## Usage\n"
+    out = insert(text, "- new step", "markdown", position="section_end", section="Install")
+    assert out == "- ## Install\n  - step\n  - new step\n- ## Usage\n"
+
+
+def test_given_separator_is_kept_for_a_list_item() -> None:
+    assert insert("- a\n- b", "- c", "markdown", separator="\n\n") == "- a\n- b\n\n- c"
+    assert insert("<ul><li>a</li></ul>", "<li>b</li>", "html") == (
+        "<ul><li>a</li></ul>\n<li>b</li>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "expected"),
+    [
+        # The content's last item goes on in the list right below the heading.
+        ("## H\n- old", "- new", "## H\n\n- new\n- old"),
+        ("## H\n1. old", "1. new", "## H\n\n1. new\n1. old"),
+        # A blank line otherwise.
+        ("## H\n- old", "* new", "## H\n\n* new\n\n- old"),
+        ("## H\n- old", "Para", "## H\n\nPara\n\n- old"),
+        ("## H\n| a | b |\n|---|---|", "| c | d |", "## H\n\n| c | d |\n\n| a | b |\n|---|---|"),
+    ],
+)
+def test_after_heading_joins_the_list_below_the_heading(
+    text: str, content: str, expected: str
+) -> None:
+    assert insert(text, content, "markdown", position="after_heading", section="H") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (
+            MD,
+            "No section matches 'Nope'. Available headings: 'Title', 'Setup', 'Details', 'Usage'.",
+        ),
+        ("Just text.\n", "No section matches 'Nope'. The page has no headings."),
+    ],
+)
+def test_unknown_section_message_is_a_sentence(text: str, message: str) -> None:
+    with pytest.raises(SectionNotFound) as err:
+        insert(text, "x", "markdown", position="section_end", section="Nope")
+    assert str(err.value) == message
+
+
+@pytest.mark.parametrize("line", ["- {}x\n", "- {}x -\n", "- {}* * *\n"])
+def test_appending_an_item_after_a_line_of_many_list_markers_takes_linear_time(
+    line: str,
+) -> None:
+    from .growth import assert_linear
+
+    def page(markers: int) -> str:
+        return line.format("- " * markers)
+
+    text = page(1000)
+    assert insert(text, "- c", "markdown") == text[:-1] + "\n- c\n"  # the outer list goes on
+    # Copying the rest of the line for each nested item only shows from tens of thousands
+    # of markers on: start at 50 ms.
+    assert_linear(
+        page,
+        lambda text: insert(text, "- c", "markdown"),
+        size=1000,
+        max_size=200_000,
+        base_seconds=0.05,
+    )

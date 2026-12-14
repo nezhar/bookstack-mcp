@@ -17,10 +17,17 @@ from bookstack_mcp.editing.guards import check_stale
 from bookstack_mcp.editing.source import PageSource, SourceField
 from bookstack_mcp.editing.verify import Checks
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.create_page import StoredTag, TagInput
+from bookstack_mcp.tools.create_page import (
+    NAME_LIMIT,
+    StoredTag,
+    TagInput,
+    bookstack_trim,
+    name_limit,
+)
 from bookstack_mcp.tools.page_write import (
     PageChange,
     PageWriteResult,
+    changelog_not_sent_note,
     reread_failed_note,
     write_page,
 )
@@ -39,7 +46,10 @@ class UpdatedPage(BaseModel):
     """The outcome of update_page. Never contains the page content."""
 
     page_id: int
-    name: str
+    name: str | None = Field(
+        description="The page's name; as sent when the page could not be read back, and null "
+        "when no name was sent then and none was read before the update."
+    )
     url: str = Field(description="The page's permanent link.")
     changed: list[str] = Field(
         description="The fields sent: name, markdown or html, tags, book_id or chapter_id, "
@@ -61,6 +71,11 @@ class UpdatedPage(BaseModel):
     )
     updated_at: str | None = Field(description="Pass as expected_updated_at to later edits.")
     revision_count: int | None
+    editor: str | None = Field(
+        default=None,
+        description="The editor BookStack opens the page in, as read back after the update; "
+        "null on a dry run or when the page could not be read back.",
+    )
     content: PageWriteResult | None = Field(
         description="The content replacement: source field, sizes and diff; null when no "
         "content was sent."
@@ -68,11 +83,13 @@ class UpdatedPage(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
-@tool(Toolset.CORE, write=True)
+@tool(Toolset.CORE, write=True, idempotent=True)
 async def update_page(
     page_id: Annotated[int, Field(description="The page's id.", ge=1)],
     name: Annotated[
-        str | None, Field(description="New page name.", min_length=1, max_length=255)
+        str | None,
+        Field(description=f"New page name, {NAME_LIMIT}.", min_length=1),
+        name_limit("page name", refuse_blank=True),
     ] = None,
     markdown: Annotated[
         str | None,
@@ -135,6 +152,8 @@ async def update_page(
     the page to that book's top level, chapter_id into that chapter. Pass updated_at
     from your read as expected_updated_at so a page changed in the meantime is refused.
     The result lists what changed and whether the re-read page holds it (verified).
+    Repeating a call leaves the page the same but may add a revision; a retry with
+    expected_updated_at after a lost answer is refused as stale if the first call landed.
     """
     if markdown is not None and html is not None:
         raise ToolError("Give at most one of markdown or html, not both.")
@@ -177,6 +196,7 @@ async def update_page(
     if content_field is not None:
         changed.append(content_field)
     changed += [k for k in ("tags", "book_id", "chapter_id", "priority") if k in meta]
+    changelog_given = changelog is not None
     changelog = changelog or DEFAULT_CHANGELOG
     notes: list[str] = []
 
@@ -189,12 +209,14 @@ async def update_page(
                 if not allow_format_change:
                     raise ToolError(
                         f"Page {page_id} is stored as {source.field}; sending {field} would "
-                        f"convert it to a {field} page. Send {source.field} instead, or set "
-                        "allow_format_change=true to convert it."
+                        f"convert it to {'an' if field == 'html' else 'a'} {field} page. Send "
+                        f"{source.field} instead, or set allow_format_change=true to convert it.",
+                        log_level=logging.WARNING,
                     )
                 converted.append(source.field)
             return PageChange(content_text, Checks([], [], must_equal=content_text), field=field)
 
+        reread: list[Mapping[str, Any]] = []
         content = await write_page(
             deps,
             page_id,
@@ -204,32 +226,24 @@ async def update_page(
             expected_updated_at=expected_updated_at,
             allow_shrink=allow_shrink,
             extra_body=meta,
+            on_reread=reread.append,
+            changelog_given=changelog_given,
         )
         notes += content.notes
         content = content.model_copy(update={"notes": []})
+        if content.written and content.verified is None and name is not None:
+            # Not read back: the name sent is the best guess, not the one read before.
+            content = content.model_copy(update={"name": name})
+        stored = reread[0] if reread else None  # None on a dry run or a failed re-read
         if converted:
-            notes.append(
-                f"The page {'would be' if dry_run else 'was'} converted from {converted[0]} "
-                f"to {field}. Its editor only "
-                "changes when the API user's role has the editor-change permission."
-            )
+            notes.append(_conversion_note(converted[0], field, dry_run, stored))
         if dry_run:
             return _result(page_id, deps, changed, content, None, None, notes, content=content)
-        stored: Mapping[str, Any] | None = None
         verified = content.verified  # None when the write's re-read failed
-        if verified is not None and set(meta) - {"name"}:
-            try:
-                stored = await deps.client.get_json(f"/pages/{page_id}")
-            except BookStackError as exc:
-                notes.append(reread_failed_note(exc))
-                verified = None
-            else:
-                mismatches = _check_metadata(stored, meta)
-                notes += mismatches
-                verified = verified and not mismatches
-        elif verified is not None and name is not None and content.name.strip() != name.strip():
-            notes.append(f"name: sent {name!r}, but the page is named {content.name!r}.")
-            verified = False
+        if stored is not None:
+            mismatches = _check_metadata(stored, meta)
+            notes += mismatches
+            verified = verified and not mismatches
         return _result(
             page_id,
             deps,
@@ -266,21 +280,41 @@ async def update_page(
         body = dict(meta)
         if deps.features.changelog:
             body["changelog"] = changelog
-        else:
-            notes.append(
-                f"changelog not sent: BookStack {deps.system.version} does not accept it "
-                "(needs 26.09 or later)."
-            )
+        elif changelog_given:
+            notes.append(changelog_not_sent_note(deps.system))
         await deps.client.put_json(f"/pages/{page_id}", body)
         try:
             stored = await deps.client.get_json(f"/pages/{page_id}")
         except BookStackError as exc:
             notes.append(reread_failed_note(exc))
-            sent = {"name": meta.get("name", (page or {}).get("name", ""))}
+            # The name sent, else the one read before the write; unknown without either.
+            sent = {"name": meta.get("name", None if page is None else page.get("name"))}
             return _result(page_id, deps, changed, sent, None, None, notes, written=True)
     mismatches = _check_metadata(stored, meta)
     notes += mismatches
     return _result(page_id, deps, changed, stored, stored, not mismatches, notes, meta=meta)
+
+
+def _conversion_note(
+    old: SourceField, new: SourceField, dry_run: bool, stored: Mapping[str, Any] | None
+) -> str:
+    """The note on a format change: which editor BookStack opens the page in now.
+
+    BookStack only changes a page's editor when the API user's role has editor-change.
+    """
+    converted = f"The page {'would be' if dry_run else 'was'} converted from {old} to {new}."
+    editor = str(stored.get("editor") or "") if stored is not None else ""
+    if not editor:
+        return (
+            f"{converted} Its editor only changes when the API user's role has the "
+            "editor-change permission."
+        )
+    if (editor == "markdown") == (new == "markdown"):
+        return f"{converted} BookStack opens it in the {editor} editor now."
+    return (
+        f"{converted} Its editor is still {editor}: the API user's role lacks the "
+        f"editor-change permission, so people will open the page in the {editor} editor."
+    )
 
 
 def _result(
@@ -300,10 +334,11 @@ def _result(
 
     `written` defaults to "verified is not None"; pass it when a write was not verified.
     """
+    name: str | None
     if isinstance(source, PageWriteResult):
         name, updated_at, revisions = source.name, source.updated_at, source.revision_count
     else:
-        name = str(source.get("name", ""))
+        name = None if source.get("name") is None else str(source.get("name"))
         updated_at, revisions = source.get("updated_at"), source.get("revision_count")
     meta = meta or {}
     location = None
@@ -332,6 +367,7 @@ def _result(
         verified=verified,
         updated_at=None if updated_at is None else str(updated_at),
         revision_count=revisions,
+        editor=None if stored is None or stored.get("editor") is None else str(stored["editor"]),
         content=content,
         notes=notes,
     )
@@ -340,7 +376,7 @@ def _result(
 def _check_metadata(page: Mapping[str, Any], meta: Mapping[str, Any]) -> list[str]:
     """Compare the re-read page with the metadata sent; one note per mismatch."""
     problems: list[str] = []
-    if "name" in meta and str(page.get("name", "")).strip() != meta["name"].strip():
+    if "name" in meta and bookstack_trim(str(page.get("name", ""))) != bookstack_trim(meta["name"]):
         problems.append(f"name: sent {meta['name']!r}, but the page is named {page.get('name')!r}.")
     if "tags" in meta and _tag_set(page.get("tags") or []) != _tag_set(meta["tags"]):
         problems.append("tags: the stored tags differ from the tags sent.")

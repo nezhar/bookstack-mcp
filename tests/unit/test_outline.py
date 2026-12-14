@@ -1,7 +1,14 @@
 import pytest
 
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
-from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+from bookstack_mcp.editing.outline import (
+    Heading,
+    _block_start,
+    _scan_markdown,
+    build_outline,
+    continued_block,
+    find_section,
+)
 
 from .growth import assert_linear
 
@@ -528,3 +535,88 @@ def test_heading_text_with_the_separator_matches_exactly() -> None:
     outline = build_outline("# a > b\n## c\n", "markdown")
     assert find_section(outline, "a > b") is outline[0]
     assert find_section(outline, "a > b > c") is outline[1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["- {}x\n", "- {}x -\n", "* {}x\n", "- {}* * *\n"],
+)
+def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: str) -> None:
+    def page(markers: int) -> str:
+        return line.format("- " * markers)
+
+    assert build_outline(page(1000), "markdown") == []
+    # Asking whether each nested item's line is a thematic break once took time in
+    # proportion to the rest of the line: about 14 s for 20,000 markers. Copying the rest
+    # of the line for each item only shows from tens of thousands of markers on: start at
+    # 50 ms.
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown"),
+        size=1000,
+        max_size=200_000,
+        base_seconds=0.05,
+    )
+
+
+@pytest.mark.parametrize("following", ["", "\n", " \n\t\n"])
+def test_blank_text_continues_nothing(following: str) -> None:
+    assert continued_block("- a\n- b", following) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "headings"),
+    [
+        ("-\t# H\n", ["H"]),
+        ("- -\t# H\n", ["H"]),
+        # Past a list marker and a tab wider than four columns, the item holds indented
+        # code: one column of the tab is the item's, the rest of it indents the code.
+        ("-\t\t# H\n", []),
+        ("- -\t\t# H\n", []),
+        ("- -  \t# H\n", []),
+    ],
+)
+def test_tab_after_a_list_marker(text: str, headings: list[str]) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == headings
+
+
+def test_a_tab_only_partly_skipped_after_a_list_marker_is_not_read_as_a_second_item() -> None:
+    # One column of the tab belongs to the item and the rest indents code: the scan goes
+    # on after the marker instead of reading the same marker again as a nested list.
+    assert _scan_markdown("-\t\tx\n")[1].items == ((2, "-"),)
+    assert continued_block("1)\t\tx", "    - c") == "list"
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        # Three or more of one mark, with only spaces and tabs between and around them.
+        ("---", "break"),
+        ("***", "break"),
+        ("___", "break"),
+        ("- - -", "break"),
+        ("_ _ _", "break"),
+        ("-\t-\t-", "break"),
+        ("--- \t", "break"),
+        ("-------", "break"),
+        ("   ***", "break"),
+        ("    ***", "code"),  # four spaces make indented code
+        ("\t---", "code"),
+        # Two marks are not enough, and the marks may not be mixed.
+        ("- -", "list"),
+        ("* *", "list"),
+        ("--", None),
+        ("**", None),
+        ("_ _", None),
+        ("-*-", None),
+        ("- * -", "list"),
+        ("_*_", None),
+        ("---x", None),
+        ("--- x", None),
+    ],
+)
+def test_thematic_break(line: str, kind: str | None) -> None:
+    assert _block_start(line, interrupts=False, paragraph=False, lazy=False) == kind
+    # The same, read from an offset as for an item nested on the line.
+    nested = _block_start("- " + line, interrupts=False, paragraph=False, lazy=False, at=2)
+    assert nested == kind

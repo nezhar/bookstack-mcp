@@ -25,7 +25,8 @@
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
@@ -36,13 +37,12 @@ _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 _MD_ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 # A setext underline turns the paragraph above it into a level 1 (=) or 2 (-) heading.
 _MD_SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
-_MD_THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|(\d{1,9})[.)])(?=[ \t]|$)")
 _MD_QUOTE = re.compile(r" {0,3}> ?")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
 # A fence: a backtick fence's info string may not hold a backtick ("```a`b" is a code span).
-_MD_FENCE = re.compile(r"^ {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
+_MD_FENCE = re.compile(r" {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 _MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
 _MD_TABLE_DELIMITER_CELL = re.compile(r"[ \t]*:?-+:?[ \t]*")
 _MD_TABLE_PIPE = re.compile(r"(?<!\\)\|")
@@ -111,7 +111,7 @@ class Heading:
 
 def build_outline(text: str, field: SourceField) -> list[Heading]:
     """List the headings of ``text``, parsed as markdown or HTML according to ``field``."""
-    raw = _markdown_headings(text) if field == "markdown" else _html_headings(text)
+    raw = _scan_markdown(text)[0] if field == "markdown" else _html_headings(text)
     # A section ends at the next heading of the same or a higher level: keep the headings
     # still open on a stack, and close those a new heading ends.
     section_ends = [len(text)] * len(raw)
@@ -217,8 +217,118 @@ class _Paragraph:
     quoted: bool = False
 
 
-def _markdown_headings(text: str) -> list[_RawHeading]:
-    """The ATX and setext headings of ``text``, at the top level or inside list items.
+@dataclass(slots=True)
+class _LineTail:
+    """The end of a line that the scanner looks at from several offsets, one for each list
+    item nested on it ("- - - x"): how long a run of spaces and tabs ends it, and a run of
+    each thematic break mark, spaces and tabs. Each run is found once, so that asking at
+    every offset whether the rest of the line is blank or a thematic break takes time in
+    proportion to the line, not to its square.
+    """
+
+    line: str
+    runs: dict[str, int] = field(default_factory=dict)
+
+    def run(self, mark: str) -> int:
+        """How long a run of ``mark`` (``""``: none), spaces and tabs ends the line."""
+        if mark not in self.runs:
+            self.runs[mark] = len(self.line) - len(self.line.rstrip(f"{mark} \t"))
+        return self.runs[mark]
+
+    def blank_from(self, at: int) -> bool:
+        """Whether the line holds nothing but spaces and tabs from ``at`` on."""
+        return at >= len(self.line) - self.run("")
+
+
+@dataclass(frozen=True, slots=True)
+class _MarkdownEnd:
+    """What is still open at the end of markdown text.
+
+    ``items``: the open list items, outermost first, as (content column, list kind: the
+    bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
+    open paragraph's container column and whether it is quoted. ``table``: an open table's
+    container column. ``table_pipe``: whether that table's header paragraph holds a pipe:
+    league/commonmark 2.10.1 (BookStack 26.05) only makes a table of one that does, 2.10.4
+    (26.09) of any. ``raw``: a fenced code or raw HTML block is open.
+    """
+
+    items: tuple[tuple[int, str], ...]
+    paragraph: tuple[int, bool] | None
+    table: int | None
+    table_pipe: bool
+    raw: bool
+
+
+def continued_block(text: str, following: str) -> Literal["list", "table"] | None:
+    """What markdown ``following``, placed right after ``text`` and one line break, continues.
+
+    ``"list"``: its first line starts a list item, either in a list open at the end of
+    ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
+    number) or nested in the last open item. ``"table"``: it is rows of the table that ends
+    ``text``: each of its lines starts with a pipe, goes on with that table and is no
+    delimiter row (which would start a table of its own), and the table is one in both
+    BookStack versions (its header paragraph holds a pipe). Any line holding a pipe would go
+    on with the table, whatever block it starts ("## A | B" becomes a row), so other content
+    is not joined to it. ``None`` otherwise. A blank line in between instead would make the
+    list loose (its items become paragraphs) or end the table.
+    """
+    lines = [raw.rstrip("\r\n") for raw in _LINE.findall(following)]
+    while lines and not lines[-1].strip(" \t"):
+        lines.pop()
+    if not lines:
+        return None
+    line = lines[0]
+    rows = all(row.lstrip(" \t").startswith("|") and not _table_columns(row) for row in lines)
+    if not rows and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
+        return None  # neither rows nor an item: skip reading the text
+    end = _scan_markdown(text)[1]
+    if end.raw:
+        return None
+    if rows:
+        table = end.table is not None and end.table_pipe
+        return "table" if table and all(_row(row, end) for row in lines) else None
+    indent = _indent(line)
+    if end.table is not None and "|" in line and indent >= end.table:
+        return None  # the table would take the item as a row
+    depth = _open_items(end, indent)
+    column = end.items[depth - 1][0] if depth else 0
+    rest = _dedent(line, column)
+    para = end.paragraph
+    kind = _block_start(
+        rest,
+        interrupts=para == (column, False),
+        paragraph=para is not None,
+        lazy=para is not None or end.table is not None,
+    )
+    item = _MD_LIST_ITEM.match(rest) if kind == "list" else None
+    if item is None or not end.items:
+        return None
+    # The item closes the open items from depth on, and joins the list of the first of them.
+    if depth < len(end.items) and end.items[depth][1] != item.group(0)[-1]:
+        return None
+    return "list"
+
+
+def _open_items(end: _MarkdownEnd, indent: int) -> int:
+    """How many of the list items open at the end a line indented by ``indent`` continues."""
+    depth = 0
+    while depth < len(end.items) and indent >= end.items[depth][0]:
+        depth += 1
+    return depth
+
+
+def _row(line: str, end: _MarkdownEnd) -> bool:
+    """Whether ``line``, starting with a pipe, goes on with the table open at the end: in
+    the table's container, or lazily, out of it, unless it is indented code there."""
+    assert end.table is not None  # noqa: S101 - only asked with a table open
+    indent = _indent(line)
+    depth = _open_items(end, indent)
+    return indent >= end.table or indent - (end.items[depth - 1][0] if depth else 0) < 4
+
+
+def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
+    """The ATX and setext headings of ``text``, at the top level or inside list items, and
+    what is open at its end.
 
     A line-based approximation of CommonMark's block structure, as BookStack renders it
     (league/commonmark with GFM tables): list items are followed by their content column,
@@ -230,11 +340,13 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
     """
     found: list[_OpenHeading] = []
     lists: list[int] = []  # content columns of the open list items, innermost last
+    kinds: list[str] = []  # the kind of each open item's list: its bullet or delimiter
     item_ends: list[list[int | None]] = []  # for each open list item, the cell for its end
     empty_item = False  # whether the innermost list item has no content yet
     fence: tuple[str, int] | None = None  # the opening fence and its container's column
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
     table: int | None = None  # container column of an open table
+    table_pipe = False  # whether its header paragraph holds a pipe
     para: _Paragraph | None = None
     offset = 0
     for raw in _LINE.findall(text):
@@ -261,6 +373,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             para = table = None
             if empty_item:  # a list item may start with at most one blank line
                 lists.pop()
+                kinds.pop()
                 item_ends.pop()[0] = here
                 empty_item = False
             continue
@@ -273,7 +386,10 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
         lazy = para is not None or table is not None
-        kind = _block_start(rest, interrupts=here_para, paragraph=para is not None, lazy=lazy)
+        tail = _LineTail(rest)
+        kind = _block_start(
+            rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
+        )
         if table is not None:
             # A table row holds a pipe; a line starting no block is a row too (lazily).
             if ("|" in line and indent >= table) or kind is None:
@@ -286,7 +402,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
             continue
         for ended in item_ends[depth:]:
             ended[0] = here
-        del lists[depth:], item_ends[depth:]
+        del lists[depth:], kinds[depth:], item_ends[depth:]
         empty_item = False
         if para is not None and here_para:
             if underline := _MD_SETEXT.match(rest):
@@ -298,6 +414,7 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 continue
             columns = _table_columns(rest)
             if columns and columns == _table_cells(para.lines[-1]):
+                table_pipe = any("|" in header for header in para.lines)
                 table, para = column, None
                 continue
             if kind is None:
@@ -305,22 +422,28 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 continue
         para = None
 
+        # The items nested on this line are followed by an offset into rest, which is only
+        # cut where they end: cutting it for each would copy the line once per item.
+        at = 0
         while kind == "list":
             # The item's content starts a container at its own column, on this same line.
-            item = _MD_LIST_ITEM.match(rest)
+            item = _MD_LIST_ITEM.match(rest, at)
             assert item is not None  # noqa: S101 - kind "list" means it matched
-            after, start = rest[item.end() :], column + item.end()
-            gap = _indent(after, start)
-            if not after.strip(" \t") or gap > 4:
-                column = start + 1
-                rest = _dedent(after, 1, start)
-            else:
-                column = start + gap
-                rest = _dedent(after, gap, start)
+            start = column + item.end() - at
+            gap = _indent(rest, start, at=item.end())
+            skip = 1 if gap > 4 or tail.blank_from(item.end()) else gap
+            column = start + skip
+            cut, at = _skip_columns(rest, item.end(), skip, start)
+            if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
+                rest, tail = cut, _LineTail(cut)
             lists.append(column)
+            kinds.append(item.group(0)[-1])
             item_ends.append([None])
-            empty_item = not rest.strip(" \t")
-            kind = _block_start(rest, interrupts=False, paragraph=False, lazy=False)
+            empty_item = tail.blank_from(at)
+            kind = _block_start(
+                rest, interrupts=False, paragraph=False, lazy=False, tail=tail, at=at
+            )
+        rest = rest[at:]
         if kind == "fence":
             fence_match = _MD_FENCE.match(rest)
             assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
@@ -344,49 +467,83 @@ def _markdown_headings(text: str) -> list[_RawHeading]:
                 para = _Paragraph([quoted.strip(" \t")], here, column, quoted=True)
         elif kind is None and rest.strip(" \t"):
             para = _Paragraph([rest.strip(" \t")], here, column)
-    return [
+    headings = [
         (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
         for level, title, anchor, start, end, items in found
     ]
+    return headings, _MarkdownEnd(
+        items=tuple(zip(lists, kinds, strict=True)),
+        paragraph=None if para is None else (para.column, para.quoted),
+        table=table,
+        table_pipe=table_pipe,
+        raw=fence is not None or html is not None,
+    )
 
 
-def _block_start(line: str, *, interrupts: bool, paragraph: bool, lazy: bool) -> str | None:
-    """What block ``line`` (relative to its container) starts, or ``None`` for text.
+def _block_start(
+    line: str,
+    *,
+    interrupts: bool,
+    paragraph: bool,
+    lazy: bool,
+    tail: _LineTail | None = None,
+    at: int = 0,
+) -> str | None:
+    """What block ``line[at:]`` (relative to its container) starts, or ``None`` for text.
 
     ``interrupts``: a paragraph is open in the same container, so only some list items may
     start. ``paragraph``: a paragraph is open, so indented code may not start. ``lazy``: a
     paragraph or a table is open and would take the line, so a lone tag (HTML block kind 7)
-    may not start.
+    may not start. ``tail``: the ``_LineTail`` of ``line``, when it is asked from several
+    offsets.
     """
-    if _indent(line) >= 4:
+    if _indent(line, at=at) >= 4:
         return None if paragraph else "code"
-    if _MD_FENCE.match(line):
+    if _MD_FENCE.match(line, at):
         return "fence"
-    if _MD_ATX_START.match(line):
+    if _MD_ATX_START.match(line, at):
         return "atx"
-    if _MD_QUOTE.match(line):
+    if _MD_QUOTE.match(line, at):
         return "quote"
-    if _MD_THEMATIC_BREAK.match(line):
+    tail = tail or _LineTail(line)
+    if _thematic_break(line, tail, at):
         return "break"
-    if item := _MD_LIST_ITEM.match(line):
-        empty = not line[item.end() :].strip(" \t")
+    if item := _MD_LIST_ITEM.match(line, at):
+        empty = tail.blank_from(item.end())
         if not interrupts or not (empty or (item.group(1) is not None and int(item.group(1)) != 1)):
             return "list"
-    if _html_block_start(line, lone_tag=not lazy) is not None:
+    if _html_block_start(line, lone_tag=not lazy, at=at) is not None:
         return "html"
     return None
 
 
-def _html_block_start(line: str, *, lone_tag: bool = True) -> tuple[re.Pattern[str] | None] | None:
-    """The closing pattern of the raw HTML block ``line`` opens, wrapped, or ``None``.
+def _thematic_break(line: str, tail: _LineTail | None = None, at: int = 0) -> bool:
+    """Whether ``line[at:]``, indented by less than four columns, is a thematic break: three
+    or more of one of ``-``, ``*`` and ``_``, with nothing but spaces and tabs around them.
+
+    The run of the mark, spaces and tabs that ends ``line`` (``tail``'s, when given) tells
+    whether all of it is made of them, before its marks are counted.
+    """
+    lead = _past_spaces(line, at)
+    mark = line[lead : lead + 1]
+    if mark not in ("-", "*", "_"):
+        return False
+    run = (tail or _LineTail(line)).run(mark)
+    return run >= len(line) - lead and line.count(mark, lead) >= 3
+
+
+def _html_block_start(
+    line: str, *, lone_tag: bool = True, at: int = 0
+) -> tuple[re.Pattern[str] | None] | None:
+    """The closing pattern of the raw HTML block ``line[at:]`` opens, wrapped, or ``None``.
 
     ``lone_tag``: whether a lone tag may open one (the seventh kind).
     """
-    tag = line.lstrip(" ")  # up to three spaces: four make indented code
+    tag = _past_spaces(line, at)  # up to three spaces: four make indented code
     for opens, closes in _MD_HTML_BLOCKS:
-        if opens.match(tag):
+        if opens.match(line, tag):
             return (closes,)
-    if lone_tag and _MD_LONE_TAG.match(tag):
+    if lone_tag and _MD_LONE_TAG.match(line, tag):
         return (None,)
     return None
 
@@ -421,18 +578,34 @@ def _table_cells(line: str) -> int:
     return len(cells) - (cells[-1] == "")
 
 
-def _indent(line: str, start: int = 0) -> int:
-    """The width of ``line``'s leading spaces and tabs, ``line`` starting at column ``start``;
-    a tab reaches the next multiple of 4."""
+def _indent(line: str, start: int = 0, *, at: int = 0) -> int:
+    """The width of the spaces and tabs ``line[at:]`` starts with, ``line[at:]`` starting at
+    column ``start``; a tab reaches the next multiple of 4."""
     width = start
-    for char in line:
-        if char == " ":
-            width += 1
-        elif char == "\t":
-            width += 4 - width % 4
-        else:
-            break
+    while at < len(line) and line[at] in " \t":
+        width += 1 if line[at] == " " else 4 - width % 4
+        at += 1
     return width - start
+
+
+def _past_spaces(line: str, at: int) -> int:
+    """The offset past the spaces at ``line[at:]``."""
+    while line[at : at + 1] == " ":
+        at += 1
+    return at
+
+
+def _skip_columns(line: str, at: int, columns: int, start: int) -> tuple[str, int]:
+    """Skip ``columns`` columns of the spaces and tabs at ``line[at:]`` (starting at column
+    ``start``), as ``_dedent`` does: ``line`` and the offset past them, or, when a tab only
+    partly falls inside, a new line that starts with the rest of its width as spaces."""
+    width, i = 0, at
+    while i < len(line) and width < columns and line[i] in " \t":
+        width += 1 if line[i] == " " else 4 - (start + width) % 4
+        i += 1
+    if width > columns:
+        return " " * (width - columns) + line[i:], 0
+    return line, i
 
 
 def _dedent(line: str, columns: int, start: int = 0) -> str:

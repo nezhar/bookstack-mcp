@@ -7,6 +7,7 @@ stores is proven by tests/integration/test_append_to_page.py.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -14,9 +15,11 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.append_to_page import append_to_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, make_settings, system_info
 
 UPDATED = "2026-10-01T10:00:00.000000Z"
 LATER = "2026-10-02T10:00:00.000000Z"
@@ -192,6 +195,44 @@ async def test_bad_section_lists_headings_and_points_to_the_outline(
     assert fake_bookstack.puts == []
 
 
+@pytest.mark.parametrize("position", ["section_end", "after_heading"])
+async def test_section_on_a_page_without_headings_points_to_the_end(
+    make_server: MakeServer, fake_bookstack: PageStore, position: str
+) -> None:
+    fake_bookstack.page(7, markdown="Just text.")
+    result = await call(
+        make_server(tools=[append_to_page]),
+        page_id=7,
+        content="x",
+        position=position,
+        section="Usage",
+    )
+    assert result.is_error
+    message = result.content[0].text
+    assert message == (
+        "No section matches 'Usage'. The page has no headings. Use position=\"end\" to add "
+        "the content at the end of the page."
+    )
+    assert fake_bookstack.puts == []
+
+
+async def test_section_refusals_are_logged_as_warnings(
+    make_server: MakeServer, fake_bookstack: PageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    fake_bookstack.page(7, markdown="# Guide\n\n## Usage\n\n## Upgrade\n")
+    fake_bookstack.page(8, markdown="Just text.")
+    server = make_server(tools=[append_to_page])
+    for page_id, section in ((7, "Missing"), (7, "U"), (8, "Usage")):
+        result = await call(
+            server, page_id=page_id, content="x", position="section_end", section=section
+        )
+        assert result.is_error
+    errors = [r for r in caplog.records if "Error calling tool" in r.getMessage()]
+    assert len(errors) == 3
+    assert {r.levelno for r in errors} == {logging.WARNING}
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
@@ -247,11 +288,31 @@ async def test_changelog_is_not_sent_before_26_09(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:
     fake_bookstack.page(7, markdown="text")
-    result = await call(
-        make_server(tools=[append_to_page], version="v26.05.5"), page_id=7, content="more"
-    )
+    server = make_server(tools=[append_to_page], version="v26.05.5")
+    result = await call(server, page_id=7, content="more", changelog="Add more")
     assert fake_bookstack.puts == [{"markdown": "text\n\nmore"}]
     assert any("changelog not sent" in n for n in result.structured_content["notes"])
+
+    # The default revision note goes unsaid: there is nothing to tell.
+    result = await call(server, page_id=7, content="again")
+    assert fake_bookstack.puts[-1] == {"markdown": "text\n\nmore\n\nagain"}
+    assert result.structured_content["notes"] == []
+
+
+async def test_changelog_note_says_when_the_version_is_not_known_yet(
+    bookstack_client: BookStackClient, fake_bookstack: PageStore
+) -> None:
+    # What the server runs with until BookStack tells it its version.
+    assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
+    fake_bookstack.page(7, markdown="text")
+    server = build_server(make_settings(), bookstack_client, assumed, tools=[append_to_page])
+    result = await call(server, page_id=7, content="more", changelog="Add more")
+    assert fake_bookstack.puts == [{"markdown": "text\n\nmore"}]
+    [note] = result.structured_content["notes"]
+    assert note == (
+        "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+        "startup), and only 26.09 or later accepts one."
+    )
 
 
 async def test_unstored_append_is_reported_unverified(

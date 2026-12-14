@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 
@@ -29,6 +30,7 @@ class MetaPageStore(PageStore):
     def __init__(self) -> None:
         super().__init__()
         self.ignore_meta = False
+        self.editor_after_put: str | None = None
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         match = re.fullmatch(r"/api/pages/(\d+)", request.url.path)
@@ -47,6 +49,8 @@ class MetaPageStore(PageStore):
                 page["book_id"], page["chapter_id"] = body["book_id"], 0
             if "chapter_id" in body:
                 page["chapter_id"] = body["chapter_id"]
+            if self.editor_after_put is not None:
+                page["editor"] = self.editor_after_put
         return super().handler(request)
 
 
@@ -83,6 +87,21 @@ async def test_rename_only_sends_name_and_changelog(
     assert data["updated_at"] == LATER
     assert data["revision_count"] == 4
     assert data["url"] == "https://docs.example.com/link/7"
+
+
+@pytest.mark.parametrize("markdown", [None, "New body."])
+async def test_name_is_compared_as_bookstack_trims_it(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, markdown: str | None
+) -> None:
+    # BookStack strips whitespace and invisible characters such as U+FEFF from both ends.
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.ignore_meta = True
+    fake_bookstack.pages[7]["name"] = "New name"
+    args = {} if markdown is None else {"markdown": markdown}
+    result = await call(make_server(tools=[update_page]), page_id=7, name=" New name\ufeff", **args)
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["verified"], data["notes"]) == (True, [])
 
 
 async def test_markdown_replacement_with_metadata_in_one_put(
@@ -127,10 +146,22 @@ async def test_html_page_takes_html(make_server: MakeServer, fake_bookstack: Met
 
 
 @pytest.mark.parametrize(
-    ("stored", "args", "sent"),
+    ("stored", "args", "sent", "refusal"),
     [
-        ({"markdown": "# Text"}, {"html": "<p>Text</p>"}, "html"),
-        ({"raw_html": "<p>Text</p>", "editor": "wysiwyg"}, {"markdown": "Text here"}, "markdown"),
+        (
+            {"markdown": "# Text"},
+            {"html": "<p>Text</p>"},
+            "html",
+            "Page 7 is stored as markdown; sending html would convert it to an html page. Send "
+            "markdown instead, or set allow_format_change=true to convert it.",
+        ),
+        (
+            {"raw_html": "<p>Text</p>", "editor": "wysiwyg"},
+            {"markdown": "Text here"},
+            "markdown",
+            "Page 7 is stored as html; sending markdown would convert it to a markdown page. "
+            "Send html instead, or set allow_format_change=true to convert it.",
+        ),
     ],
 )
 async def test_format_change_needs_the_flag(
@@ -139,13 +170,12 @@ async def test_format_change_needs_the_flag(
     stored: dict[str, str],
     args: dict[str, str],
     sent: str,
+    refusal: str,
 ) -> None:
     add_page(fake_bookstack, 7, **stored)
     result = await call(make_server(tools=[update_page]), page_id=7, **args)
     assert result.is_error
-    message = result.content[0].text
-    assert "allow_format_change" in message
-    assert f"sending {sent}" in message
+    assert result.content[0].text == refusal
     assert fake_bookstack.puts == []
 
     result = await call(
@@ -157,6 +187,85 @@ async def test_format_change_needs_the_flag(
     assert data["content"]["source_field"] == sent
     assert data["verified"] is True
     assert any("converted" in n for n in data["notes"])
+
+
+@pytest.mark.parametrize(
+    ("stored", "args", "editor_after", "note"),
+    [
+        (
+            {"raw_html": "<p>Some text</p>", "editor": "wysiwyg"},
+            {"markdown": "Some text"},
+            "markdown",
+            "The page was converted from html to markdown. BookStack opens it in the markdown "
+            "editor now.",
+        ),
+        (
+            {"raw_html": "<p>Some text</p>", "editor": "wysiwyg"},
+            {"markdown": "Some text"},
+            None,
+            "The page was converted from html to markdown. Its editor is still wysiwyg: the API "
+            "user's role lacks the editor-change permission, so people will open the page in "
+            "the wysiwyg editor.",
+        ),
+        (
+            {"markdown": "Some text", "editor": "markdown"},
+            {"html": "<p>Some text</p>"},
+            "wysiwyg2024",
+            "The page was converted from markdown to html. BookStack opens it in the "
+            "wysiwyg2024 editor now.",
+        ),
+        (
+            {"markdown": "Some text", "editor": "markdown"},
+            {"html": "<p>Some text</p>"},
+            None,
+            "The page was converted from markdown to html. Its editor is still markdown: the "
+            "API user's role lacks the editor-change permission, so people will open the page "
+            "in the markdown editor.",
+        ),
+    ],
+)
+async def test_format_change_reports_the_stored_editor(
+    make_server: MakeServer,
+    fake_bookstack: MetaPageStore,
+    stored: dict[str, str],
+    args: dict[str, str],
+    editor_after: str | None,
+    note: str,
+) -> None:
+    add_page(fake_bookstack, 7, **stored)
+    fake_bookstack.editor_after_put = editor_after
+    result = await call(
+        make_server(tools=[update_page]), page_id=7, allow_format_change=True, **args
+    )
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["notes"] == [note]
+    assert data["editor"] == (editor_after or stored["editor"])
+
+
+async def test_format_change_without_a_re_read_says_when_the_editor_changes(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, raw_html="<p>Some text</p>", editor="wysiwyg")
+    server = make_server(tools=[update_page])
+    result = await call(
+        server, page_id=7, markdown="Some text", allow_format_change=True, dry_run=True
+    )
+    data = result.structured_content
+    assert data["editor"] is None
+    assert data["notes"] == [
+        "Dry run: nothing was written.",
+        "The page would be converted from html to markdown. Its editor only changes when the "
+        "API user's role has the editor-change permission.",
+    ]
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(server, page_id=7, markdown="Some text", allow_format_change=True)
+    data = result.structured_content
+    assert data["editor"] is None
+    assert data["notes"][-1] == (
+        "The page was converted from html to markdown. Its editor only changes when the API "
+        "user's role has the editor-change permission."
+    )
 
 
 async def test_shrink_is_refused_without_allow_shrink(
@@ -212,6 +321,24 @@ async def test_stale_page_is_refused(
     assert result.is_error
     assert LATER in result.content[0].text and UPDATED in result.content[0].text
     assert fake_bookstack.puts == []
+
+
+async def test_refusals_are_logged_as_warnings(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    add_page(fake_bookstack, 7, markdown="old text", updated_at=LATER)
+    server = make_server(tools=[update_page])
+    for args in (
+        {"html": "<p>old text</p>"},
+        {"markdown": "new text", "expected_updated_at": UPDATED},
+        {"name": "X", "expected_updated_at": UPDATED},
+    ):
+        result = await call(server, page_id=7, **args)
+        assert result.is_error
+    errors = [r for r in caplog.records if "Error calling tool" in r.getMessage()]
+    assert len(errors) == 3
+    assert {r.levelno for r in errors} == {logging.WARNING}
 
 
 async def test_parallel_renames_with_the_same_read_refuse_the_second() -> None:
@@ -274,6 +401,48 @@ async def test_failed_re_read_after_a_content_update_reports_the_write(
     assert (data["written"], data["verified"], data["dry_run"]) == (True, None, False)
     assert any("Read the page before retrying" in note for note in data["notes"])
     assert len(fake_bookstack.puts) == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "name"),
+    [
+        # The name sent, not the one read before the write.
+        ({"markdown": "New body.", "name": "New name"}, "New name"),
+        ({"markdown": "New body."}, "Page 7"),
+        ({"tags": [], "expected_updated_at": UPDATED}, "Page 7"),
+        # Nothing was read before the write and no name was sent: the name is not known.
+        ({"tags": []}, None),
+        ({"priority": 1}, None),
+    ],
+)
+async def test_failed_re_read_reports_the_name_sent_or_known(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, args: dict[str, Any], name: str | None
+) -> None:
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(make_server(tools=[update_page]), page_id=7, **args)
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["written"], data["verified"]) == (True, None)
+    assert data["name"] == name
+
+
+@pytest.mark.parametrize("args", [{"name": "New name"}, {"markdown": "New body."}])
+async def test_failed_re_read_quotes_bookstack_without_the_hint(
+    make_server: MakeServer, fake_bookstack: MetaPageStore, args: dict[str, str]
+) -> None:
+    # The hint for a 403 says to give the token's role a permission, but the same token
+    # has just written the page: quote only BookStack's status and message.
+    add_page(fake_bookstack, 7, markdown="Old body.")
+    fake_bookstack.reads_fail_after_put = True
+    result = await call(make_server(tools=[update_page]), page_id=7, **args)
+    assert not result.is_error, result.content
+    [note] = [n for n in result.structured_content["notes"] if "reading it back" in n]
+    assert note == (
+        "The page was written, but reading it back to verify failed (HTTP 403: No "
+        "permission). Read the page before retrying: the change is most likely stored, and "
+        "repeating it could apply it twice."
+    )
 
 
 @pytest.mark.parametrize(
@@ -359,13 +528,36 @@ async def test_dry_run_writes_nothing(
     assert {r.method for r in fake_bookstack.requests} == {"GET"}
 
 
+@pytest.mark.parametrize("content", [{}, {"markdown": "new text"}])
 async def test_changelog_is_not_sent_before_26_09(
-    make_server: MakeServer, fake_bookstack: MetaPageStore
+    make_server: MakeServer, fake_bookstack: MetaPageStore, content: dict[str, str]
 ) -> None:
     add_page(fake_bookstack, 7, markdown="text")
-    result = await call(make_server(tools=[update_page], version="v26.05.5"), page_id=7, name="N")
-    assert fake_bookstack.puts == [{"name": "N"}]
+    server = make_server(tools=[update_page], version="v26.05.5")
+    result = await call(server, page_id=7, name="N", changelog="Renamed", **content)
+    assert fake_bookstack.puts == [{"name": "N", **content}]
     assert any("changelog not sent" in n for n in result.structured_content["notes"])
+
+    # The default revision note goes unsaid: there is nothing to tell.
+    result = await call(server, page_id=7, name="M", **content)
+    assert fake_bookstack.puts[-1] == {"name": "M", **content}
+    assert result.structured_content["notes"] == []
+
+
+@pytest.mark.parametrize("content", [{}, {"markdown": "new text"}])
+async def test_changelog_note_says_when_the_version_is_not_known_yet(
+    bookstack_client: BookStackClient, fake_bookstack: MetaPageStore, content: dict[str, str]
+) -> None:
+    # What the server runs with until BookStack tells it its version.
+    assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
+    add_page(fake_bookstack, 7, markdown="text")
+    server = build_server(make_settings(), bookstack_client, assumed, tools=[update_page])
+    result = await call(server, page_id=7, name="N", changelog="Renamed", **content)
+    assert fake_bookstack.puts == [{"name": "N", **content}]
+    assert result.structured_content["notes"] == [
+        "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+        "startup), and only 26.09 or later accepts one."
+    ]
 
 
 @pytest.mark.parametrize(
@@ -377,6 +569,13 @@ async def test_changelog_is_not_sent_before_26_09(
         {"book_id": 1, "chapter_id": 2},
         {"name": ""},
         {"name": "x" * 256},
+        # BookStack keeps 191 characters of a trimmed name and cuts the rest without an error.
+        {"name": "x" * 192},
+        {"name": "\u200b" + "x" * 192 + " "},
+        # BookStack trims a name and would store an empty one.
+        {"name": "   "},
+        {"name": "\u200b"},
+        {"name": "\ufeff\u00ad \u3000"},
     ],
 )
 async def test_invalid_input_is_refused_before_any_request(
@@ -388,12 +587,24 @@ async def test_invalid_input_is_refused_before_any_request(
     assert fake_bookstack.requests == []
 
 
+async def test_blank_name_is_refused_with_a_reason(
+    make_server: MakeServer, fake_bookstack: MetaPageStore
+) -> None:
+    add_page(fake_bookstack, 7, markdown="text")
+    result = await call(make_server(tools=[update_page]), page_id=7, name="\u200b ")
+    assert result.is_error
+    assert "page name must not be blank" in result.content[0].text
+    assert fake_bookstack.requests == []
+
+
 async def test_annotations_and_read_only_mode(make_server: MakeServer) -> None:
     async with Client(make_server(tools=[update_page])) as mcp:
         [listed] = await mcp.list_tools()
     assert listed.annotations is not None
     assert listed.annotations.read_only_hint is False
     assert listed.annotations.destructive_hint is False
+    # Every field is set to the value given, so a repeated call leaves the page as it was.
+    assert listed.annotations.idempotent_hint is True
     assert "deps" not in listed.input_schema["properties"]
     assert "replaces ALL" in listed.input_schema["properties"]["tags"]["description"]
     assert "REPLACES THE WHOLE TAG SET" in " ".join((listed.description or "").split())

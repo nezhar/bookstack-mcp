@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 
 from fastmcp.exceptions import ToolError
@@ -20,6 +21,7 @@ DEFAULT_CHANGELOG = "Appended via bookstack-mcp"
 CONTEXT_RADIUS = 120
 INSERTED_SHOWN = 240
 OUTLINE_HINT = 'Call read_page with format="outline" to see the headings, then retry.'
+END_HINT = 'Use position="end" to add the content at the end of the page.'
 
 
 class AppendResult(PageWriteResult):
@@ -64,8 +66,17 @@ async def append_to_page(
         str | None,
         Field(
             description=(
-                "Text between the existing content and the new content. Default: a blank "
-                "line for markdown, a newline for HTML."
+                "Text between the existing content and the new content. Default for "
+                "markdown: a blank line, but a single line break when the content goes on "
+                "with the list or table right before it (an item with the same bullet, or "
+                "the same delimiter after its number; rows only, each line starting with a "
+                "pipe, with no delimiter row), "
+                "because BookStack's markdown makes a list with blank lines between items "
+                "loose (each item a paragraph) and ends a table at a blank line (a row "
+                'after it is text). Default for HTML: a newline. With "after_heading" on '
+                "a markdown page it must start with a line break (spaces or tabs may come "
+                "before it), and a blank line separates the "
+                "content from text right below the heading."
             )
         ),
     ] = None,
@@ -77,13 +88,13 @@ async def append_to_page(
         Field(description="The page's updated_at from your read; a changed page is refused."),
     ] = None,
     changelog: Annotated[
-        str,
+        str | None,
         Field(
             description=f'Revision note (BookStack 26.09+). Default "{DEFAULT_CHANGELOG}".',
             min_length=1,
             max_length=180,
         ),
-    ] = DEFAULT_CHANGELOG,
+    ] = None,
     deps: Deps = CurrentDeps(),
 ) -> AppendResult:
     """Add content to a page, at its end or at a section, then verify the write.
@@ -111,7 +122,10 @@ async def append_to_page(
                 separator=separator,
             )
         except (SectionNotFound, SectionAmbiguous) as exc:
-            raise ToolError(f"{exc} {OUTLINE_HINT}") from exc
+            no_headings = isinstance(exc, SectionNotFound) and not exc.available
+            raise ToolError(
+                f"{exc} {END_HINT if no_headings else OUTLINE_HINT}", log_level=logging.WARNING
+            ) from exc
         landed = _landing_context(source.text, text)
         checks = checks_for_insert(content, source.field, before=source.text)
         return PageChange(text, checks, [landed])
@@ -120,7 +134,8 @@ async def append_to_page(
         deps,
         page_id,
         compute,
-        changelog=changelog,
+        changelog=changelog or DEFAULT_CHANGELOG,
+        changelog_given=changelog is not None,
         dry_run=dry_run,
         expected_updated_at=expected_updated_at,
     )

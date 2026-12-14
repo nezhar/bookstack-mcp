@@ -16,6 +16,7 @@ from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.edit_page import edit_page
 
 from .conftest import BookStackInstance, _expect, api
+from .test_create_page import _has_changelog, _revision_summary
 
 pytestmark = pytest.mark.integration
 
@@ -246,3 +247,35 @@ async def test_whitespace_and_entity_edits_of_html_are_stored_and_verified(
     assert "def f():\n    return 1" in stored
     assert "10 EUR" in stored
     assert "use <b>bold</b>." in stored
+
+
+@pytest.mark.parametrize("changelog", [None, "Greet everyone"])
+async def test_changelog_is_the_revision_note(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    tinker: Callable[[str], str],
+    changelog: str | None,
+) -> None:
+    page = create_page(admin_client, sandbox_book, markdown="Hello world.")
+    args = {} if changelog is None else {"changelog": changelog}
+
+    result = await edit(
+        server,
+        page_id=page["id"],
+        edits=[{"old_string": "world", "new_string": "everyone"}],
+        **args,
+    )
+
+    assert not result.is_error, result.content
+    notes = result.structured_content["notes"]
+    has_changelog = _has_changelog(admin_client)
+    if has_changelog:
+        summary = changelog or "Edited via bookstack-mcp: 1 change(s)"
+        assert _revision_summary(tinker, page["id"]) == summary
+    if has_changelog or changelog is None:
+        assert notes == []  # the default note goes unsaid where it cannot be sent
+    else:
+        [note] = notes
+        assert note.startswith("changelog not sent")
+    assert read_page(admin_client, page["id"])["markdown"] == "Hello everyone."

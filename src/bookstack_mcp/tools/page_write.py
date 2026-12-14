@@ -21,19 +21,21 @@ from typing import Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client import SystemInfo
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.editing import diff
 from bookstack_mcp.editing.errors import PageStale
 from bookstack_mcp.editing.guards import check_shrink, check_stale
 from bookstack_mcp.editing.source import PageSource, SourceField, select_source
 from bookstack_mcp.editing.verify import Checks, verify
-from bookstack_mcp.tools._base import Deps
+from bookstack_mcp.tools._base import Deps, quote_error
 
 __all__ = [
     "ChangeContext",
     "Compute",
     "PageChange",
     "PageWriteResult",
+    "changelog_not_sent_note",
     "reread_failed_note",
     "write_page",
 ]
@@ -99,9 +101,25 @@ class PageWriteResult(BaseModel):
 def reread_failed_note(exc: BookStackError) -> str:
     """The note for a write whose re-read failed: it most likely landed, so don't repeat it."""
     return (
-        f"The page was written, but reading it back to verify failed ({exc}). Read the page "
-        "before retrying: the change is most likely stored, and repeating it could apply it "
-        "twice."
+        f"The page was written, but reading it back to verify failed ({quote_error(exc)}). "
+        "Read the page before retrying: the change is most likely stored, and repeating it "
+        "could apply it twice."
+    )
+
+
+def changelog_not_sent_note(system: SystemInfo) -> str:
+    """The note for a changelog given to a BookStack that does not take one, or that may.
+
+    While the version is only assumed, the instance may well be 26.09 or later: say that
+    the version is not known yet rather than name the assumed one.
+    """
+    if system.version_assumed:
+        return (
+            "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+            "startup), and only 26.09 or later accepts one."
+        )
+    return (
+        f"changelog not sent: BookStack {system.version} does not accept it (needs 26.09 or later)."
     )
 
 
@@ -116,6 +134,8 @@ async def write_page(
     allow_shrink: bool = False,
     extra_body: Mapping[str, Any] | None = None,
     rebuild: str = "change",
+    on_reread: Callable[[Mapping[str, Any]], None] | None = None,
+    changelog_given: bool = True,
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
@@ -135,8 +155,13 @@ async def write_page(
     elsewhere between the read and the write cannot be prevented (the API has no
     conditional update); when the revision count shows one, the result says so.
 
+    `changelog_given=False` when `changelog` is the caller's default rather than a note the
+    model gave: then no note says it was not sent to a BookStack before 26.09.
+
     `rebuild` names what the caller must redo after a stale refusal ("anchors" for
-    edit_page). Errors from `compute` and the guards propagate for `tool_call` to map.
+    edit_page). `on_reread` is called with the page as read back after the write, for
+    callers that check more of it (`update_page`: metadata and editor). Errors from
+    `compute` and the guards propagate for `tool_call` to map.
     """
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(f"/pages/{page_id}")
@@ -187,11 +212,8 @@ async def write_page(
         body[write_field] = change.text
         if deps.features.changelog:
             body["changelog"] = changelog
-        else:
-            notes.append(
-                f"changelog not sent: BookStack {deps.system.version} does not accept it "
-                "(needs 26.09 or later)."
-            )
+        elif changelog_given:
+            notes.append(changelog_not_sent_note(deps.system))
         await deps.client.put_json(f"/pages/{page_id}", body)
 
         try:
@@ -201,6 +223,8 @@ async def write_page(
             return result.model_copy(
                 update={"written": True, "updated_at": None, "revision_count": None, "notes": notes}
             )
+        if on_reread is not None:
+            on_reread(stored_page)
         stored = select_source(stored_page)
         checks = change.checks
         if stored.field != write_field:

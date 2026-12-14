@@ -20,6 +20,7 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
+from bookstack_mcp.tools.create_page import NAME_MAX_CHARS
 
 from .conftest import VIEWER_ROLE, BookStackInstance, Credentials, _expect, api
 
@@ -223,6 +224,64 @@ async def test_blank_name_returns_bookstack_field_error(
         chapter = await error(mcp, "create_chapter", book_id=sandbox_book, name="   ")
     assert "Field errors: name:" in book
     assert "Field errors: name:" in chapter
+
+
+def test_bookstack_cuts_long_book_chapter_and_shelf_names(
+    admin_client: httpx2.Client, sandbox_book: int, cleanup: Callable[[str, int], None]
+) -> None:
+    # Why the tools refuse names over 191 characters: BookStack accepts up to 255 and stores
+    # the first 191, without an error, on create and on update.
+    chapter = create(admin_client, "/chapters", book_id=sandbox_book, name="c" * 200)
+    shelf = create(admin_client, "/shelves", name="s" * 200)
+    cleanup("shelves", shelf)
+    assert get(admin_client, f"/chapters/{chapter}")["name"] == "c" * NAME_MAX_CHARS
+    assert get(admin_client, f"/shelves/{shelf}")["name"] == "s" * NAME_MAX_CHARS
+    _expect(api(admin_client, "PUT", f"/books/{sandbox_book}", json={"name": "b" * 255}), 200)
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == "b" * NAME_MAX_CHARS
+
+
+async def test_blank_names_are_refused_on_update(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    name = get(admin_client, f"/books/{sandbox_book}")["name"]
+    # Why: BookStack trims the name of an update and stores an empty one.
+    _expect(api(admin_client, "PUT", f"/books/{sandbox_book}", json={"name": " \u200b "}), 200)
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == ""
+    _expect(api(admin_client, "PUT", f"/books/{sandbox_book}", json={"name": name}), 200)
+
+    async with _mcp(bookstack) as mcp:
+        message = await error(mcp, "update_item", kind="book", id=sandbox_book, name="\u200b ")
+
+    assert "name must not be blank" in message
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == name
+
+
+async def test_names_are_limited_to_what_bookstack_keeps(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    cleanup: Callable[[str, int], None],
+) -> None:
+    longest = "n" * (NAME_MAX_CHARS - 9) + uuid.uuid4().hex[:9]
+    padded = "\u3000 " + longest + "\u200b"  # BookStack trims both ends first
+    async with _mcp(bookstack) as mcp:
+        book = await call(mcp, "create_book", name=padded)
+        cleanup("books", book["book_id"])
+        chapter = await call(mcp, "create_chapter", book_id=sandbox_book, name=padded)
+        renamed = await call(mcp, "update_item", kind="book", id=sandbox_book, name=padded)
+        too_long = [
+            await error(mcp, "create_book", name=longest + "x"),
+            await error(mcp, "create_chapter", book_id=sandbox_book, name=longest + "x"),
+            await error(
+                mcp, "update_item", kind="chapter", id=chapter["chapter_id"], name=longest + "x"
+            ),
+        ]
+    assert get(admin_client, f"/books/{book['book_id']}")["name"] == book["name"] == longest
+    assert get(admin_client, f"/chapters/{chapter['chapter_id']}")["name"] == longest
+    assert get(admin_client, f"/books/{sandbox_book}")["name"] == longest
+    assert renamed["verified"] is True
+    assert all(f"only the first {NAME_MAX_CHARS}" in message for message in too_long)
+    assert get(admin_client, f"/chapters/{chapter['chapter_id']}")["name"] == longest
 
 
 # -- update_item -----------------------------------------------------------------------

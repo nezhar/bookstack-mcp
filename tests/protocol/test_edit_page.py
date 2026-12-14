@@ -180,13 +180,16 @@ async def test_changelog_is_not_sent_before_26_09(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:
     fake_bookstack.page(7, markdown="old text here")
-    result = await call(
-        make_server(tools=[edit_page], version="v26.05.5"),
-        page_id=7,
-        edits=[{"old_string": "old", "new_string": "new"}],
-    )
+    server = make_server(tools=[edit_page], version="v26.05.5")
+    edits = [{"old_string": "old", "new_string": "new"}]
+    result = await call(server, page_id=7, edits=edits, changelog="Renew")
     assert fake_bookstack.puts == [{"markdown": "new text here"}]
     assert any("changelog not sent" in n for n in result.structured_content["notes"])
+
+    # The default revision note goes unsaid: there is nothing to tell.
+    result = await call(server, page_id=7, edits=[{"old_string": "new", "new_string": "fresh"}])
+    assert fake_bookstack.puts[-1] == {"markdown": "fresh text here"}
+    assert result.structured_content["notes"] == []
 
 
 async def test_dry_run_writes_nothing(make_server: MakeServer, fake_bookstack: PageStore) -> None:

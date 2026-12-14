@@ -115,10 +115,10 @@ sizes, a diff, where the content landed and whether the re-read page holds it
 | `content` | string (non-empty) | yes |  | The content to insert, in the page's source format (source_field in read_page): markdown for markdown pages, HTML for HTML pages. Plain text on an HTML page becomes &lt;p&gt; paragraphs. |
 | `position` | one of `"end"`, `"section_end"`, `"after_heading"` | no | `"end"` | "end" of the page; "section_end": end of the section, after its subsections; "after_heading": right below the section heading. |
 | `section` | string (non-empty) or null | no | `null` | Heading text of the section; required for "section_end" and "after_heading", not allowed with "end". |
-| `separator` | string or null | no | `null` | Text between the existing content and the new content. Default: a blank line for markdown, a newline for HTML. |
+| `separator` | string or null | no | `null` | Text between the existing content and the new content. Default for markdown: a blank line, but a single line break when the content goes on with the list or table right before it (an item with the same bullet, or the same delimiter after its number; rows only, each line starting with a pipe, with no delimiter row), because BookStack's markdown makes a list with blank lines between items loose (each item a paragraph) and ends a table at a blank line (a row after it is text). Default for HTML: a newline. With "after_heading" on a markdown page it must start with a line break (spaces or tabs may come before it), and a blank line separates the content from text right below the heading. |
 | `dry_run` | boolean | no | `false` | Preview the sizes and the diff without writing. |
 | `expected_updated_at` | string or null | no | `null` | The page's updated_at from your read; a changed page is refused. |
-| `changelog` | string (1-180 chars) | no | `"Appended via bookstack-mcp"` | Revision note (BookStack 26.09+). Default "Appended via bookstack-mcp". |
+| `changelog` | string (1-180 chars) or null | no | `null` | Revision note (BookStack 26.09+). Default "Appended via bookstack-mcp". |
 
 ## `browse`
 
@@ -157,7 +157,7 @@ book's id, name and link.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `name` | string (1-255 chars) | yes |  | The book's name. |
+| `name` | string (non-empty) | yes |  | The book's name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the book. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -178,7 +178,7 @@ new chapter's id and link.
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `book_id` | integer (≥ 1) | yes |  | The book to create the chapter in. |
-| `name` | string (1-255 chars) | yes |  | The chapter's name. |
+| `name` | string (non-empty) | yes |  | The chapter's name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | Plain-text description of the chapter. |
 | `tags` | array of object or null | no | `null` | Tags to set, as name and value. |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -447,7 +447,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 | --- | --- | --- | --- | --- |
 | `kind` | one of `"book"`, `"chapter"`, `"shelf"` | yes |  | What to update: book, chapter or shelf. |
 | `id` | integer (≥ 1) | yes |  | The book's, chapter's or shelf's id. |
-| `name` | string (1-255 chars) or null | no | `null` | New name. |
+| `name` | string (non-empty) or null | no | `null` | New name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `description` | string (at most 1900 chars) or null | no | `null` | New plain-text description; replaces the whole description. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
@@ -460,7 +460,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 ## `update_page`
 
 - Toolset: `core`
-- Kind: write
+- Kind: write, idempotent
 
 Update a page: rename it, replace its whole content, replace its tags, move or reorder it.
 
@@ -475,11 +475,13 @@ SET: to add one tag, read the page's tags first and send the full list. book_id 
 the page to that book's top level, chapter_id into that chapter. Pass updated_at
 from your read as expected_updated_at so a page changed in the meantime is refused.
 The result lists what changed and whether the re-read page holds it (verified).
+Repeating a call leaves the page the same but may add a revision; a retry with
+expected_updated_at after a lost answer is refused as stale if the first call landed.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `page_id` | integer (≥ 1) | yes |  | The page's id. |
-| `name` | string (1-255 chars) or null | no | `null` | New page name. |
+| `name` | string (non-empty) or null | no | `null` | New page name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `markdown` | string (non-empty) or null | no | `null` | New content as markdown; replaces the whole page. |
 | `html` | string (non-empty) or null | no | `null` | New content as HTML; replaces the whole page. |
 | `tags` | array of object or null | no | `null` | The complete new tag set; replaces ALL existing tags ([] removes them). |
