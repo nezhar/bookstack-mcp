@@ -33,7 +33,14 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from bookstack_mcp.editing._markup import compare_pages, markup, same_page, uploaded_image
+from bookstack_mcp.editing._markup import (
+    bookstack_ids,
+    compare_pages,
+    exact_markup,
+    markup,
+    same_page,
+    uploaded_image,
+)
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
 from bookstack_mcp.editing.replace import EditLike
@@ -56,25 +63,28 @@ class Removed:
 
     Occurrences are counted on normalised text, or with ``raw`` on the raw text with
     whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
-    or with ``exact`` on the raw text as it is (for whitespace-only markdown changes).
+    or with ``exact`` as the text is (for changes only whitespace or ``bkmrk`` ids show):
+    markdown raw, HTML on its markup with whitespace and the ``bkmrk`` ids in ``ids`` kept.
     """
 
     fragment: str
     remaining: int = 0
     raw: bool = False
     exact: bool = False
+    ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
 class Added:
     """A fragment that must occur at least ``at_least`` times in the stored text.
 
-    With ``exact`` the raw text is searched as it is (for whitespace-only markdown changes).
+    With ``exact`` the text is searched as it is, as ``Removed`` counts it.
     """
 
     fragment: str
     at_least: int
     exact: bool = False
+    ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +161,9 @@ def checks_for_edits(
     normalised form is empty, contained in the new one's (a markup-only change such as
     a link's ``href`` or ``<b>`` to ``<em>``) or not visible in ``before``'s normalised
     text (an attribute): those are counted on the raw text, which still shows whether
-    the write stuck. A markdown edit that changes only whitespace (nesting a list item,
-    a blank line before a table) is counted exactly, old and new text alike.
+    the write stuck. An edit whose change shows only in whitespace (nesting a markdown list
+    item, re-indenting a ``<pre>``, a no-break space) or in the ``bkmrk`` ids it sets is
+    counted exactly, old and new text alike, so each edit of a chain is checked on its own.
 
     When the edits change the page, the stored text must also differ from ``before``,
     so a write that was ignored never passes, even when every fragment check would. For
@@ -169,28 +180,47 @@ def checks_for_edits(
         hidden = (
             bool(old_text) and e.old_string in before and old_text not in normalise(before, field)
         )
-        exact = (
-            field == "markdown"
-            and e.old_string != e.new_string
-            and _collapse(e.old_string) == _collapse(e.new_string) != ""
-        )
+        exact, ids = _counted_exactly(e.old_string, e.new_string, field)
         removed = Removed(
             e.old_string,
             raw=not old_text or hidden or old_text in normalise(e.new_string, field),
             exact=exact,
+            ids=ids,
         )
         left = _count(after, removed, field)
         if left == 0 or left < _count(before, removed, field):
-            must_not_contain.append(Removed(removed.fragment, left, removed.raw, removed.exact))
+            must_not_contain.append(dataclasses.replace(removed, remaining=left))
         if exact:
+            added = Added(e.new_string, 0, exact=True, ids=ids)
             # BookStack trims the ends of what it stores.
-            wanted = _overlapping(after.strip(), e.new_string)
-            if wanted > _overlapping(before, e.new_string):
-                must_grow.append(Added(e.new_string, wanted, exact=True))
+            wanted = _grown(after.strip(), added, field)
+            if wanted > _grown(before, added, field):
+                must_grow.append(dataclasses.replace(added, at_least=wanted))
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain, must_not_contain, must_grow, must_change=before if changed else None
     )
+
+
+def _counted_exactly(old: str, new: str, field: SourceField) -> tuple[bool, frozenset[str]]:
+    """Whether an edit is counted exactly, because its change does not show otherwise, and
+    for HTML the ``bkmrk`` ids kept for it.
+
+    That is a markdown edit that changes only whitespace, and an HTML edit whose markup
+    changes only in whitespace or no-break spaces, or else only in the ``bkmrk`` ids its new
+    text sets. Ids it takes away are left out: BookStack gives the element a new one, which
+    may be the same.
+    """
+    if old == new:
+        return False, frozenset()
+    if field != "html":
+        return _collapse(old) == _collapse(new) != "", frozenset()
+    if not markup(old) or markup(old) != markup(new):
+        return False, frozenset()
+    if exact_markup(old) != exact_markup(new):
+        return True, frozenset()
+    ids = bookstack_ids(new)
+    return exact_markup(old, ids) != exact_markup(new, ids), ids
 
 
 def checks_for_insert(content: str, field: SourceField, before: str | None = None) -> Checks:
@@ -220,9 +250,10 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
-    """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact raw text."""
+    """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact text."""
     if removed.exact:
-        return text.count(removed.fragment)
+        fragment = _exact_form(removed.fragment, field, removed.ids)
+        return _exact_form(text, field, removed.ids).count(fragment)
     if not removed.raw:
         return normalise(text, field).count(normalise(removed.fragment, field))
     needle = _collapse(removed.fragment)
@@ -235,8 +266,14 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
 
 def _grown(text: str, added: Added, field: SourceField) -> int:
     if added.exact:
-        return _overlapping(text, added.fragment)
+        fragment = _exact_form(added.fragment, field, added.ids)
+        return _overlapping(_exact_form(text, field, added.ids), fragment)
     return _occurrences(text, added.fragment, field)
+
+
+def _exact_form(text: str, field: SourceField, ids: frozenset[str]) -> str:
+    """``text`` as an exact count reads it: markdown as it is, HTML as its exact markup."""
+    return exact_markup(text, ids) if field == "html" else text
 
 
 def _occurrences(text: str, fragment: str, field: SourceField) -> int:

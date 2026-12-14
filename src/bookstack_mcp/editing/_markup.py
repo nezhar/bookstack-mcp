@@ -115,16 +115,48 @@ def markup(text: str) -> str:
     For comparing fragments: a fragment may start or end inside a tag, so what is not a
     whole tag is kept as text, and attribute quoting is evened out there too.
     """
+    return _SPACE.sub(" ", _markup(text, frozenset())).strip()
+
+
+@functools.lru_cache(maxsize=8)
+def exact_markup(text: str, ids: frozenset[str] = frozenset()) -> str:
+    """``markup`` with whitespace kept as it is, no-break spaces included (line breaks
+    evened out), and with the ``bkmrk`` ids in ``ids`` kept where they first occur: for
+    edits that change only those, which ``markup`` cannot tell apart."""
+    return _markup(_NEWLINE.sub("\n", text), ids)
+
+
+def bookstack_ids(text: str) -> frozenset[str]:
+    """The ``bkmrk`` ids on the whole tags in ``text``."""
+    return frozenset(
+        value
+        for token in _tokens(text)
+        if isinstance(token, _Start)
+        for name, value in token.attributes
+        if _bookstack_id(name, value)
+    )
+
+
+def _markup(text: str, ids: frozenset[str]) -> str:
+    """``text`` as BookStack stores it, with only the ``bkmrk`` ids in ``ids`` kept, each
+    where it first occurs: BookStack gives any later element with it a new one."""
     parts: list[str] = []
+    seen: set[str] = set()
     for token in _tokens(text):
         if isinstance(token, _Text):
             parts.append(_SINGLE_QUOTED.sub(r'="\1"', token.text))
         elif isinstance(token, _Start):
-            kept = tuple((n, v) for n, v in token.attributes if not _bookstack_id(n, v))
-            parts.append(_serialise(_Start(token.name, kept)))
+            kept: list[tuple[str, str]] = []
+            for name, value in token.attributes:
+                if _bookstack_id(name, value):
+                    if value not in ids or value in seen:
+                        continue
+                    seen.add(value)
+                kept.append((name, value))
+            parts.append(_serialise(_Start(token.name, tuple(kept))))
         else:
             parts.append(_serialise(token))
-    return _SPACE.sub(" ", "".join(parts)).strip()
+    return "".join(parts)
 
 
 def same_page(stored: str, sent: str) -> bool:

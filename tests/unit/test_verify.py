@@ -1,5 +1,6 @@
 import pytest
 
+from bookstack_mcp.editing._markup import exact_markup, markup
 from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
@@ -526,6 +527,73 @@ def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
     assert verify(after.strip(), "markdown", checks).verified
     # Only the second edit was stored.
     assert not verify("- a\n- b\n\nbar", "markdown", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edit"),
+    [
+        ('<pre id="bkmrk-b">def f():\n  return 1</pre>', Edit("\n  return", "\n    return")),
+        ('<p id="bkmrk-b">10 EUR</p>', Edit("10 EUR", "10&nbsp;EUR")),
+        ('<p id="bkmrk-b">10 EUR</p>', Edit("10 EUR", "10\u00a0EUR")),
+        ('<p id="bkmrk-b">10&nbsp;EUR</p>', Edit("10&nbsp;EUR", "10 EUR")),
+        ('<p id="bkmrk-b">a  b</p>', Edit("a  b", "a b")),
+        ('<h2 id="bkmrk-b">B</h2>', Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">')),
+    ],
+)
+def test_chained_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_on_its_own(
+    before: str, edit: Edit
+) -> None:
+    before = '<p id="bkmrk-a">Intro</p>' + before
+    edits = [Edit("Intro", "Overview"), edit]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # BookStack writes a no-break space as `&nbsp;`.
+    assert verify(after.replace("\u00a0", "&nbsp;"), "html", checks).verified
+    # Only the first edit was stored, or none.
+    assert not verify(before.replace("Intro", "Overview"), "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">'),
+        Edit('<h2 id="bkmrk-b">B', '<h2 id="bkmrk-c">B'),
+    ],
+)
+def test_html_edit_setting_an_id_already_on_the_page_is_checked_where_bookstack_keeps_it(
+    edit: Edit,
+) -> None:
+    before = '<h2 id="bkmrk-b">B</h2><h2 id="bkmrk-c">C</h2>'
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    # BookStack keeps the first of two equal ids and gives the other a new one.
+    assert verify('<h2 id="bkmrk-c">B</h2><h2 id="bkmrk-c-1">C</h2>', "html", checks).verified
+    if "B" in edit.old_string:  # without the text, the id only moved: counts cannot tell
+        assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize("unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b "])
+def test_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_in_linear_time(
+    unit: str,
+) -> None:
+    edits = [Edit("10 EUR", "10&nbsp;EUR"), Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">')]
+
+    def page(count: int) -> tuple[str, str]:
+        before = '<h2 id="bkmrk-b">10 EUR</h2>' + unit * count
+        return before, apply_edits(before, edits).text
+
+    def verified(before_and_after: tuple[str, str]) -> bool:
+        before, after = before_and_after
+        markup.cache_clear()
+        exact_markup.cache_clear()
+        checks = checks_for_edits(before, after, edits, "html")
+        return (
+            verify(after, "html", checks).verified and not verify(before, "html", checks).verified
+        )
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
 @pytest.mark.parametrize(
