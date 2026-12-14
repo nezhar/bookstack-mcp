@@ -59,6 +59,7 @@ def test_features_26_12() -> None:
             strict_paren_titles=True,
             strict_destinations=True,
             definitions_interrupt=True,
+            long_definitions=True,
         ),
     )
 

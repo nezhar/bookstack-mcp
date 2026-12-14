@@ -77,6 +77,13 @@ def rendered_headings(
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",
+        # Before 26.12 PHP gives up on a long title or destination in angle brackets, and the
+        # definition ends there.
+        pytest.param('[a]: /u "' + "x" * 6143 + '"\n---', id="title-6143"),
+        pytest.param('[a]: /u "' + "x" * 6144 + '"\n---', id="title-6144"),
+        pytest.param("[a]: /u\n'" + "é" * 3072 + "'\nText\n---", id="title-6144-bytes"),
+        pytest.param("[a]: <" + "x" * 8191 + ">\nIntro\n---", id="destination-8191"),
+        pytest.param("[a]: <" + "x" * 8192 + ">\nIntro\n---", id="destination-8192"),
     ],
 )
 def test_outline_lists_the_headings_bookstack_renders(

@@ -510,6 +510,40 @@ def test_link_reference_definitions_and_items_after_them_follow_the_versions_rul
         assert [h.text for h in outline] == expected, version
 
 
+_DATA_URI = "data:image/png;base64," + "A" * 8170  # 8,192 bytes
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "from_26_12"),
+    [
+        # Before BookStack 26.12 PHP's regex engine gives up on a title of 6,144 bytes or more
+        # on a line, an escape counting once, and on a destination in angle brackets of 8,192:
+        # the definition ends there, and its line is the text of the paragraph.
+        ('[a]: /u "' + "x" * 6143 + '"\n---\n', [], []),
+        ('[a]: /u "' + "x" * 6144 + '"\n---\n', ['[a]: /u "' + "x" * 6144 + '"\n---'], []),
+        ('[a]: /u "' + '\\"' * 6143 + '"\n---\n', [], []),
+        (
+            "[a]: /u\n'" + "é" * 3072 + "'\nText\n---\n",
+            ["'" + "é" * 3072 + "'\nText\n---"],
+            ["Text\n---"],
+        ),
+        ("[logo]: <" + _DATA_URI[:-1] + ">\nIntro\n---\n", ["Intro\n---"], ["Intro\n---"]),
+        (
+            "[logo]: <" + _DATA_URI + ">\nIntro\n---\n",
+            ["[logo]: <" + _DATA_URI + ">\nIntro\n---"],
+            ["Intro\n---"],
+        ),
+    ],
+    ids=["title-6143", "title-6144", "escapes", "title-bytes", "destination-8191", "destination"],
+)
+def test_long_link_reference_definition_ends_where_php_gives_up_before_26_12(
+    text: str, before: list[str], from_26_12: list[str]
+) -> None:
+    for version, expected in (("26.05", before), ("26.09.3", before), ("26.12", from_26_12)):
+        outline = build_outline(text, "markdown", rules=Features.from_version(version).markdown)
+        assert [text[h.offset : h.offset + h.heading_length] for h in outline] == expected, version
+
+
 @pytest.mark.parametrize(
     ("start", "unit", "end"),
     [

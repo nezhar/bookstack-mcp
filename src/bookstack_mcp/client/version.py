@@ -73,5 +73,6 @@ class Features:
                 strict_paren_titles=v >= (26, 9, 3),
                 strict_destinations=v >= (26, 12, 0),
                 definitions_interrupt=v >= (26, 12, 0),
+                long_definitions=v >= (26, 12, 0),
             ),
         )

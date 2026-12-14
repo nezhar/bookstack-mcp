@@ -55,11 +55,21 @@ _MD_ESCAPABLE = f"[{re.escape(_MD_ESCAPABLE_CHARS)}]"
 _MD_LABEL_PART = re.compile(r"(?:[^\\\[\]]++|\\.?)*+")
 _MD_BRACED_DESTINATION = re.compile(r"<(?:[^<>\n\\\x00]|\\.)*+>")
 _MD_TITLE_PARTS = {
-    end: re.compile(rf"(?:\\{_MD_ESCAPABLE}|[^{re.escape(end)}\x00])*+(?:{re.escape(end)})?")
+    end: re.compile(rf"((?:\\{_MD_ESCAPABLE}|[^{re.escape(end)}\x00])*+)(?:{re.escape(end)})?")
     for end in "\"')"
 }
 # From league/commonmark 2.10.5 a title in parentheses holds no unescaped "(" either.
-_MD_PAREN_TITLE_PART = re.compile(rf"(?:\\{_MD_ESCAPABLE}|[^()\x00])*+\)?")
+_MD_PAREN_TITLE_PART = re.compile(rf"((?:\\{_MD_ESCAPABLE}|[^()\x00])*+)\)?")
+# Before league/commonmark 2.10.9 PHP reads a title, and a destination in angle brackets,
+# with a pattern whose group repeats once per byte (once for an escape and the byte after
+# it), each repeat taking a frame of PCRE's JIT stack. PHP gives that stack 192 KiB; when it
+# runs out the match fails, and the definition ends there. Measured with PHP 8.2 and PCRE2
+# 10.42: a title fails from 6,144 repeats on a line, a destination from 8,192. Without the
+# JIT (pcre.jit=0) PHP reads far longer ones; this side lists a heading BookStack may not
+# show rather than hide one it shows.
+_MD_TITLE_REPEATS = 6144
+_MD_BRACED_REPEATS = 8192
+_MD_ANY_ESCAPED = re.compile(r"\\.")
 _MD_TITLE_DELIMITERS = {'"': '"', "'": "'", "(": ")"}
 _MD_ESCAPED = re.compile(rf"\\({_MD_ESCAPABLE})")
 _MD_ENTITY = re.compile(r"&(?>#x[a-f0-9]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});", re.IGNORECASE)
@@ -144,6 +154,11 @@ class MarkdownRules:
     """Whether a paragraph of link reference definitions only keeps the list items from
     interrupting it that a paragraph with content keeps (from 2.10.9, BookStack 26.12).
     Before, any item may start after it."""
+    long_definitions: bool = False
+    """Whether a link reference definition's title and destination in angle brackets may be
+    of any length (from 2.10.9, BookStack 26.12). Before, a title of 6,144 bytes or more on
+    a line, or such a destination of 8,192 or more, ends the definition: PHP's regex engine
+    gives up on it."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -327,6 +342,12 @@ class _References:
             end = _destination_end(line, at)
             if end is None:
                 return -1
+            if (
+                not self.rules.long_definitions
+                and line.startswith("<", at)
+                and _repeats(line[at + 1 : end - 1], _MD_ANY_ESCAPED) >= _MD_BRACED_REPEATS
+            ):
+                return -1
             past = _past_blanks(line, end)
             if past == len(line):
                 self.defined = self.lines  # a definition, whether a title follows or not
@@ -346,6 +367,11 @@ class _References:
         paren = self.delimiter == ")" and self.rules.strict_paren_titles
         part = (_MD_PAREN_TITLE_PART if paren else _MD_TITLE_PARTS[self.delimiter]).match(line, at)
         assert part is not None  # noqa: S101 - the pattern matches the empty string
+        if (
+            not self.rules.long_definitions
+            and _repeats(part.group(1), _MD_ESCAPED) >= _MD_TITLE_REPEATS
+        ):
+            return -1
         # league/commonmark looks for the delimiter after unescaping the title, so an escaped
         # one (\") or a character reference (&quot;) closes it too.
         text = _MD_ENTITY.sub(
@@ -363,6 +389,13 @@ class _References:
         if at == len(line):
             self.label += 1
         return at
+
+
+def _repeats(text: str, escape: re.Pattern[str]) -> int:
+    """How often a byte-wise pattern repeats its group over ``text``: once per UTF-8 byte,
+    and once for each ``escape`` and the byte after its backslash."""
+    size = len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+    return size - sum(1 for _ in escape.finditer(text))
 
 
 def _destination_end(line: str, at: int) -> int | None:
