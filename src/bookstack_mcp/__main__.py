@@ -26,6 +26,7 @@ from bookstack_mcp.client import (
     SystemInfo,
     parse_version,
 )
+from bookstack_mcp.client.endpoints import BOOKS_LIST
 from bookstack_mcp.client.errors import (
     BookStackRateLimited,
     BookStackServerError,
@@ -338,7 +339,7 @@ async def check(settings: Settings) -> int:
     async with make_client(settings) as client:
         try:
             reported = await client.system()
-            await client.list_page("/books", count=1)
+            await client.list_page(BOOKS_LIST.path(), count=1)
         except BookStackError as exc:
             out(f"BookStack URL: {settings.url}")
             out(f"Check failed: {exc.message}")

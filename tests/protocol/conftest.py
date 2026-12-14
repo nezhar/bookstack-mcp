@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,7 +28,7 @@ import httpx2
 import pytest
 from fastmcp import FastMCP
 
-from bookstack_mcp.client import BookStackClient, SystemInfo
+from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
 from bookstack_mcp.config import Settings
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.server import build_server
@@ -46,21 +47,52 @@ def make_settings(**overrides: Any) -> Settings:
     return Settings(**values, _env_file=None)
 
 
+LIST_PARAMS = frozenset({"count", "offset", "sort"})
+"""Query parameters of every list endpoint, which BookStack's API docs do not list as fields."""
+
+
+def unregistered(request: httpx2.Request) -> list[str]:
+    """What a request sends that `bookstack_mcp.client.endpoints` does not list: its endpoint,
+    or fields of its query or its JSON or form body."""
+    endpoint = endpoints.find(request.method, request.url.path)
+    if endpoint is None:
+        return [f"{request.method} {request.url.path}"]
+    sent = {
+        name
+        for name in request.url.params
+        if name not in LIST_PARAMS and not name.startswith("filter[")
+    }
+    body = request.read()
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("application/json") and body:
+        payload = json.loads(body)
+        sent |= set(payload) if isinstance(payload, dict) else set()
+    elif content_type.startswith("multipart/form-data"):
+        sent |= set(re.findall(r'form-data; name="([^"]+)"', body.decode("utf-8", "replace")))
+        sent.discard("_method")
+    return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields)]
+
+
 @dataclass
 class FakeBookStack:
     """Canned responses by `(method, path)`; unknown routes answer 404 like BookStack.
 
-    A callable body is called with the request, for answers that depend on its query.
+    A callable body is called with the request, for answers that depend on its query. A
+    request to an endpoint, or with a field, missing from `bookstack_mcp.client.endpoints`
+    fails the test: every request a tool sends must be in the registry the contract test
+    checks against BookStack's API docs.
     """
 
     routes: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
     requests: list[httpx2.Request] = field(default_factory=list)
+    outside_registry: list[str] = field(default_factory=list)
 
     def add(self, method: str, path: str, body: Any, status: int = 200) -> None:
         self.routes[(method.upper(), path)] = (status, body)
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
+        self.outside_registry += unregistered(request)
         status, body = self.routes.get(
             (request.method, request.url.path),
             (404, {"error": {"code": 404, "message": "Not found"}}),
@@ -71,8 +103,13 @@ class FakeBookStack:
 
 
 @pytest.fixture
-def fake_bookstack() -> FakeBookStack:
-    return FakeBookStack()
+def fake_bookstack() -> Iterator[FakeBookStack]:
+    fake = FakeBookStack()
+    yield fake
+    assert not fake.outside_registry, (
+        "requests outside bookstack_mcp.client.endpoints; register them there: "
+        f"{sorted(set(fake.outside_registry))}"
+    )
 
 
 @pytest.fixture

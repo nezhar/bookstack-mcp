@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 
+from bookstack_mcp.client.endpoints import PAGES_CREATE, PAGES_READ
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.editing.source import SourceField, select_source
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -195,7 +196,7 @@ async def create_page(
     elif html is not None:
         field, content = "html", html
     elif template_page_id is not None:
-        template = await deps.client.get_json(f"/pages/{template_page_id}")
+        template = await deps.client.get_json(PAGES_READ.path(template_page_id))
         await deps.scope.require(template.get("book_id"), via="page")
         source = select_source(template)
         if not source.text:
@@ -226,7 +227,7 @@ async def create_page(
     elif changelog is not None:
         notes.append("The changelog was not saved: revision notes need BookStack 26.09 or later.")
 
-    page = await deps.client.post_json("/pages", body)
+    page = await deps.client.post_json(PAGES_CREATE.path(), body)
 
     editor = page.get("editor") or ""
     if field == "markdown" and editor != "markdown":

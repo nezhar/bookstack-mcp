@@ -9,6 +9,13 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import (
+    BOOKS_READ,
+    CHAPTERS_READ,
+    SEARCH_ALL,
+    SEARCH_BOOK,
+    SEARCH_CHAPTER,
+)
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -141,22 +148,24 @@ async def search(
     """
     if book_id is not None and chapter_id is not None:
         raise ToolError("Give at most one of book_id and chapter_id, not both.")
-    if book_id is not None or chapter_id is not None:
-        if not deps.features.scoped_search:
-            version = f"this instance runs {deps.system.version}"
-            if deps.system.version_assumed:
-                version = (
-                    "the server could not tell BookStack's version at startup and assumes "
-                    f"{deps.system.version} until BookStack tells it"
-                )
-            raise ToolError(
-                f"Searching inside a book or chapter needs BookStack 26.09 or later; {version}. "
-                "Search without book_id and chapter_id instead (you can add the book's or "
-                "chapter's name to the query)."
+    if (book_id is not None or chapter_id is not None) and not deps.features.scoped_search:
+        version = f"this instance runs {deps.system.version}"
+        if deps.system.version_assumed:
+            version = (
+                "the server could not tell BookStack's version at startup and assumes "
+                f"{deps.system.version} until BookStack tells it"
             )
-        path = f"/search/book/{book_id}" if book_id is not None else f"/search/chapter/{chapter_id}"
+        raise ToolError(
+            f"Searching inside a book or chapter needs BookStack 26.09 or later; {version}. "
+            "Search without book_id and chapter_id instead (you can add the book's or "
+            "chapter's name to the query)."
+        )
+    if book_id is not None:
+        path = SEARCH_BOOK.path(book_id)
+    elif chapter_id is not None:
+        path = SEARCH_CHAPTER.path(chapter_id)
     else:
-        path = "/search"
+        path = SEARCH_ALL.path()
 
     chapter_checked = False
     if deps.scope.active:
@@ -175,9 +184,9 @@ async def search(
         # BookStack does not look the book or chapter up: one that is missing or hidden from
         # the API user gives no results. Reading it fails for those, as for any other read.
         if book_id is not None:
-            await deps.client.get_json(f"/books/{book_id}")
+            await deps.client.get_json(BOOKS_READ.path(book_id))
         elif chapter_id is not None and not chapter_checked:
-            await deps.client.get_json(f"/chapters/{chapter_id}")
+            await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
     if deps.scope.active:
         # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
         readable = await deps.scope.readable_books()
@@ -218,7 +227,7 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> Searc
     capped = False
     for raw_page in range(1, SCOPED_MAX_REQUESTS + 1):
         body = await deps.client.get_json(
-            "/search", {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
+            SEARCH_ALL.path(), {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
         )
         items, raw_total = _hits(body)
         kept += [item for item in items if deps.scope.search_hit_in_scope(item, readable)]

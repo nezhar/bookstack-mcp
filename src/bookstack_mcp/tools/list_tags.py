@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import TAGS_LIST_NAMES, TAGS_LIST_VALUES
 from bookstack_mcp.client.http import list_params
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -101,7 +102,7 @@ async def list_tags(
     if name is None:
         filters = {"name:like": f"%{escape_like(name_contains)}%"} if name_contains else None
         params = list_params(count=count, offset=offset, sort="-usages", filters=filters)
-        rows, total = _rows(await deps.client.get_json("/tags/names", params))
+        rows, total = _rows(await deps.client.get_json(TAGS_LIST_NAMES.path(), params))
         names = [
             TagName(name=str(row.get("name", "")), values=_int(row, "values"), **_counts(row))
             for row in rows
@@ -109,6 +110,6 @@ async def list_tags(
         return TagList(name=None, names=names, total=total, offset=offset)
 
     params = {"name": name, **list_params(count=count, offset=offset, sort="-usages")}
-    rows, total = _rows(await deps.client.get_json("/tags/values-for-name", params))
+    rows, total = _rows(await deps.client.get_json(TAGS_LIST_VALUES.path(), params))
     values = [TagValue(value=str(row.get("value", "")), **_counts(row)) for row in rows]
     return TagList(name=name, values=values, total=total, offset=offset)

@@ -7,6 +7,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import BOOKS_CREATE
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.scope import ScopeError
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -83,7 +84,7 @@ async def create_book(
     if default_template_id is not None:
         body["default_template_id"] = default_template_id
 
-    book = await deps.client.post_json("/books", body)
+    book = await deps.client.post_json(BOOKS_CREATE.path(), body)
 
     return CreatedBook(
         book_id=book["id"],
