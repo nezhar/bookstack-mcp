@@ -41,7 +41,7 @@ def test_features_26_09() -> None:
 def test_features_26_09_3() -> None:
     assert Features.from_version("v26.09.3") == replace(
         Features.from_version("v26.09.2"),
-        markdown=MarkdownRules(tables="contained", matched_header=True),
+        markdown=MarkdownRules(tables="contained", matched_header=True, short_items=True),
     )
 
 
@@ -49,7 +49,9 @@ def test_features_26_12() -> None:
     assert Features.from_version("v26.12") == replace(
         Features.from_version("v26.09.3"),
         unique_revision_numbers=True,
-        markdown=MarkdownRules(tables="no_block", padded_one=True, matched_header=True),
+        markdown=MarkdownRules(
+            tables="no_block", padded_one=True, matched_header=True, short_items=True
+        ),
     )
 
 

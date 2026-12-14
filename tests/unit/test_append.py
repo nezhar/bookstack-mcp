@@ -537,6 +537,31 @@ def test_section_after_a_table_follows_the_versions_table_rule() -> None:
     assert out == text + "\nText\n"
 
 
+@pytest.mark.parametrize(
+    ("text", "before_26_09_3", "from_26_09_3"),
+    [
+        # Before BookStack 26.09.3 the heading is in the item: one character after the
+        # marker puts the item's content one column past it.
+        ("-  x\n  ## Install\n", "  New instructions.", "New instructions."),
+        ("-\tx\n  ## Install\n", "  New instructions.", "New instructions."),
+        ("-  xy\n   ## Install\n", "   New instructions.", "   New instructions."),
+    ],
+)
+def test_after_heading_follows_the_versions_list_item_content_column(
+    text: str, before_26_09_3: str, from_26_09_3: str
+) -> None:
+    for short_items, inserted in ((False, before_26_09_3), (True, from_26_09_3)):
+        out = insert(
+            text,
+            "New instructions.",
+            "markdown",
+            position="after_heading",
+            section="Install",
+            rules=MarkdownRules(short_items=short_items),
+        )
+        assert out == text + "\n" + inserted + "\n"
+
+
 def test_default_separator_joins_the_list_of_a_section_in_a_list_item() -> None:
     text = "- ## Install\n  - step\n- ## Usage\n"
     out = insert(text, "- new step", "markdown", position="section_end", section="Install")

@@ -786,25 +786,35 @@ def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit:
 
 
 @pytest.mark.parametrize(
-    ("text", "headings"),
+    ("text", "before_26_09_3", "from_26_09_3"),
     [
-        # league/commonmark takes an item with at most one character after its marker and
-        # gap for blank: its content starts one column past the marker, not past the gap.
-        ("-  x\n  # H\n", [(1, "H", ((2, None),))]),
-        ("-\tx\n  # H\n", [(1, "H", ((2, None),))]),
-        ("- \tx\n  # H\n", [(1, "H", ((2, None),))]),
-        ("1.  x\n   # H\n", [(1, "H", ((3, None),))]),
-        ("-\tt\n  ===\n", [(1, "t", ((2, None),))]),
+        # Before league/commonmark 2.10.5 (BookStack 26.09.3) an item with at most one
+        # character after its marker and gap counts as blank: its content starts one column
+        # past the marker, not past the gap. From 2.10.5 the gap counts.
+        ("-  x\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("-\tx\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("- \tx\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("1.  x\n   # H\n", [(1, "H", ((3, None),))], [(1, "H", ())]),
+        ("-\tt\n  ===\n", [(1, "t", ((2, None),))], []),
+        ("-  x\n    # H\n", [(1, "H", ((2, None),))], [(1, "H", ((3, None),))]),
         # With more than one character, including a space after it, the gap counts.
-        ("-  xy\n  # H\n", [(1, "H", ())]),
-        ("-  x \n  # H\n", [(1, "H", ())]),
-        ("-\txy\n  # H\n", [(1, "H", ())]),
+        ("-  xy\n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        ("-  x \n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        ("-\txy\n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        # A blank item has its content one column past the marker in every version.
+        ("-  \n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ((2, None),))]),
     ],
 )
-def test_an_item_with_one_character_has_its_content_one_column_past_the_marker(
-    text: str, headings: list[tuple[int, str, tuple[tuple[int, int | None], ...]]]
+@pytest.mark.parametrize("version", ["26.05", "26.09.2", "26.09.3", "26.12"])
+def test_an_item_with_one_character_has_its_content_one_column_past_the_marker_before_26_09_3(
+    text: str,
+    before_26_09_3: list[tuple[int, str, tuple[tuple[int, int | None], ...]]],
+    from_26_09_3: list[tuple[int, str, tuple[tuple[int, int | None], ...]]],
+    version: str,
 ) -> None:
-    outline = build_outline(text, "markdown")
+    rules = Features.from_version(version).markdown
+    headings = from_26_09_3 if parse_version(version) >= (26, 9, 3) else before_26_09_3
+    outline = build_outline(text, "markdown", rules=rules)
     assert [(h.level, h.text, h.list_items) for h in outline] == headings
 
 

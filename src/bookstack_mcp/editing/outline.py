@@ -127,6 +127,10 @@ class MarkdownRules:
     """Whether a table's header row has as many cells as its delimiter row, as GFM has it
     (from 2.10.2, BookStack 26.09). Before, it may have fewer, but the header paragraph
     must hold a pipe."""
+    short_items: bool = False
+    """Whether a list item with one character after the gap past its marker has its content
+    past the gap, as one with more has (from 2.10.5, BookStack 26.09.3). Before, it counts
+    as blank: its content starts one column past the marker ("-  x" at column 2)."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -680,12 +684,12 @@ def _scan_markdown(
             start = column + item.end() - at
             gap = _indent(rest, start, at=item.end())
             # The content starts one column past the marker when the gap is wider than four,
-            # or when at most one character follows it: league/commonmark takes an item for
-            # blank when nothing comes after the character past the gap ("-  x" has its
-            # content at column 2, "-  xy" at 3).
+            # or when the item is blank: before BookStack 26.09.3 league/commonmark takes it
+            # for blank when at most one character follows the gap (``short_items``).
             past = _SPACES.match(rest, item.end())
             assert past is not None  # noqa: S101 - the pattern matches the empty string
-            skip = 1 if gap > 4 or len(rest) - past.end() <= 1 else gap
+            blank = len(rest) - past.end() <= (0 if rules.short_items else 1)
+            skip = 1 if gap > 4 or blank else gap
             column = start + skip
             cut, at = _skip_columns(rest, item.end(), skip, start)
             if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
