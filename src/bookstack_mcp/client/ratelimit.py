@@ -50,7 +50,8 @@ class TokenBucket:
 
     The minute's record holds when requests really went (``use``), not when their slots were:
     a sleep that resumes late sends its request late. So a request checks the record again
-    when it wakes, and waits on if a request ahead of it went later than planned.
+    when it wakes, and waits on if a request ahead of it went later than planned. A request
+    with a bounded wait gives its slot back instead once that would take it past its bound.
 
     Requests keep the order they reserved in, unless a cancelled request's slot is reused: one
     that wakes while a request ahead of it still waits (after a stall, many wake at once, and
@@ -150,19 +151,27 @@ class TokenBucket:
         """Wait for a slot and return it; the caller then calls ``use`` or ``release``.
 
         With ``max_wait``, returns ``None`` at once, without a slot, when the slot would come
-        later than that: the wait counts the requests already waiting ahead of this one. A
-        waiter that is cancelled gives its slot back.
+        later than that: the wait counts the requests already waiting ahead of this one. It
+        also returns ``None``, giving the slot back, as soon as the slot is pushed past that
+        bound while it waits: by a request ahead of it that went late, or one that still
+        waits. A waiter that is cancelled gives its slot back.
         """
         slot = self._book(max_wait)
         if slot is None:
             return None
+        deadline = None if max_wait is None else self._clock() + max_wait
         try:
             if slot.wait:
                 await self._sleep(slot.wait)
             while True:
                 if (ahead := self._waiting_ahead(slot)) is not None:
-                    await ahead.through.wait()
+                    if not await self._wait_through(ahead, deadline):
+                        self.release(slot)
+                        return None
                 elif late := self._hold(slot):  # a request ahead went later than planned
+                    if _past(slot.at, deadline):
+                        self.release(slot)
+                        return None
                     await self._sleep(late)
                 else:
                     break
@@ -172,6 +181,24 @@ class TokenBucket:
         finally:
             slot.through.set()
         return slot
+
+    async def _wait_through(self, ahead: Reservation, deadline: float | None) -> bool:
+        """Wait until the request in ``ahead`` stops waiting in ``reserve``, but not past
+        ``deadline``: ``False`` when it would not be through by then."""
+        if deadline is None:
+            await ahead.through.wait()
+            return True
+        left = deadline - self._clock()
+        if left <= 0 or _past(ahead.at, deadline):  # this slot goes after that one's
+            return False
+        through = asyncio.ensure_future(ahead.through.wait())
+        timer = asyncio.ensure_future(self._sleep(left))
+        try:
+            await asyncio.wait((through, timer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            through.cancel()
+            timer.cancel()
+        return ahead.through.is_set()
 
     def use(self, slot: Reservation) -> None:
         """The request goes out in ``slot`` now: the minute's record counts it from now (or
@@ -202,3 +229,7 @@ class TokenBucket:
             return None
         self.use(slot)
         return slot.wait
+
+
+def _past(at: float, deadline: float | None) -> bool:
+    return deadline is not None and at - deadline > _NEGLIGIBLE_S

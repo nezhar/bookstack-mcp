@@ -9,7 +9,7 @@ import contextlib
 import io
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx2
@@ -772,6 +772,60 @@ async def test_a_request_queued_behind_a_late_one_checks_the_minute_on_waking() 
     await stepped.move_to(1120.1)
     await asyncio.gather(*queued)
     assert sent == [0.0, pytest.approx(60.1), pytest.approx(120.1)]
+
+
+def late_by(*overruns: float) -> Callable[[float], Awaitable[None]]:
+    """A sleep on the running loop whose first sleeps resume `overruns` seconds late."""
+    pending = list(overruns)
+
+    async def sleep(seconds: float) -> None:
+        await asyncio.sleep(seconds + (pending.pop(0) if pending else 0.0))
+
+    return sleep
+
+
+def test_a_bounded_wait_gives_up_once_a_late_request_ahead_pushes_it_past_its_bound() -> None:
+    # 1 request a minute. The request whose slot is at 60 s wakes 50 s late and goes at
+    # 110 s. A retry with 30 s of budget asks at 100 s and gets the slot at 120 s, which the
+    # minute then moves to 170 s: it gives the slot back at 120 s instead of waiting.
+    async def main() -> tuple[Any, float, float]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time, sleep=late_by(50))
+        await bucket.acquire()  # goes at 0 s
+        late = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(100)
+        retry = await bucket.reserve(max_wait=30)
+        gave_up = loop.time()
+        await late
+        await bucket.acquire()
+        return retry, gave_up, loop.time()
+
+    retry, gave_up, next_went = on_virtual_time(main)
+    assert retry is None
+    assert gave_up <= 130
+    assert next_went == pytest.approx(170)  # the slot was given back: not 230 s
+
+
+def test_a_bounded_wait_gives_up_while_a_request_ahead_still_waits() -> None:
+    # The request whose slot is at 60 s wakes only at 160 s. A retry that asks at 10 s with
+    # 120 s of budget gets the slot at 120 s; it waits for the one ahead until its budget is
+    # spent, at 130 s, not until that one goes and the minute after it.
+    async def main() -> tuple[Any, float, float]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time, sleep=late_by(100))
+        await bucket.acquire()  # goes at 0 s
+        late = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(10)
+        retry = await bucket.reserve(max_wait=120)
+        gave_up = loop.time()
+        await late
+        await bucket.acquire()
+        return retry, gave_up, loop.time()
+
+    retry, gave_up, next_went = on_virtual_time(main)
+    assert retry is None
+    assert gave_up == pytest.approx(130)
+    assert next_went == pytest.approx(220)  # a minute after the late one went at 160 s
 
 
 @pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
