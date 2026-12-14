@@ -9,6 +9,7 @@ import base64
 import logging
 import threading
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -435,6 +436,73 @@ async def test_an_export_longer_than_the_limit_once_encoded_is_not_kept(
     assert [out["content"] for out in outs] == ["\ufffd" * 10] * 2
     assert outs[0]["notes"][1].startswith("This export is not kept for later chunks")
     assert len(exports(library)) == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "scoped"),
+    [
+        ("page", 1, False),
+        ("page", 1, True),
+        ("chapter", 5, False),
+        ("chapter", 5, True),
+        ("book", 3, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("updated", "kept"),
+    [
+        # The list answers say 12:00:00; BookStack's own clock may lag two seconds behind.
+        ("2026-12-01T11:59:58.000000Z", False),
+        ("2026-12-01T11:59:56.000000Z", True),
+    ],
+)
+async def test_an_export_made_within_seconds_of_a_change_is_not_kept(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    scoped: bool,
+    updated: str,
+    kept: bool,
+) -> None:
+    # A change later in the same second would leave the change time, and so the state, as it
+    # is: the page itself, or page 20 in the chapter and the book.
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5))
+    change_page(library, 1 if kind == "page" else 20, updated_at=updated)
+    two_exports(library, f"/{kind}s/{item_id}/export/markdown")
+    server = make_server(tools=[export], **FILES, **({"scope": SCOPE} if scoped else {}))
+
+    first, second = await chunks(server, 0, 10, kind=kind, id=item_id)
+
+    if kept:
+        assert (second["content"], len(exports(library))) == (FIRST[10:20], 1)
+    else:
+        assert second["content"] == SECOND[10:20]
+        assert "changed a moment ago" in first["notes"][1]
+
+
+@pytest.mark.parametrize(("seconds", "kept"), [(1, True), (15, False)])
+async def test_a_list_read_after_the_export_counts_back_by_the_time_it_took(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: float,
+    kept: bool,
+) -> None:
+    # The page changed ten seconds before the list answer read after the export; an export
+    # that took fifteen seconds may have been made in that second.
+    change_page(library, 1, updated_at="2026-12-01T11:59:50.000000Z")
+    clock = [0.0]
+    monkeypatch.setattr(export_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def answer(request: httpx2.Request) -> bytes:
+        clock[0] += seconds
+        return (FIRST if len(exports(library)) == 1 else SECOND).encode()
+
+    library.add_file("/api/pages/1/export/markdown", answer)
+    server = make_server(tools=[export], **FILES)
+    _first, second = await chunks(server, 0, 10, kind="page", id=1)
+    assert second["content"] == (FIRST if kept else SECOND)[10:20]
 
 
 @pytest.mark.parametrize("kind", ["chapter", "book"])

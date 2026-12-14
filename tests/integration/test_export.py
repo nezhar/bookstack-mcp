@@ -204,6 +204,8 @@ async def test_later_chunks_come_from_one_export_until_a_page_changes(
     markdown = "\n\n".join(f"{n}. {paragraph}" for n in range(300)).strip()
     create(admin_client, "/pages", book_id=sandbox_book, name="Long", markdown=markdown)
     other = create(admin_client, "/pages", book_id=sandbox_book, name="Other", markdown="Before.")
+    # An export is kept only when its pages changed more than a few seconds before it.
+    await asyncio.sleep(4)
     args = {"kind": "book", "id": sandbox_book, "max_chars": 20000}
     async with _mcp(bookstack) as mcp:
         first = await out(mcp, **args)
