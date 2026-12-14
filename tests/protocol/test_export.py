@@ -505,6 +505,22 @@ async def test_a_list_read_after_the_export_counts_back_by_the_time_it_took(
     assert second["content"] == (FIRST if kept else SECOND)[10:20]
 
 
+async def test_a_long_list_under_a_scope_is_not_paged_for_a_kept_export(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    # Between two answers read by offset, a page moving out of the chapter and another moving
+    # in could leave the list as it was.
+    asked = many_pages(library, 600)
+    two_exports(library, "/chapters/5/export/markdown")
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    first, second = await chunks(server, 0, 10, kind="chapter", id=5)
+
+    assert second["content"] == SECOND[10:20]
+    assert "each list it compares fits in one answer (500 items)" in first["notes"][1]
+    assert [r.url.params.get("offset") for r in asked] == ["0", "0"]
+
+
 @pytest.mark.parametrize("kind", ["chapter", "book"])
 async def test_an_export_that_fits_one_chunk_lists_nothing_more(
     make_server: MakeServer, library: FileFakeBookStack, kind: str

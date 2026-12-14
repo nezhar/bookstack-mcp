@@ -38,21 +38,23 @@ A text export longer than one chunk is kept (`Deps.exports`) for the calls that 
 only while BookStack lists the item as it did when the export was made: the item's own
 `updated_at`, and for a chapter or book every page the token can see in it, and for a book every
 chapter, with `updated_at`, `chapter_id` and `priority` (BookStack's sort moves pages without
-changing `updated_at`), up to 5000 of each. An export is kept only when every change time in
-that state lies more than two seconds before BookStack made the export: `updated_at` counts
-whole seconds, so a change later in the same second would leave the state as it was. Those lists
-are read only for an export that is kept, unless the check read them already. Under a scope the
-pages are always listed before the export (by the check, or for a chapter's markdown, which is
-not checked, by `export` itself), so a page that left the item while BookStack made the export
-changes the list the next call compares. The kept text passed the check when it was made; the
-item is read and checked against the scope on every call, a page moved out of the item changes
-the list, and each page outside the item that an image in a kept HTML export belongs to is read
-again and must still be in the scope, so a kept export shows nothing that has since left the
-scope. Otherwise the call makes and checks a new export, and says so in a note. A kept export
-can still be older than what it shows from elsewhere, which those lists do not track: the pages
-it includes (only where no scope is set, as a scope refuses includes), an image file replaced in
-the gallery under the same path (`ImageService::replaceExistingFromUpload`), and settings such
-as the custom HTML head content (`exports/parts/custom-head`).
+changing `updated_at`), up to 5000 of each (under a scope, 500 in one answer: between answers
+read by offset, a page moving out of the item and another moving in could leave the list as it
+was). An export is kept only when every change time in that state lies more than two seconds
+before BookStack made the export: `updated_at` counts whole seconds, so a change later in the
+same second would leave the state as it was. Those lists are read only for an export that is
+kept, unless the check read them already. Under a scope the pages are always listed before the
+export (by the check, or for a chapter's markdown, which is not checked, by `export` itself), so
+a page that left the item while BookStack made the export changes the list the next call
+compares. The kept text passed the check when it was made; the item is read and checked against
+the scope on every call, a page moved out of the item changes the list, and each page outside
+the item that an image in a kept HTML export belongs to is read again and must still be in the
+scope, so a kept export shows nothing that has since left the scope. Otherwise the call makes
+and checks a new export, and says so in a note. A kept export can still be older than what it
+shows from elsewhere, which those lists do not track: the pages it includes (only where no scope
+is set, as a scope refuses includes), an image file replaced in the gallery under the same path
+(`ImageService::replaceExistingFromUpload`), and settings such as the custom HTML head content
+(`exports/parts/custom-head`).
 """
 
 from __future__ import annotations
@@ -442,8 +444,8 @@ async def _keep(
     one list for that.
 
     Returns None when the export is kept, else why it is not: the text is too long, the item or
-    a row has no change time, a list is longer than `STATE_MAX_REQUESTS` answers, or a change
-    time is too recent.
+    a row has no change time, a list is longer than `STATE_MAX_REQUESTS` answers (one answer
+    under a scope), or a change time is too recent.
     """
     encoded = text.encode()
     if len(encoded) > MAX_TEXT_BYTES:
@@ -458,7 +460,7 @@ async def _keep(
         earlier = [one for one in before if (one.kind, one.filters) == (listed_kind, filters)]
         listed = earlier[0] if earlier else await _list_contents(deps, listed_kind, filters)
         if listed.rows is None:
-            return unclear
+            return _SCOPED_LIST_CUT if listed.cut and deps.scope.active else unclear
         rows |= listed.rows
         stamps += listed.updated.values()
         timed.append(listed)
@@ -481,6 +483,13 @@ async def _keep(
         )
     deps.exports.put(key, _Kept(frozenset(owners), encoded, (item.updated, frozenset(rows))))
     return None
+
+
+_SCOPED_LIST_CUT = (
+    "while BOOKSTACK_MCP_SCOPE is set, the server keeps an export only while each list it "
+    f"compares fits in one answer ({MAX_COUNT} items), in which no page can move out of the "
+    "item unseen while another moves in"
+)
 
 
 async def _kept(
@@ -533,11 +542,16 @@ async def _owners_in_scope(deps: Deps, owners: frozenset[int]) -> bool:
 
 async def _list_contents(deps: Deps, kind: ExportKind, filters: Mapping[str, int]) -> _Listing:
     """The rows of a list for a kept export's state, read `MAX_COUNT` at a time; `rows` is None
-    when the list is longer than `STATE_MAX_REQUESTS` answers, or a row has no change time."""
+    when the list is longer than `STATE_MAX_REQUESTS` answers, or a row has no change time.
+
+    Under a scope the list must fit in one answer: between two answers read by offset, a page
+    moving out of the item and another moving in would shift the second answer back to the
+    rows it held before, so the list would look unchanged.
+    """
     found: list[dict[str, Any]] = []
     complete = False
     first: tuple[datetime | None, float] | None = None
-    for _ in range(STATE_MAX_REQUESTS):
+    for _ in range(1 if deps.scope.active else STATE_MAX_REQUESTS):
         listed = await deps.client.list_page(
             _LISTS[kind].path(), count=MAX_COUNT, offset=len(found), sort="id", filters=filters
         )
@@ -547,7 +561,9 @@ async def _list_contents(deps: Deps, kind: ExportKind, filters: Mapping[str, int
             complete = True
             break
     date, answered = first or (None, 0.0)
-    if not complete or not all(row.get("updated_at") for row in found):
+    if not complete:
+        return _Listing(kind, filters, {}, None, date, answered, cut=True)
+    if not all(row.get("updated_at") for row in found):
         return _Listing(kind, filters, {}, None, date, answered)
     return _listing(kind, filters, found, found, date, answered)
 
@@ -603,6 +619,8 @@ class _Listing:
     """BookStack's time on the (first) answer: its `Date` header."""
     answered: float = 0.0
     """When that answer came, on `time.monotonic`."""
+    cut: bool = False
+    """Whether the list was longer than the answers read."""
 
 
 async def _check_scope(
