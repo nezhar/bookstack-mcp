@@ -50,6 +50,7 @@ __all__ = [
     "INSTRUCTIONS",
     "OLDEST_SUPPORTED_VERSION",
     "SERVER_NAME",
+    "SUPPORTED_RELEASES",
     "SUPPORTED_VERSIONS",
     "LateSystem",
     "LenientArguments",
@@ -63,10 +64,15 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "bookstack-mcp"
 
-OLDEST_SUPPORTED_VERSION = "v26.05.0"
+SUPPORTED_RELEASES = ("26.05", "26.09", "26.12")
+"""The BookStack releases this server supports, oldest first. The README, AGENTS.md and the
+integration workflow name the same ones (`tests/unit/test_supported_versions.py`)."""
+
+OLDEST_SUPPORTED_VERSION = f"v{SUPPORTED_RELEASES[0]}.0"
 """Assumed when BookStack cannot be reached at startup."""
 
-SUPPORTED_VERSIONS = "26.05 and 26.09"
+SUPPORTED_VERSIONS = f"{', '.join(SUPPORTED_RELEASES[:-1])} and {SUPPORTED_RELEASES[-1]}"
+"""`SUPPORTED_RELEASES` for messages: "26.05, 26.09 and 26.12"."""
 
 LateSystem = Callable[[], Awaitable[SystemInfo | None]]
 """Asks BookStack for its version after startup; None when it still cannot tell."""

@@ -13,7 +13,7 @@ What an assistant can do with it:
 
 The [tool reference](docs/tools.md) lists every tool with its inputs. It is generated from the server, so it is always current.
 
-Supported BookStack versions: 26.09 and 26.05. Status: pre-release.
+Supported BookStack versions: 26.05, 26.09 and 26.12. Status: pre-release.
 
 Contributors and coding agents: see [AGENTS.md](AGENTS.md) for the layout, commands and rules.
 

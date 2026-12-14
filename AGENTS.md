@@ -45,7 +45,7 @@ uv run bookstack-mcp check                      # test the configuration against
 uv run python scripts/gen_tool_docs.py          # regenerate docs/tools.md
 ```
 
-CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against both supported BookStack versions, then the README's quick start (`bookstack-mcp check`) against the same instance.
+CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance.
 
 ## Conventions
 
@@ -212,12 +212,14 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 - Every export needs the role permission "Export content" (`content-export`); without it the export endpoints answer 403. Exports are labelled `application/octet-stream` whatever their format.
 - HTML and PDF exports embed every `<img>` whose URL maps into `uploads/images` as a data URL, whichever page the image belongs to (`ExportFormatter::containHtml`). The PDF engine (dompdf) then embeds any other image or CSS `url()` file under `public/`, resolving `.`, `..` and `//` itself, so `uploads/./images/...` reaches the same file; in a `content: url()` it decodes CSS escapes, twice over (`\\6f` becomes `o`), and drops one for a surrogate or past U+10FFFF. `GET /api/image-gallery?filter[path]=/uploads/images/...` gives an image's page (`uploaded_to`); the filter ignores letter case.
 - An item that is missing or not visible gives a 404 whose message is `Page not found.` or `Shelf not found.` for pages and shelves, and `The requested resource could not be found.` for books and chapters (Eloquent's `ModelNotFoundException`). A search in a missing book or chapter, and a list filtered by a missing `book_id`, return no results instead. A search inside a book (26.09+) returns only that book's pages and chapters, one inside a chapter only its pages (`SearchRunner::searchBook`, `searchChapter`).
-- A page's `editor` field only changes when the API user's role has the `editor-change` permission.
+- A page's `editor` field only changes when the API user's role has the `editor-change` permission; otherwise a new page gets the instance's default editor. The 26.12 upgrade makes that default `wysiwyg2024` (the new WYSIWYG editor) on an instance with no pages and no editor setting, such as a fresh install; otherwise it stays `wysiwyg` unless an admin changed it.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.
+- A save raises a page's `revision_count` by one. From BookStack 26.12 revision numbers are unique per page: the upgrade renumbers old duplicates above the page's `revision_count`, and the page's next save raises the count past them (`Page::incrementRevisionCount`), by more than one.
+- From BookStack 26.12, API responses carry a `Content-Security-Policy` header, and deleting an attachment or updating or deleting an image also needs update permission on its page.
 - The default API rate limit is 180 requests per minute per user (`API_REQUESTS_PER_MIN`).
 - A page's permanent link is `{base_url}/link/{page_id}`.
 - Comments (`/api/comments`, 25.11+) have a page-wide `id` and a `local_id` numbering them on their page; `reply_to` and `parent_id` take the parent's `local_id`, and an unknown `reply_to` silently starts a new thread. `GET /api/pages/{id}` lists the page's comments as `active` and `archived` trees. Only top-level comments can be archived. `content_ref` is stored only when it matches `^bkmrk-(.*?):\d+:(\d*-\d*)?$`; `content/anchor.py` describes the format.
-- Images may be JPEG, PNG, GIF, WebP or AVIF, up to `FILE_UPLOAD_SIZE_LIMIT` MB (default 50).
+- Images may be JPEG, PNG, GIF, WebP or AVIF (and APNG from 26.12), up to `FILE_UPLOAD_SIZE_LIMIT` MB (default 50).
 
 ## Testing rules
 
@@ -229,7 +231,7 @@ scope; `tests/protocol/test_scope.py` shows the patterns.
 
 ## Supported BookStack versions
 
-BookStack 26.09 and 26.05. Integration tests use the `version-v26.09.2` and `version-v26.05.5` tags of `lscr.io/linuxserver/bookstack`.
+BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12`, `version-v26.09.3` and `version-v26.05.5` tags of `lscr.io/linuxserver/bookstack`; the compose fixture defaults to the newest. `server.SUPPORTED_RELEASES` is the list in the code, and `tests/unit/test_supported_versions.py` checks that the README, this file and the integration matrix agree with it.
 
 ## Security rules
 

@@ -19,7 +19,13 @@ from dataclasses import dataclass
 from typing import NoReturn
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client import BookStackClient, BookStackError, RetryPolicy, SystemInfo
+from bookstack_mcp.client import (
+    BookStackClient,
+    BookStackError,
+    RetryPolicy,
+    SystemInfo,
+    parse_version,
+)
 from bookstack_mcp.client.errors import (
     BookStackRateLimited,
     BookStackServerError,
@@ -268,7 +274,7 @@ def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, s
             "BookStack reported a version that is not a version number; assuming "
             f"{OLDEST_SUPPORTED_VERSION}"
         )
-    if version < (26, 5, 0):
+    if version < parse_version(OLDEST_SUPPORTED_VERSION):
         return system, (
             f"BookStack {system.version} is older than the supported versions "
             f"({SUPPORTED_VERSIONS}); some tools may fail"
