@@ -216,7 +216,7 @@ async def test_later_chunks_come_from_one_export_until_a_page_changes(
     whole = bookstack_export(admin_client, f"/books/{sandbox_book}/export/markdown")
 
     assert not [note for note in second["notes"] if "new export" in note]
-    assert third["notes"][0].startswith("This chunk comes from a new export")
+    assert "changed since the export earlier chunks came from" in third["notes"][0]
     assert whole[third["offset"] :].startswith(third["content"])
     assert "After." in whole and "Before." not in whole
 
