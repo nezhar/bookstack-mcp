@@ -2,8 +2,9 @@
 
 The scope tests also prove what the check in tools/export.py is built for: BookStack resolves page
 includes in rendered exports, the markdown export of a page or chapter keeps them as written, a
-book's markdown export renders the HTML pages at its top level, the page id is PHP's intval of the
-tag's text, and text around tags can join into a new tag.
+book's markdown export renders the HTML pages at its top level and shows the markdown of the
+others, the page id is PHP's intval of the tag's text, and text around tags can join into a new
+tag.
 """
 
 from __future__ import annotations
@@ -366,6 +367,28 @@ async def test_book_markdown_renders_html_pages_at_the_top_level(
     assert "BookStack's markdown export of a book renders its pages" in message
     assert SECRET not in message
     assert "# Deep" in allowed["content"]
+
+
+async def test_book_markdown_keeps_the_include_tags_of_markdown_pages(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    create(
+        admin_client, "/pages", book_id=books.inside, name="Notes",
+        markdown=f"Our notes.\n\n{books.tag}",
+    )  # fmt: skip
+    # A book's markdown export shows a markdown page's stored markdown, not its rendered HTML.
+    book_md = bookstack_export(admin_client, f"/books/{books.inside}/export/markdown")
+    assert books.tag in book_md
+    assert SECRET not in book_md
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        allowed = await out(mcp, kind="book", id=books.inside, format="markdown")
+        refused = await error(mcp, kind="book", id=books.inside, format="plaintext")
+    assert "Our notes." in allowed["content"]
+    assert books.tag in allowed["content"]
+    assert SECRET not in allowed["content"]
+    assert refused.startswith("Export refused: page ")
+    assert SECRET not in refused
 
 
 async def test_text_that_joins_into_an_include_is_refused(

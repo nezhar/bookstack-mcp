@@ -6,7 +6,12 @@ the scope included. Rendered are the HTML, plain-text and PDF exports, and a boo
 export (`BookContents::getTree` renders every page it lists, and `ExportFormatter::pageToMarkdown`
 converts the rendered HTML of a page without markdown). The check reads every page the token can
 see in the exported item, whatever chapter it is in, and refuses the export when one of them may
-hold an include at all (see `content/includes.py`), rather than following the tags. HTML and
+hold an include at all (see `content/includes.py`), rather than following the tags. A book's
+markdown export shows the stored markdown of a page that has some, so the check leaves those
+pages out there; any edit that could change that moves the page's `updated_at`, which the check
+compares after the export. Pages in chapters stay in, although that export shows them as
+stored too: BookStack's sort moves a page out of a chapter and back without changing its
+`updated_at`, so a page there could reach the top level while the export renders. HTML and
 PDF exports also embed every image from BookStack's storage they show, whichever page it belongs
 to (`ExportFormatter::containHtml`), so for those each image must belong to a page in the scope
 (see `content/images.py`). Everything the check reads is listed first and again after the export,
@@ -332,6 +337,8 @@ async def _check_scope(
     # see count too: BookStack shows them at the book's top level. Drafts the API user owns
     # count as well.
     pages, listing = await _read_listed(deps, "page", filters, _too_many(advice))
+    if kind == "book" and format == "markdown":
+        pages = [page for page in pages if not _keeps_markdown(page)]
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
     # The thread gets a copy of the context, and with it the request id of the log lines.
     await asyncio.to_thread(_check_pages, pages, advice)
@@ -449,6 +456,14 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
                 "contain content this server did not check against BOOKSTACK_MCP_SCOPE. "
                 "Try again."
             )
+
+
+def _keeps_markdown(page: Mapping[str, Any]) -> bool:
+    """Whether a book's markdown export shows the page's stored markdown, include tags as
+    written: `ExportFormatter::pageToMarkdown` uses it when PHP takes it for true, so not when
+    it is empty or "0", and converts the rendered HTML otherwise."""
+    markdown = page.get("markdown")
+    return isinstance(markdown, str) and markdown not in ("", "0")
 
 
 def _check_pages(pages: list[Mapping[str, Any]], advice: str) -> None:

@@ -625,14 +625,18 @@ async def test_chapter_export_checks_every_page_of_the_chapter(
     assert listing.url.params["filter[chapter_id]"] == "5"
 
 
-@pytest.mark.parametrize("fmt", ["html", "markdown"])
 @pytest.mark.parametrize(
-    "fields",
+    ("fmt", "fields"),
     [
         # In a chapter the token cannot see: BookStack shows the page at the book's top level.
-        pytest.param({"chapter_id": 77}, id="hidden-chapter"),
-        pytest.param({"chapter_id": 5}, id="chapter"),
-        pytest.param({"chapter_id": 0, "markdown": f"{{{{@{OUTSIDE}}}}}"}, id="markdown-page"),
+        pytest.param("html", {"chapter_id": 77}, id="hidden-chapter"),
+        pytest.param("markdown", {"chapter_id": 77}, id="hidden-chapter-markdown"),
+        pytest.param("html", {"chapter_id": 5}, id="chapter"),
+        # BookStack's sort can move it to the top level and back without changing updated_at.
+        pytest.param("markdown", {"chapter_id": 5}, id="chapter-markdown"),
+        pytest.param("html", {"markdown": f"{{{{@{OUTSIDE}}}}}"}, id="markdown-page"),
+        # PHP takes "0" for false: BookStack renders the page's HTML.
+        pytest.param("markdown", {"markdown": "0"}, id="markdown-zero"),
     ],
 )
 async def test_book_export_checks_every_page_in_the_book(
@@ -649,6 +653,41 @@ async def test_book_export_checks_every_page_in_the_book(
     [listing] = [r for r in library.requests if r.url.path == "/api/pages"]
     assert listing.url.params["filter[book_id]"] == "3"
     assert exports(library) == []
+
+
+async def test_book_markdown_leaves_out_pages_with_markdown(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    # A book's markdown export shows their stored markdown, include tags as written.
+    tag = f"{{{{@{OUTSIDE}}}}}"
+    library.add("GET", "/api/pages/20", page(20, raw_html=f"<p>{tag}</p>", markdown=tag))
+    library.add("GET", "/api/pages/21", page(21, chapter_id=5, raw_html="<p>{{</p>", markdown="{{"))
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+
+    result = await call(server, kind="book", id=3, format="markdown")
+    assert result.structured_content["content"] == "markdown of /api/books/3"
+
+    for fmt in ("html", "plaintext"):
+        message = await error(server, kind="book", id=3, format=fmt)
+        assert message.startswith("Export refused: page 20 may contain a page include")
+
+
+async def test_book_markdown_is_thrown_away_when_a_page_with_markdown_changes_meanwhile(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    library.add("GET", "/api/pages/20", page(20, markdown="Own text."))
+
+    def edit(request: httpx2.Request) -> bytes:
+        tag = f"<p>{{{{@{OUTSIDE}}}}}</p>"
+        later = "2026-12-01T11:59:59.000000Z"
+        library.add("GET", "/api/pages/20", page(20, raw_html=tag, updated_at=later))
+        return SECRET.encode()
+
+    library.add_file("/api/books/3/export/markdown", edit)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="book", id=3, format="markdown")
+    assert message.startswith("Export refused: pages in this book changed while BookStack made")
+    assert SECRET not in message
 
 
 async def test_book_markdown_refusal_suggests_smaller_exports(
