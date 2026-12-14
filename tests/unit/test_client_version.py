@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from bookstack_mcp.client import Features, Links, SystemInfo, parse_version
@@ -30,6 +32,13 @@ def test_features_26_09() -> None:
         comments_api=True,
         image_data=True,
         imports_api=True,
+        unique_revision_numbers=False,
+    )
+
+
+def test_features_26_12() -> None:
+    assert Features.from_version("v26.12") == replace(
+        Features.from_version("v26.09.3"), unique_revision_numbers=True
     )
 
 
@@ -53,7 +62,7 @@ def test_features_25_07() -> None:
 
 def test_features_25_02() -> None:
     f = Features.from_version("v25.02")
-    assert f == Features(False, False, False, False, False, False)
+    assert f == Features(False, False, False, False, False, False, False)
 
 
 def test_links() -> None:

@@ -279,20 +279,30 @@ async def test_parallel_edits_with_the_same_read_refuse_the_second() -> None:
     assert store.pages[7]["markdown"].count(": done") == 1
 
 
+@pytest.mark.parametrize(
+    ("version", "lead"),
+    [
+        ("v26.09.2", "Another save reached the page"),
+        # 26.12's upgrade can raise a page's count by more than one save, so it is a "may".
+        ("v26.12", "Another save may have reached the page"),
+    ],
+)
 async def test_another_save_between_read_and_write_is_reported(
-    make_server: MakeServer, fake_bookstack: PageStore
+    make_server: MakeServer, fake_bookstack: PageStore, version: str, lead: str
 ) -> None:
     fake_bookstack.page(7, markdown="Hello world.\n")
     fake_bookstack.other_save_before_put = "Hello world. Someone else's line.\n"
     result = await call(
-        make_server(tools=[edit_page]),
+        make_server(tools=[edit_page], version=version),
         page_id=7,
         edits=[{"old_string": "world", "new_string": "there"}],
     )
     data = result.structured_content
     assert data["verified"] is True
     assert data["revision_count"] == 5
-    assert any("revision count went from 3 to 5, not 4" in note for note in data["notes"])
+    [note] = [n for n in data["notes"] if "revision count went from 3 to 5, not 4" in n]
+    assert note.startswith(lead)
+    assert ("renumbered duplicate revision numbers" in note) == (version == "v26.12")
 
 
 async def test_failed_re_read_reports_the_write_and_no_error(

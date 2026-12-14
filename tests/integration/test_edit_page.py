@@ -10,7 +10,7 @@ import httpx2
 import pytest
 from fastmcp import Client, FastMCP
 
-from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.client import BookStackClient, parse_version
 from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.edit_page import edit_page
@@ -101,6 +101,47 @@ async def test_parallel_edits_of_one_page_both_land(
     after = read_page(admin_client, page["id"])
     assert after["markdown"].strip() == "alpha: done\n\nbeta: done"  # BookStack trims
     assert after["revision_count"] == before["revision_count"] + 2
+
+
+async def test_revision_count_past_renumbered_revisions(
+    server: FastMCP[Any],
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    tinker: Callable[[str], str],
+) -> None:
+    """BookStack 26.12 makes revision numbers unique per page: its upgrade renumbers a page's
+    duplicates above the page's revision_count, and the next save raises the count past them
+    (`Page::incrementRevisionCount`). Older versions count on by one."""
+    page = create_page(admin_client, sandbox_book, markdown="Step one.")
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"markdown": "Step two."}), 200)
+    # Revisions 1 and 2, with 2 moved to 3, as the upgrade leaves a renumbered duplicate.
+    output = tinker(
+        'echo "rows=" . \\Illuminate\\Support\\Facades\\DB::table("page_revisions")'
+        f'->where("page_id", {page["id"]})->where("revision_number", 2)'
+        '->update(["revision_number" => 3]) . PHP_EOL;'
+    )
+    assert "rows=1" in output, output
+    assert read_page(admin_client, page["id"])["revision_count"] == 2
+
+    result = await edit(
+        server, page_id=page["id"], edits=[{"old_string": "two", "new_string": "three"}]
+    )
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["verified"] is True
+    counted = [n for n in data["notes"] if "revision count went" in n]
+    version = parse_version(_expect(api(admin_client, "GET", "/system"), 200)["version"])
+    if version >= (26, 12, 0):
+        assert data["revision_count"] == 4
+        [note] = counted
+        assert note.startswith("Another save may have reached the page")
+        assert "went from 2 to 4, not 3" in note
+        assert "upgrade to BookStack 26.12" in note
+    else:
+        assert data["revision_count"] == 3
+        assert counted == []
+    assert read_page(admin_client, page["id"])["revision_count"] == data["revision_count"]
 
 
 async def test_html_edit_verifies_despite_bookstack_ids(
