@@ -4,8 +4,8 @@ The client and the tools build their request paths from these entries
 (`PAGES_READ.path(12)` is `/pages/12`), so this module lists everything the server asks
 BookStack for. Two checks keep the list honest:
 
-- The protocol tests' fake BookStack fails a test whose tool sends a request to an endpoint
-  missing here, or a field its entry does not list (`find`).
+- The protocol tests fail a test whose tool sends a request to an endpoint missing here or
+  missing from the BookStack version under test, or a field its entry does not list (`find`).
 - The contract test (`tests/contract`) reads BookStack's own API docs (`GET /api/docs.json`)
   and fails when an endpoint or a field listed here is missing from them (`check_docs`). The
   nightly workflow runs it against every BookStack version in its matrix.
@@ -33,8 +33,9 @@ class Endpoint:
 
     `uri` is BookStack's route with its placeholders (`api/pages/{id}`). `fields` are the
     request fields the server sends that BookStack validates: the JSON or form body of a
-    write, the query of a search. List parameters (`count`, `offset`, `sort`, `filter[...]`)
-    are not fields. `needs` names the `Features` flag a version needs for the endpoint, and
+    write, the query of a search. `listing` marks BookStack's list endpoints, which also take
+    the list parameters (`count`, `offset`, `sort`, `filter[...]`) its API docs do not list as
+    fields. `needs` names the `Features` flag a version needs for the endpoint, and
     `field_needs` the flag for each field that only newer versions take.
     """
 
@@ -43,6 +44,7 @@ class Endpoint:
     fields: frozenset[str] = frozenset()
     needs: str | None = None
     field_needs: Mapping[str, str] = field(default_factory=dict)
+    listing: bool = False
 
     def __str__(self) -> str:
         return f"{self.method} {self.uri}"
@@ -87,8 +89,11 @@ def _add(
     *,
     needs: str | None = None,
     field_needs: Mapping[str, str] | None = None,
+    listing: bool = False,
 ) -> Endpoint:
-    endpoint = Endpoint(method, uri, frozenset(fields), needs, dict(field_needs or {}))
+    endpoint = Endpoint(method, uri, frozenset(fields), needs, dict(field_needs or {}), listing)
+    if listing and method != "GET":
+        raise ValueError(f"{endpoint}: only GET endpoints list")
     flags = set(endpoint.field_needs.values()) | ({needs} if needs is not None else set())
     if not flags <= _FEATURES:
         raise ValueError(f"{endpoint}: {sorted(flags - _FEATURES)} are not Features fields")
@@ -102,16 +107,16 @@ def _add(
 
 SYSTEM_READ = _add("GET", "api/system")
 
-SHELVES_LIST = _add("GET", "api/shelves")
+SHELVES_LIST = _add("GET", "api/shelves", listing=True)
 SHELVES_READ = _add("GET", "api/shelves/{id}")
 SHELVES_UPDATE = _add("PUT", "api/shelves/{id}", ("name", "description", "tags", "books"))
 
-BOOKS_LIST = _add("GET", "api/books")
+BOOKS_LIST = _add("GET", "api/books", listing=True)
 BOOKS_CREATE = _add("POST", "api/books", ("name", "description", "tags", "default_template_id"))
 BOOKS_READ = _add("GET", "api/books/{id}")
 BOOKS_UPDATE = _add("PUT", "api/books/{id}", ("name", "description", "tags"))
 
-CHAPTERS_LIST = _add("GET", "api/chapters")
+CHAPTERS_LIST = _add("GET", "api/chapters", listing=True)
 CHAPTERS_CREATE = _add(
     "POST",
     "api/chapters",
@@ -121,7 +126,7 @@ CHAPTERS_READ = _add("GET", "api/chapters/{id}")
 CHAPTERS_UPDATE = _add("PUT", "api/chapters/{id}", ("book_id", "name", "description", "tags"))
 
 _PAGE_FIELDS = ("book_id", "chapter_id", "name", "markdown", "html", "tags", "priority")
-PAGES_LIST = _add("GET", "api/pages")
+PAGES_LIST = _add("GET", "api/pages", listing=True)
 PAGES_CREATE = _add(
     "POST", "api/pages", (*_PAGE_FIELDS, "changelog"), field_needs={"changelog": "changelog"}
 )
@@ -138,7 +143,7 @@ EXPORTS: Mapping[tuple[str, str], Endpoint] = {
 """The exports by (kind, format): `EXPORTS["page", "pdf"]` is `GET api/pages/{id}/export/pdf`."""
 PAGES_EXPORT_MARKDOWN = EXPORTS["page", "markdown"]
 
-ATTACHMENTS_LIST = _add("GET", "api/attachments")
+ATTACHMENTS_LIST = _add("GET", "api/attachments", listing=True)
 ATTACHMENTS_CREATE = _add("POST", "api/attachments", ("name", "uploaded_to", "link", "file"))
 ATTACHMENTS_READ = _add("GET", "api/attachments/{id}")
 
@@ -147,15 +152,17 @@ COMMENTS_CREATE = _add(
 )
 COMMENTS_UPDATE = _add("PUT", "api/comments/{id}", ("archived",), needs="comments_api")
 
-IMAGE_GALLERY_LIST = _add("GET", "api/image-gallery")
+IMAGE_GALLERY_LIST = _add("GET", "api/image-gallery", listing=True)
 
 _SEARCH_FIELDS = ("query", "page", "count")
 SEARCH_ALL = _add("GET", "api/search", _SEARCH_FIELDS)
 SEARCH_BOOK = _add("GET", "api/search/book/{id}", _SEARCH_FIELDS, needs="scoped_search")
 SEARCH_CHAPTER = _add("GET", "api/search/chapter/{id}", _SEARCH_FIELDS, needs="scoped_search")
 
-TAGS_LIST_NAMES = _add("GET", "api/tags/names", needs="tags_api")
-TAGS_LIST_VALUES = _add("GET", "api/tags/values-for-name", ("name",), needs="tags_api")
+TAGS_LIST_NAMES = _add("GET", "api/tags/names", needs="tags_api", listing=True)
+TAGS_LIST_VALUES = _add(
+    "GET", "api/tags/values-for-name", ("name",), needs="tags_api", listing=True
+)
 
 ENDPOINTS: tuple[Endpoint, ...] = tuple(_registered)
 """Every endpoint above."""

@@ -59,6 +59,37 @@ def test_form_fields_count_and_the_method_override_does_not() -> None:
     assert unregistered(request) == ["POST api/attachments: field 'extra'"]
 
 
+def test_url_encoded_form_fields_count() -> None:
+    request = _request("PUT", "/api/pages/1", data={"markdown": "x", "markdwn": "y"})
+    assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+    assert unregistered(request) == ["PUT api/pages/{id}: field 'markdwn'"]
+
+
+def test_the_method_override_of_a_form_post_picks_the_endpoint() -> None:
+    put = _request("POST", "/api/pages/1", data={"_method": "PUT", "markdown": "x"})
+    assert unregistered(put) == []
+    multipart = _request(
+        "POST",
+        "/api/pages/1",
+        data={"_method": "put", "markdwn": "x"},
+        files={"file": ("a.txt", b"hello", "text/plain")},
+    )
+    assert unregistered(multipart) == [
+        "PUT api/pages/{id}: field 'file'",
+        "PUT api/pages/{id}: field 'markdwn'",
+    ]
+    delete = _request("POST", "/api/pages/1", data={"_method": "DELETE"})
+    assert unregistered(delete) == ["DELETE /api/pages/1"]
+
+
+def test_list_parameters_count_on_an_endpoint_that_does_not_list() -> None:
+    request = _request("GET", "/api/pages/1", params={"count": 5, "filter[id]": 1})
+    assert unregistered(request) == [
+        "GET api/pages/{id}: field 'count'",
+        "GET api/pages/{id}: field 'filter[id]'",
+    ]
+
+
 def test_query_fields_count_and_list_parameters_do_not() -> None:
     listed = _request(
         "GET", "/api/pages", params={"count": 5, "offset": 0, "sort": "name", "filter[id]": 1}

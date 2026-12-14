@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import re
+import urllib.parse
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -54,29 +55,51 @@ LIST_PARAMS = frozenset({"count", "offset", "sort"})
 """Query parameters of every list endpoint, which BookStack's API docs do not list as fields."""
 
 
+def form_fields(request: httpx2.Request) -> dict[str, str] | None:
+    """The fields of a form body (multipart or URL-encoded), with the values of text fields;
+    `None` for any other body."""
+    content_type = request.headers.get("content-type", "")
+    body = request.read()
+    if content_type.startswith("application/x-www-form-urlencoded"):
+        pairs = urllib.parse.parse_qsl(body.decode(), keep_blank_values=True)
+        return dict(pairs)
+    if content_type.startswith("multipart/form-data"):
+        text = body.decode("utf-8", "replace")
+        names = re.findall(r'form-data; name="([^"]+)"', text)
+        values = dict(re.findall(r'form-data; name="([^"]+)"\r\n\r\n([^\r]*)\r\n', text))
+        return {name: values.get(name, "") for name in names}
+    return None
+
+
 def unregistered(request: httpx2.Request, features: Features | None = None) -> list[str]:
     """What a request sends that `bookstack_mcp.client.endpoints` does not list for a BookStack
     version with `features` (by default that of `VERSION`): its endpoint, or fields of its
-    query or its JSON or form body."""
+    query or its JSON or form body.
+
+    Like Laravel, a form `POST` with `_method` goes to the endpoint of that method; list
+    parameters count as fields except on list endpoints.
+    """
     features = features or Features.from_version(VERSION)
-    endpoint = endpoints.find(request.method, request.url.path)
+    form = form_fields(request)
+    method = request.method
+    if form is not None and method == "POST" and "_method" in form:
+        method = form.pop("_method").upper()
+    endpoint = endpoints.find(method, request.url.path)
     if endpoint is None:
-        return [f"{request.method} {request.url.path}"]
+        return [f"{method} {request.url.path}"]
     if not endpoint.available(features):
         return [f"{endpoint}: not on this BookStack version (needs {endpoint.needs})"]
     sent = {
         name
         for name in request.url.params
-        if name not in LIST_PARAMS and not name.startswith("filter[")
+        if not (endpoint.listing and (name in LIST_PARAMS or name.startswith("filter[")))
     }
-    body = request.read()
-    content_type = request.headers.get("content-type", "")
-    if content_type.startswith("application/json") and body:
-        payload = json.loads(body)
+    if form is not None:
+        sent |= set(form)
+    elif request.headers.get("content-type", "").startswith("application/json"):
+        body = request.read()
+        payload = json.loads(body) if body else None
         sent |= set(payload) if isinstance(payload, dict) else set()
-    elif content_type.startswith("multipart/form-data"):
-        sent |= set(re.findall(r'form-data; name="([^"]+)"', body.decode("utf-8", "replace")))
-        sent.discard("_method")
     return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields_on(features))]
 
 

@@ -223,3 +223,4 @@ def test_every_endpoint_is_registered_once_with_known_features() -> None:
         assert endpoint.needs is None or endpoint.needs in flags
         assert set(endpoint.field_needs.values()) <= flags
         assert set(endpoint.field_needs) <= endpoint.fields
+        assert not endpoint.listing or endpoint.method == "GET"
