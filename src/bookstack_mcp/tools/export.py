@@ -451,7 +451,7 @@ async def _kept(
         if kept.state == (item.updated, frozenset(rows)):
             return kept.text.decode()
     deps.exports.drop(key)
-    notes.append(_new_export_note(kind))
+    notes.append(_changed_note(kind))
     return None
 
 
@@ -474,13 +474,21 @@ async def _list_contents(deps: Deps, kind: ExportKind, filters: Mapping[str, int
 
 
 def _new_export_note(kind: ExportKind) -> str:
-    what = "page" if kind == "page" else f"{kind}, or a page in it,"
     minutes = round(EXPORT_KEPT_SECONDS / 60)
     return (
-        "This chunk comes from a new export, not the one earlier chunks came from: the server "
-        f"keeps its {EXPORTS_KEPT} latest exports, each for {minutes} minutes after its last "
-        f"chunk was read and while the {what} stays as it was. If the {what} changed, this "
-        "chunk may not fit with earlier ones; read again from offset=0 for chunks of one export."
+        f"This chunk comes from a new export: the server had no export of this {kind} kept for "
+        f"later chunks (it keeps its {EXPORTS_KEPT} latest, each for {minutes} minutes after its "
+        "last chunk was read). If earlier chunks came from another export, this one may not fit "
+        "with them; read again from offset=0 for chunks of one export."
+    )
+
+
+def _changed_note(kind: ExportKind) -> str:
+    what = "page" if kind == "page" else f"{kind}, or a page or chapter in it,"
+    return (
+        f"The {what} changed since the export earlier chunks came from, so this chunk comes "
+        "from a new export and may not fit with them; read again from offset=0 for chunks of "
+        "one export."
     )
 
 

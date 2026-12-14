@@ -343,8 +343,16 @@ async def test_a_change_brings_a_new_export(
     [second] = await chunks(server, 10, kind=kind, id=item_id)
 
     assert (first["content"], second["content"]) == (FIRST[:10], SECOND[10:20])
-    assert second["notes"][0].startswith("This chunk comes from a new export")
+    assert "changed since the export earlier chunks came from" in second["notes"][0]
     assert "read again from offset=0" in second["notes"][0]
+
+
+async def test_a_first_call_with_an_offset_says_no_export_was_kept(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    [out] = await chunks(make_server(tools=[export], **FILES), 10, kind="page", id=1)
+    assert out["notes"][0].startswith("This chunk comes from a new export: the server had no")
+    assert "not the one earlier chunks came from" not in out["notes"][0]
 
 
 async def test_an_export_no_longer_kept_is_made_again(
@@ -359,7 +367,11 @@ async def test_an_export_no_longer_kept_is_made_again(
     [out] = await chunks(server, 10, kind="page", id=1)
 
     assert out["content"] == SECOND[10:20]
-    assert "keeps its 2 latest exports, each for 10 minutes after its last" in out["notes"][0]
+    assert out["notes"][0].startswith("This chunk comes from a new export: the server had no")
+    assert (
+        "it keeps its 2 latest, each for 10 minutes after its last chunk was read"
+        in (out["notes"][0])
+    )
     [kept] = await chunks(server, 10, kind="book", id=3)
     assert kept["content"] == FIRST[10:20]
 
@@ -464,7 +476,7 @@ async def test_a_page_leaving_a_chapter_while_its_markdown_is_made_is_not_served
     server = make_server(tools=[export], scope=SCOPE, **FILES)
     first, second = await chunks(server, 0, 10, kind="chapter", id=5)
     assert (first["content"], second["content"]) == (FIRST[:10], SECOND[10:20])
-    assert second["notes"][0].startswith("This chunk comes from a new export")
+    assert "changed since the export earlier chunks came from" in second["notes"][0]
 
 
 @pytest.mark.parametrize("fmt", ["markdown", "html"])
