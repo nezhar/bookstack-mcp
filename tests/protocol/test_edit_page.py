@@ -280,29 +280,34 @@ async def test_parallel_edits_with_the_same_read_refuse_the_second() -> None:
 
 
 @pytest.mark.parametrize(
-    ("version", "lead"),
+    ("version", "assumed", "certain"),
     [
-        ("v26.09.2", "Another save reached the page"),
-        # 26.12's upgrade can raise a page's count by more than one save, so it is a "may".
-        ("v26.12", "Another save may have reached the page"),
+        ("v26.09.2", False, True),
+        # 26.12's upgrade can raise a page's count by more than one save, so it is a "may";
+        # so it is while the version is only assumed, as the instance may be 26.12.
+        ("v26.12", False, False),
+        ("v26.05.0", True, False),
     ],
 )
 async def test_another_save_between_read_and_write_is_reported(
-    make_server: MakeServer, fake_bookstack: PageStore, version: str, lead: str
+    bookstack_client: BookStackClient,
+    fake_bookstack: PageStore,
+    version: str,
+    assumed: bool,
+    certain: bool,
 ) -> None:
     fake_bookstack.page(7, markdown="Hello world.\n")
     fake_bookstack.other_save_before_put = "Hello world. Someone else's line.\n"
-    result = await call(
-        make_server(tools=[edit_page], version=version),
-        page_id=7,
-        edits=[{"old_string": "world", "new_string": "there"}],
-    )
+    system = system_info(version).model_copy(update={"version_assumed": assumed})
+    server = build_server(make_settings(), bookstack_client, system, tools=[edit_page])
+    result = await call(server, page_id=7, edits=[{"old_string": "world", "new_string": "there"}])
     data = result.structured_content
     assert data["verified"] is True
     assert data["revision_count"] == 5
     [note] = [n for n in data["notes"] if "revision count went from 3 to 5, not 4" in n]
+    lead = "Another save reached the page" if certain else "Another save may have reached the page"
     assert note.startswith(lead)
-    assert ("renumbered duplicate revision numbers" in note) == (version == "v26.12")
+    assert ("renumbered duplicate revision numbers" in note) == (not certain)
 
 
 async def test_failed_re_read_reports_the_write_and_no_error(

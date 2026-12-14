@@ -249,7 +249,8 @@ async def write_page(
         before, after = page.get("revision_count"), stored_page.get("revision_count")
         if isinstance(before, int) and isinstance(after, int) and after > before + 1:
             counted = f"its revision count went from {before} to {after}, not {before + 1}."
-            if deps.features.unique_revision_numbers:
+            # While the version is only assumed, the instance may be 26.12 or later.
+            if deps.features.unique_revision_numbers or deps.system.version_assumed:
                 notes.append(
                     f"Another save may have reached the page while this one was written: "
                     f"{counted} If so, one of the two may have overwritten the other; check the "
