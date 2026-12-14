@@ -76,7 +76,9 @@ SUPPORTED_VERSIONS = f"{', '.join(SUPPORTED_RELEASES[:-1])} and {SUPPORTED_RELEA
 """`SUPPORTED_RELEASES` for messages: "26.05, 26.09 and 26.12"."""
 
 LateSystem = Callable[[], Awaitable[SystemInfo | None]]
-"""Asks BookStack for its version after startup; None when it still cannot tell."""
+"""Asks BookStack for its version after startup; None when it still did not answer. An
+answer without a version number comes back as the assumed version on BookStack's base URL,
+as at startup."""
 
 INSTRUCTIONS = """\
 Tools for a BookStack knowledge base: find, read and edit its shelves, books, chapters and \
@@ -185,10 +187,17 @@ async def _learn_version(
         deps.switch_system(system)
         gate.update(system.features)
         after = {tool.name for tool in await mcp.list_tools(run_middleware=False)}
-        logger.info(
-            "BookStack reported its version after startup; working with it from now on",
-            extra={"version": system.version},
-        )
+        if system.version_assumed:  # BookStack answered, but not with a version number
+            logger.info(
+                "BookStack answered after startup; keeping the assumed version, with links on "
+                "the base URL it reported",
+                extra={"version": system.version},
+            )
+        else:
+            logger.info(
+                "BookStack reported its version after startup; working with it from now on",
+                extra={"version": system.version},
+            )
         if gate.hidden:
             logger.info(
                 "tools disabled: this BookStack version lacks features they need",

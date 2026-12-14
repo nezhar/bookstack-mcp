@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 from types import SimpleNamespace
 from typing import Annotated, Any
 
@@ -822,3 +823,37 @@ async def test_create_page_across_the_switch_links_as_it_decided_the_changelog(
     assert any("changelog was not saved" in note for note in during["notes"])
     assert after["url"] == f"{WIKI_URL}/link/7"
     assert not any("changelog" in note for note in after["notes"])
+
+
+async def test_an_answer_after_startup_without_a_version_moves_only_the_links(
+    bookstack_client: BookStackClient,
+    fake_bookstack: FakeBookStack,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # `late_system` gives the assumed version on BookStack's own base URL for an answer that is
+    # not a version number, as startup does: links move, the tools stay as they were.
+    caplog.set_level(logging.INFO)
+    settings = make_settings()
+    answered = fallback_system(settings).model_copy(update={"base_url": WIKI_URL})
+
+    async def late() -> SystemInfo | None:
+        return answered
+
+    changes = ToolListChanges()
+    server = build_server(
+        settings,
+        bookstack_client,
+        fallback_system(settings),
+        tools=[*ALL, version_around_a_request],
+        late_system=late,
+    )
+    announcer = announcer_of(server)
+    assert announcer is not None
+    fake_bookstack.add("GET", "/api/books/1", {"id": 1, "name": "Handbook"})
+    async with asyncio.timeout(5), Client(server, mode="legacy", message_handler=changes) as mcp:
+        await until(lambda: not announcer.listening)
+        result = (await mcp.call_tool("version_around_a_request", {})).data
+        assert "search_in_book" not in await tool_names(mcp)
+    assert result == ["v26.05.0", "v26.05.0", f"{WIKI_URL}/books/handbook"]
+    assert changes.count == 0
+    assert any("keeping the assumed version" in r.getMessage() for r in caplog.records)

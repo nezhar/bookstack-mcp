@@ -228,8 +228,9 @@ async def late_system(
     timeout and retries. Asks again after outages and server errors until
     `LATE_SYSTEM_DEADLINE_S` has passed; any other answer ends it at once. Goes on from the
     `startup` probe: what is left of a `Retry-After` it got is waited out before the first
-    request, within that time. Returns None, with a warning, when BookStack still tells no
-    usable version.
+    request, within that time. Returns None, with a warning, when BookStack still does not
+    answer. An answer whose version is not a version number is taken as at startup
+    (`usable_system`): the assumed version, on the base URL BookStack reported.
     """
     probe = _Probe()
     if startup is not None:
@@ -258,7 +259,7 @@ async def late_system(
     usable, warning = usable_system(settings, system)
     if warning is not None:
         logger.warning(warning, extra={"version": system.version})
-    return None if usable.version_assumed else usable
+    return usable
 
 
 def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, str | None]:
