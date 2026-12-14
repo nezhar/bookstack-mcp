@@ -544,6 +544,22 @@ async def test_changelog_is_not_sent_before_26_09(
     assert result.structured_content["notes"] == []
 
 
+@pytest.mark.parametrize("content", [{}, {"markdown": "new text"}])
+async def test_changelog_note_says_when_the_version_is_not_known_yet(
+    bookstack_client: BookStackClient, fake_bookstack: MetaPageStore, content: dict[str, str]
+) -> None:
+    # What the server runs with until BookStack tells it its version.
+    assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
+    add_page(fake_bookstack, 7, markdown="text")
+    server = build_server(make_settings(), bookstack_client, assumed, tools=[update_page])
+    result = await call(server, page_id=7, name="N", changelog="Renamed", **content)
+    assert fake_bookstack.puts == [{"name": "N", **content}]
+    assert result.structured_content["notes"] == [
+        "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+        "startup), and only 26.09 or later accepts one."
+    ]
+
+
 @pytest.mark.parametrize(
     "args",
     [

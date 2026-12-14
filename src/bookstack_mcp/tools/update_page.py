@@ -27,6 +27,7 @@ from bookstack_mcp.tools.create_page import (
 from bookstack_mcp.tools.page_write import (
     PageChange,
     PageWriteResult,
+    changelog_not_sent_note,
     reread_failed_note,
     write_page,
 )
@@ -278,10 +279,7 @@ async def update_page(
         if deps.features.changelog:
             body["changelog"] = changelog
         elif changelog_given:
-            notes.append(
-                f"changelog not sent: BookStack {deps.system.version} does not accept it "
-                "(needs 26.09 or later)."
-            )
+            notes.append(changelog_not_sent_note(deps.system))
         await deps.client.put_json(f"/pages/{page_id}", body)
         try:
             stored = await deps.client.get_json(f"/pages/{page_id}")

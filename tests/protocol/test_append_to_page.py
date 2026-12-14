@@ -15,9 +15,11 @@ import httpx2
 import pytest
 from fastmcp import Client
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.append_to_page import append_to_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, make_settings, system_info
 
 UPDATED = "2026-10-01T10:00:00.000000Z"
 LATER = "2026-10-02T10:00:00.000000Z"
@@ -295,6 +297,22 @@ async def test_changelog_is_not_sent_before_26_09(
     result = await call(server, page_id=7, content="again")
     assert fake_bookstack.puts[-1] == {"markdown": "text\n\nmore\n\nagain"}
     assert result.structured_content["notes"] == []
+
+
+async def test_changelog_note_says_when_the_version_is_not_known_yet(
+    bookstack_client: BookStackClient, fake_bookstack: PageStore
+) -> None:
+    # What the server runs with until BookStack tells it its version.
+    assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
+    fake_bookstack.page(7, markdown="text")
+    server = build_server(make_settings(), bookstack_client, assumed, tools=[append_to_page])
+    result = await call(server, page_id=7, content="more", changelog="Add more")
+    assert fake_bookstack.puts == [{"markdown": "text\n\nmore"}]
+    [note] = result.structured_content["notes"]
+    assert note == (
+        "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+        "startup), and only 26.09 or later accepts one."
+    )
 
 
 async def test_unstored_append_is_reported_unverified(

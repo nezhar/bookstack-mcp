@@ -21,6 +21,7 @@ from typing import Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client import SystemInfo
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.editing import diff
 from bookstack_mcp.editing.errors import PageStale
@@ -34,6 +35,7 @@ __all__ = [
     "Compute",
     "PageChange",
     "PageWriteResult",
+    "changelog_not_sent_note",
     "reread_failed_note",
     "write_page",
 ]
@@ -102,6 +104,22 @@ def reread_failed_note(exc: BookStackError) -> str:
         f"The page was written, but reading it back to verify failed ({quote_error(exc)}). "
         "Read the page before retrying: the change is most likely stored, and repeating it "
         "could apply it twice."
+    )
+
+
+def changelog_not_sent_note(system: SystemInfo) -> str:
+    """The note for a changelog given to a BookStack that does not take one, or that may.
+
+    While the version is only assumed, the instance may well be 26.09 or later: say that
+    the version is not known yet rather than name the assumed one.
+    """
+    if system.version_assumed:
+        return (
+            "changelog not sent: BookStack's version is not known yet (it did not tell it at "
+            "startup), and only 26.09 or later accepts one."
+        )
+    return (
+        f"changelog not sent: BookStack {system.version} does not accept it (needs 26.09 or later)."
     )
 
 
@@ -195,10 +213,7 @@ async def write_page(
         if deps.features.changelog:
             body["changelog"] = changelog
         elif changelog_given:
-            notes.append(
-                f"changelog not sent: BookStack {deps.system.version} does not accept it "
-                "(needs 26.09 or later)."
-            )
+            notes.append(changelog_not_sent_note(deps.system))
         await deps.client.put_json(f"/pages/{page_id}", body)
 
         try:
