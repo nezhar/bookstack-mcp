@@ -1,0 +1,106 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  # A pull request that changes the registry, the contract test or this workflow runs it too;
+  # it never opens an issue.
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - scripts/bookstack_release.py
+      - src/bookstack_mcp/client/endpoints.py
+      - tests/contract/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bookstack:
+    name: BookStack ${{ matrix.bookstack-image-tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The tested BookStack versions. The newest-release job reads this list from here.
+        bookstack-image-tag:
+          - version-v26.12
+          - version-v26.09.3
+          - version-v26.05.5
+    env:
+      BOOKSTACK_IMAGE_TAG: ${{ matrix.bookstack-image-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      # The fixture starts the stack and leaves it up; the last step removes it.
+      - name: API contract test
+        run: RUN_INTEGRATION=1 uv run pytest tests/contract -m integration
+
+      - name: Integration tests
+        if: ${{ !cancelled() }}
+        run: RUN_INTEGRATION=1 uv run pytest tests/integration -m integration
+
+      - name: BookStack logs
+        if: failure()
+        run: docker compose -f tests/integration/compose.yml -p bsmcp-it logs bookstack
+
+      - name: Remove the BookStack stack
+        if: always()
+        run: docker compose -f tests/integration/compose.yml -p bsmcp-it down -v
+
+  newest-release:
+    name: Newest BookStack release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Compares the release tags on Docker Hub with the newest tag of the matrix above.
+      - name: Look for a newer release on Docker Hub
+        id: check
+        run: python3 scripts/bookstack_release.py --github-output "$GITHUB_OUTPUT"
+
+  release-issue:
+    name: Issue for a new BookStack release
+    needs: newest-release
+    if: needs.newest-release.outputs.tag != '' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open the issue unless one with its title is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.newest-release.outputs.tag }}
+          TESTED: ${{ needs.newest-release.outputs.tested }}
+        run: |
+          title="New BookStack release $TAG: add to the test matrix"
+          open=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" \
+            --json title --jq '.[].title')
+          if grep -qxF -- "$title" <<< "$open"; then
+            echo "An open issue already has the title: $title"
+            exit 0
+          fi
+          gh issue create --title "$title" --body "Docker Hub has \`lscr.io/linuxserver/bookstack:$TAG\`, newer than the newest version the nightly workflow tests (\`$TESTED\`).
+
+          Add \`$TAG\` to the \`bookstack-image-tag\` matrix in \`.github/workflows/nightly.yml\`, run the nightly workflow by hand, and fix what the release changed under the tools."

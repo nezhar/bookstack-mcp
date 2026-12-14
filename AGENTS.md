@@ -48,7 +48,7 @@ uv run bookstack-mcp check                      # test the configuration against
 uv run python scripts/gen_tool_docs.py          # regenerate docs/tools.md
 ```
 
-CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance.
+CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance. The nightly workflow runs the contract and integration tests against every BookStack version in its matrix, and opens an issue when Docker Hub has a newer BookStack release.
 
 ## Conventions
 
