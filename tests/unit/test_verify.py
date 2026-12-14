@@ -1,12 +1,16 @@
 import pytest
 
+from bookstack_mcp.editing._markup import exact_markup, markup
 from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
+    _MARKER,
     Checks,
     Removed,
     Verification,
+    _around_embedded_images,
+    _embedded_image_uris,
     checks_for_edits,
     checks_for_insert,
     contains,
@@ -281,8 +285,9 @@ def test_full_markdown_replacement_keeps_meaningful_whitespace(sent: str, kept: 
 
 def test_full_html_replacement_detects_unchanged_attributes() -> None:
     checks = Checks([], [], must_equal='<p><a href="new">Link</a></p><br/>')
-    assert verify('<p id="bkmrk-link"><a href="new">Link</a></p><br>', "html", checks).verified
-    assert not verify('<p id="bkmrk-link"><a href="old">Link</a></p><br>', "html", checks).verified
+    stored = '<p id="bkmrk-link"><a href="new">Link</a></p><br id="bkmrk-">'
+    assert verify(stored, "html", checks).verified
+    assert not verify(stored.replace('"new"', '"old"'), "html", checks).verified
 
 
 @pytest.mark.parametrize(
@@ -355,7 +360,7 @@ def test_whitespace_or_entity_edit_on_an_unchanged_page_is_unverified(
 def test_edit_that_bookstack_rewrites_back_needs_no_change(old: str, new: str) -> None:
     before = (
         '<p id="bkmrk-a">caf&eacute;<br/><input type="checkbox" checked="checked"></p>'
-        "<P class='x'><a href=\"a%20b\">l</a></P>"
+        '<P class=\'x\' id="bkmrk-l"><a href="a%20b">l</a></P>'
     )
     edits = [Edit(old, new)]
     after = apply_edits(before, edits).text
@@ -467,6 +472,54 @@ def test_full_markdown_replacement_allows_for_extracted_images(
     assert verify(stored, "markdown", Checks([], [], must_equal=sent)).verified is verified
 
 
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "![a](data:image/png;base64,AA) ![b](data:image/png;base64,BB) data:image/png;base64,BB",
+        "![a](data:image/png;base64,AA==) ![b](data:image/png;base64,AA==)",
+        # The first URI starts the second's run: it is replaced there, and the second is not.
+        "![a](data:image/png;base64,AB) ![b](data:image/png;base64,ABCD)",
+        "![b](data:image/png;base64,ABCD) ![a](data:image/png;base64,AB) x",
+        "data:image/png;base64,AB ![a](data:image/png;base64,AB)\ndata:image/png;base64,ABC",
+        '![a](data:image/a b;base64,AA) data:image/a b;base64,AA"',
+        # A run holding another URI start.
+        "![a](data:image/png;base64,AAdata:image/png;base64,BB) ![b](data:image/png;base64,BB)",
+    ],
+)
+def test_embedded_images_are_found_where_replacing_each_uri_in_turn_finds_them(
+    markdown: str,
+) -> None:
+    expected = markdown
+    for uri in _embedded_image_uris(markdown):
+        expected = expected.replace(uri, _MARKER)
+    assert _around_embedded_images(markdown) == expected.split(_MARKER)
+
+
+def test_markdown_with_many_embedded_images_is_checked_in_linear_time() -> None:
+    def page(count: int) -> tuple[str, str]:
+        uris = [f"data:image/png;base64,{n:08d}{'A' * 400}" for n in range(count)]
+        stored = "\n".join(f"![{n}]({UPLOAD})" for n in range(count))
+        return stored, "\n".join(f"![{n}]({uri})" for n, uri in enumerate(uris))
+
+    def verified(stored_and_sent: tuple[str, str]) -> bool:
+        stored, sent = stored_and_sent
+        return verify(stored, "markdown", Checks([], [], must_equal=sent)).verified
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=10, max_size=100_000, base_seconds=0.02)
+
+
+def test_html_edit_that_bookstack_turns_back_into_the_page_needs_no_change() -> None:
+    # Without its id the paragraph gets the same one again, and the link, which names no
+    # replaced id, stays: storing the edited page gives the page as it was.
+    before = '<p id="bkmrk-a">a</p><p id="bkmrk-two-top">two <a href="#bkmrk-two-top">top</a></p>'
+    edits = [Edit('<p id="bkmrk-two-top">two', "<p>two")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert checks.must_change is None
+    assert verify(before, "html", checks).verified
+
+
 def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
     before = "- a\n- b\n\nfoo\n"
     edits = [Edit("- b", "  - b"), Edit("foo", "bar")]
@@ -475,6 +528,132 @@ def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
     assert verify(after.strip(), "markdown", checks).verified
     # Only the second edit was stored.
     assert not verify("- a\n- b\n\nbar", "markdown", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edit"),
+    [
+        ('<pre id="bkmrk-b">def f():\n  return 1</pre>', Edit("\n  return", "\n    return")),
+        ('<p id="bkmrk-b">10 EUR</p>', Edit("10 EUR", "10&nbsp;EUR")),
+        ('<p id="bkmrk-b">10 EUR</p>', Edit("10 EUR", "10\u00a0EUR")),
+        ('<p id="bkmrk-b">10&nbsp;EUR</p>', Edit("10&nbsp;EUR", "10 EUR")),
+        ('<p id="bkmrk-b">a  b</p>', Edit("a  b", "a b")),
+        ('<h2 id="bkmrk-b">B</h2>', Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">')),
+    ],
+)
+def test_chained_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_on_its_own(
+    before: str, edit: Edit
+) -> None:
+    before = '<p id="bkmrk-a">Intro</p>' + before
+    edits = [Edit("Intro", "Overview"), edit]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # BookStack writes a no-break space as `&nbsp;`.
+    assert verify(after.replace("\u00a0", "&nbsp;"), "html", checks).verified
+    # Only the first edit was stored, or none.
+    assert not verify(before.replace("Intro", "Overview"), "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">'),
+        Edit('<h2 id="bkmrk-b">B', '<h2 id="bkmrk-c">B'),
+    ],
+)
+def test_html_edit_setting_an_id_already_on_the_page_is_checked_where_bookstack_keeps_it(
+    edit: Edit,
+) -> None:
+    before = '<h2 id="bkmrk-b">B</h2><h2 id="bkmrk-c">C</h2>'
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    # BookStack keeps the first of two equal ids and gives the other a new one.
+    assert verify('<h2 id="bkmrk-c">B</h2><h2 id="bkmrk-c-1">C</h2>', "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+_ANCHORS = (
+    '<h2 id="bkmrk-setup">Setup</h2><h2 id="bkmrk-install">Install</h2>'
+    '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>'
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "sent", "landed"),
+    [
+        # The headings swap ids: the link goes to Setup now.
+        (
+            _ANCHORS,
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-setup">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-setup">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+        ),
+        # Without its own id, the heading gets one made from its text.
+        (
+            '<h2 id="bkmrk-start">Install</h2>',
+            "<h2>Install</h2>",
+            '<h2 id="bkmrk-install">Install</h2>',
+        ),
+    ],
+)
+def test_lost_full_html_replacement_that_changes_only_ids_is_unverified(
+    before: str, sent: str, landed: str
+) -> None:
+    checks = Checks([], [], must_equal=sent)
+    assert verify(landed, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edit", "landed"),
+    [
+        # Setup takes the id the link goes to; BookStack numbers Install's, taken now.
+        (
+            _ANCHORS,
+            Edit('<h2 id="bkmrk-setup">', '<h2 id="bkmrk-install">'),
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-install-1">Install</h2>'
+            '<p id="bkmrk-see"><a href="#bkmrk-install">see</a></p>',
+        ),
+        (
+            '<h2 id="bkmrk-start">Install</h2>',
+            Edit('<h2 id="bkmrk-start">', "<h2>"),
+            '<h2 id="bkmrk-install">Install</h2>',
+        ),
+    ],
+)
+def test_lost_html_edit_that_changes_only_ids_is_unverified(
+    before: str, edit: Edit, landed: str
+) -> None:
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    assert checks.must_change == before
+    assert verify(landed, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize("unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b "])
+def test_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_in_linear_time(
+    unit: str,
+) -> None:
+    edits = [Edit("10 EUR", "10&nbsp;EUR"), Edit('<h2 id="bkmrk-b">', '<h2 id="bkmrk-c">')]
+
+    def page(count: int) -> tuple[str, str]:
+        before = '<h2 id="bkmrk-b">10 EUR</h2>' + unit * count
+        return before, apply_edits(before, edits).text
+
+    def verified(before_and_after: tuple[str, str]) -> bool:
+        before, after = before_and_after
+        markup.cache_clear()
+        exact_markup.cache_clear()
+        checks = checks_for_edits(before, after, edits, "html")
+        return (
+            verify(after, "html", checks).verified and not verify(before, "html", checks).verified
+        )
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
 @pytest.mark.parametrize(

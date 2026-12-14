@@ -278,6 +278,8 @@ def test_section_end_after_an_image_in_a_list_stays_in_its_section() -> None:
         ),
         ("- Install\n  ---\n", "Install", "- Install\n  ---\n\n  New instructions.\n"),
         ("-\t## Install\n", "Install", "-\t## Install\n\n    New instructions.\n"),
+        ("-  x\n  ## Install\n", "Install", "-  x\n  ## Install\n\n  New instructions.\n"),
+        ("-\tx\n  ## Install\n", "Install", "-\tx\n  ## Install\n\n  New instructions.\n"),
         ("- a\n- ## Install\n", "Install", "- a\n- ## Install\n\n  New instructions.\n"),
     ],
 )
@@ -443,17 +445,37 @@ WIDE_ITEM_TABLE = "123456789. | a | b |\n           |---|---|\n           | 1 | 
         (ITEM_TABLE, "    | 3 | 4 |", ITEM_TABLE + "\n    | 3 | 4 |"),
         (WIDE_ITEM_TABLE, "   | 3 | 4 |", WIDE_ITEM_TABLE + "\n   | 3 | 4 |"),
         (WIDE_ITEM_TABLE, "    | 3 | 4 |", WIDE_ITEM_TABLE + "\n\n    | 3 | 4 |"),
-        # BookStack 26.05 only makes a table of a header paragraph holding a pipe.
-        ("| a |\n|---|", "| 5 |", "| a |\n|---|\n| 5 |"),
-        ("a | b\nhead\n|---|", "| 5 |", "a | b\nhead\n|---|\n| 5 |"),
-        ("head\n|---|", "| 5 |", "head\n|---|\n\n| 5 |"),
-        ("- head\n  |---|", "  | 5 |", "- head\n  |---|\n\n  | 5 |"),
     ],
 )
 def test_default_separator_joins_the_list_or_table_the_page_ends_with(
     text: str, content: str, expected: str
 ) -> None:
     assert insert(text, content, "markdown") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "before_26_09", "from_26_09"),
+    [
+        # Before BookStack 26.09 only a paragraph holding a pipe gives a table its header,
+        # which may have fewer cells than the delimiter row; from 26.09 the header has as
+        # many cells as the delimiter row, pipe or not.
+        ("| a |\n|---|", "| 5 |", True, True),
+        ("a | b\nhead\n|---|", "| 5 |", True, True),
+        ("head\n|---|", "| 5 |", False, True),
+        ("- head\n  |---|", "  | 5 |", False, True),
+        ("a | b\n|---|---|---|", "| 5 |", True, False),
+        # A delimiter row in fewer block quotes than its paragraph goes on with it lazily.
+        (">> x\n> a | b\n> --- | --- | ---", "| 5 | 6 |", False, False),
+        (">> x\n> a | b\n> --- | ---", "| 5 | 6 |", False, False),
+    ],
+)
+def test_default_separator_joins_a_table_by_the_versions_header_rule(
+    text: str, content: str, before_26_09: bool, from_26_09: bool
+) -> None:
+    for matched_header, joined in ((False, before_26_09), (True, from_26_09)):
+        separator = "\n" if joined else "\n\n"
+        rules = MarkdownRules(matched_header=matched_header)
+        assert insert(text, content, "markdown", rules=rules) == text + separator + content
 
 
 ITEM_TABLE_END = "- a\n  | x | y |\n  |---|---|"
@@ -516,6 +538,31 @@ def test_section_after_a_table_follows_the_versions_table_rule() -> None:
         rules=MarkdownRules("no_block"),
     )
     assert out == text + "\nText\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "before_26_09_3", "from_26_09_3"),
+    [
+        # Before BookStack 26.09.3 the heading is in the item: one character after the
+        # marker puts the item's content one column past it.
+        ("-  x\n  ## Install\n", "  New instructions.", "New instructions."),
+        ("-\tx\n  ## Install\n", "  New instructions.", "New instructions."),
+        ("-  xy\n   ## Install\n", "   New instructions.", "   New instructions."),
+    ],
+)
+def test_after_heading_follows_the_versions_list_item_content_column(
+    text: str, before_26_09_3: str, from_26_09_3: str
+) -> None:
+    for short_items, inserted in ((False, before_26_09_3), (True, from_26_09_3)):
+        out = insert(
+            text,
+            "New instructions.",
+            "markdown",
+            position="after_heading",
+            section="Install",
+            rules=MarkdownRules(short_items=short_items),
+        )
+        assert out == text + "\n" + inserted + "\n"
 
 
 def test_default_separator_joins_the_list_of_a_section_in_a_list_item() -> None:

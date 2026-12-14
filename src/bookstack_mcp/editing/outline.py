@@ -23,6 +23,7 @@
 
 """Heading outline of markdown or HTML page source, and section lookup."""
 
+import html
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -46,6 +47,32 @@ _MD_FENCE = re.compile(r" {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 _MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
 _MD_TABLE_DELIMITER_CELL = re.compile(r"[ \t]*:?-+:?[ \t]*")
 _MD_TABLE_PIPE = re.compile(r"(?<!\\)\|")
+_SPACES = re.compile(r"[ \t]*")
+# Link reference definitions ("[docs]: https://..."), as league/commonmark reads them at the
+# start of a paragraph (ReferenceParser, LinkParserHelper, RegexHelper).
+_MD_ESCAPABLE_CHARS = "!\"#$%&'()*+,./:;<=>?@[\\]^_`{|}~-"
+_MD_ESCAPABLE = f"[{re.escape(_MD_ESCAPABLE_CHARS)}]"
+_MD_LABEL_PART = re.compile(r"(?:[^\\\[\]]++|\\.?)*+")
+_MD_BRACED_DESTINATION = re.compile(r"<(?:[^<>\n\\\x00]|\\.)*+>")
+_MD_TITLE_PARTS = {
+    end: re.compile(rf"((?:\\{_MD_ESCAPABLE}|[^{re.escape(end)}\x00])*+)(?:{re.escape(end)})?")
+    for end in "\"')"
+}
+# From league/commonmark 2.10.5 a title in parentheses holds no unescaped "(" either.
+_MD_PAREN_TITLE_PART = re.compile(rf"((?:\\{_MD_ESCAPABLE}|[^()\x00])*+)\)?")
+# Before league/commonmark 2.10.9 PHP reads a title, and a destination in angle brackets,
+# with a pattern whose group repeats once per byte (once for an escape and the byte after
+# it), each repeat taking a frame of PCRE's JIT stack. PHP gives that stack 192 KiB; when it
+# runs out the match fails, and the definition ends there. Measured with PHP 8.2 and PCRE2
+# 10.42: a title fails from 6,144 repeats on a line, a destination from 8,192. Without the
+# JIT (pcre.jit=0) PHP reads far longer ones; this side lists a heading BookStack may not
+# show rather than hide one it shows.
+_MD_TITLE_REPEATS = 6144
+_MD_BRACED_REPEATS = 8192
+_MD_ANY_ESCAPED = re.compile(r"\\.")
+_MD_TITLE_DELIMITERS = {'"': '"', "'": "'", "(": ")"}
+_MD_ESCAPED = re.compile(rf"\\({_MD_ESCAPABLE})")
+_MD_ENTITY = re.compile(r"&(?>#x[a-f0-9]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});", re.IGNORECASE)
 # CommonMark's raw HTML blocks: what opens one (after up to three spaces), and what closes it
 # (None: a blank line). Their lines are HTML, never headings.
 _MD_BLOCK_TAGS = (
@@ -108,6 +135,30 @@ class MarkdownRules:
     """Whether an ordered list item numbered 1 with leading zeros ("01.", "001)") may
     interrupt a paragraph, as "1." may (from league/commonmark 2.10.9, BookStack 26.12).
     Before, only a literal "1" may."""
+    matched_header: bool = False
+    """Whether a table's header row has as many cells as its delimiter row, as GFM has it
+    (from 2.10.2, BookStack 26.09). Before, it may have fewer, but the header paragraph
+    must hold a pipe."""
+    short_items: bool = False
+    """Whether a list item with one character after the gap past its marker has its content
+    past the gap, as one with more has (from 2.10.5, BookStack 26.09.3). Before, it counts
+    as blank: its content starts one column past the marker ("-  x" at column 2)."""
+    strict_paren_titles: bool = False
+    """Whether a link reference definition's title in parentheses may not hold an unescaped
+    "(" (from 2.10.5, BookStack 26.09.3)."""
+    strict_destinations: bool = False
+    """Whether other text after a link reference definition's destination on its line, not
+    starting a title, makes it no definition (from 2.10.8, BookStack 26.12). Before, the
+    definition stands and another may start there."""
+    definitions_interrupt: bool = False
+    """Whether a paragraph of link reference definitions only keeps the list items from
+    interrupting it that a paragraph with content keeps (from 2.10.9, BookStack 26.12).
+    Before, any item may start after it."""
+    long_definitions: bool = False
+    """Whether a link reference definition's title and destination in angle brackets may be
+    of any length (from 2.10.9, BookStack 26.12). Before, a title of 6,144 bytes or more on
+    a line, or such a destination of 8,192 or more, ends the definition: PHP's regex engine
+    gives up on it."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -235,9 +286,158 @@ _RawHeading = tuple[int, str, str | None, int, int, tuple[tuple[int, int | None]
 _OpenHeading = tuple[int, str, str | None, int, int, list[tuple[int, list[int | None]]]]
 
 
+# The states of league/commonmark's ReferenceParser: looking for a definition's "[", in its
+# label, before its destination, before its title, in its title, and done (the paragraph's
+# content has begun: no definition may follow).
+_REF_START, _REF_LABEL, _REF_DESTINATION, _REF_START_TITLE, _REF_TITLE, _REF_DONE = range(6)
+
+
+@dataclass(slots=True)
+class _References:
+    """The link reference definitions a paragraph starts with, read line by line as
+    league/commonmark reads them: ``defined`` lines hold definitions, and only the lines after
+    them are the paragraph's content. A paragraph of definitions only has none, so a setext
+    underline below it makes no heading and a delimiter row no table.
+    """
+
+    rules: MarkdownRules = OLDEST_RULES
+    lines: int = 0
+    defined: int = 0
+    state: int = _REF_START
+    label: int = 0  # the label's length so far, a line break counting one
+    label_blank: bool = True
+    delimiter: str = ""  # the title's closing delimiter
+
+    def read(self, line: str) -> None:
+        """Read the paragraph's next line, without its leading spaces and tabs."""
+        self.lines += 1
+        at = 0
+        while at < len(line) and self.state != _REF_DONE:
+            at = self._step(line, at)
+            if at < 0:
+                self.state = _REF_DONE
+
+    def _step(self, line: str, at: int) -> int:
+        """Go on reading from ``at`` in the current state: the offset reached, or -1 when the
+        line cannot go on with a definition."""
+        if self.state != _REF_TITLE:
+            at = _past_blanks(line, at)
+        if self.state == _REF_START:
+            if line[at : at + 1] != "[":
+                return -1
+            self.state, self.label, self.label_blank = _REF_LABEL, 0, True
+            return self._label_line_end(line, at + 1)
+        if self.state == _REF_LABEL:
+            part = _MD_LABEL_PART.match(line, at)
+            assert part is not None  # noqa: S101 - the pattern matches the empty string
+            self.label += len(part.group())
+            self.label_blank = self.label_blank and not part.group().strip(" \t\n\r\x00\x0b")
+            if self._label_line_end(line, part.end()) == len(line):
+                return len(line)  # the label goes on on the next line
+            if line[part.end() : part.end() + 2] != "]:" or self.label > 999 or self.label_blank:
+                return -1
+            self.state = _REF_DESTINATION
+            return _past_blanks(line, part.end() + 2)
+        if self.state == _REF_DESTINATION:
+            end = _destination_end(line, at)
+            if end is None:
+                return -1
+            if (
+                not self.rules.long_definitions
+                and line.startswith("<", at)
+                and _repeats(line[at + 1 : end - 1], _MD_ANY_ESCAPED) >= _MD_BRACED_REPEATS
+            ):
+                return -1
+            past = _past_blanks(line, end)
+            if past == len(line):
+                self.defined = self.lines  # a definition, whether a title follows or not
+            elif past == end:
+                return -1  # a title must be apart from the destination
+            elif self.rules.strict_destinations and line[past] not in _MD_TITLE_DELIMITERS:
+                return -1  # other text: before 26.12, another definition may start there
+            self.state = _REF_START_TITLE
+            return past
+        if self.state == _REF_START_TITLE:
+            delimiter = _MD_TITLE_DELIMITERS.get(line[at : at + 1])
+            if delimiter is None:
+                self.state = _REF_START  # no title: maybe another definition, from here
+                return at
+            self.state, self.delimiter = _REF_TITLE, delimiter
+            return at + 1
+        paren = self.delimiter == ")" and self.rules.strict_paren_titles
+        part = (_MD_PAREN_TITLE_PART if paren else _MD_TITLE_PARTS[self.delimiter]).match(line, at)
+        assert part is not None  # noqa: S101 - the pattern matches the empty string
+        if (
+            not self.rules.long_definitions
+            and _repeats(part.group(1), _MD_ESCAPED) >= _MD_TITLE_REPEATS
+        ):
+            return -1
+        # league/commonmark looks for the delimiter after unescaping the title, so an escaped
+        # one (\") or a character reference (&quot;) closes it too.
+        text = _MD_ENTITY.sub(
+            lambda m: html.unescape(m.group()), _MD_ESCAPED.sub(r"\1", part.group())
+        )
+        if not text.endswith(self.delimiter) and part.end() == len(line):
+            return len(line)  # the title goes on on the next line
+        if _past_blanks(line, part.end()) < len(line):
+            return -1
+        self.defined, self.state = self.lines, _REF_START
+        return len(line)
+
+    def _label_line_end(self, line: str, at: int) -> int:
+        """``at``, counting the line break into the label when the line ends there."""
+        if at == len(line):
+            self.label += 1
+        return at
+
+
+def _repeats(text: str, escape: re.Pattern[str]) -> int:
+    """How often a byte-wise pattern repeats its group over ``text``: once per UTF-8 byte,
+    and once for each ``escape`` and the byte after its backslash."""
+    size = len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+    return size - sum(1 for _ in escape.finditer(text))
+
+
+def _destination_end(line: str, at: int) -> int | None:
+    """Where the link destination at ``line[at]`` ends, as league/commonmark reads it, or
+    ``None`` when there is none: in angle brackets, or up to a space or an unbalanced ")",
+    with at most 32 parentheses open."""
+    if line.startswith("<", at):
+        braced = _MD_BRACED_DESTINATION.match(line, at)
+        return None if braced is None else braced.end()
+    depth, i = 0, at
+    while i < len(line):
+        char = line[i]
+        if char == "\\" and i + 1 < len(line) and line[i + 1] in _MD_ESCAPABLE_CHARS:
+            i += 2
+            continue
+        if char == "(":
+            depth += 1
+            if depth > 32:
+                return None
+        elif char == ")":
+            if depth < 1:
+                break
+            depth -= 1
+        elif char in " \t\n\x0b\x0c\r":
+            break
+        i += 1
+    if depth or (i == at and line[i : i + 1] != ")"):
+        return None
+    return i
+
+
+def _past_blanks(line: str, at: int) -> int:
+    """The offset past the spaces and tabs at ``line[at:]``."""
+    blanks = _SPACES.match(line, at)
+    assert blanks is not None  # noqa: S101 - the pattern matches the empty string
+    return blanks.end()
+
+
 @dataclass(slots=True)
 class _Paragraph:
-    """An open paragraph: its lines (trimmed), where it starts and its container's column.
+    """An open paragraph: its lines (trimmed), its container's column, and the link reference
+    definitions it starts with; ``offset`` is where its content starts, past them.
 
     ``quoted`` paragraphs sit in a block quote, whose lines this parser does not follow:
     they only take lazy continuation lines and never become headings. ``quotes``: for a
@@ -245,11 +445,37 @@ class _Paragraph:
     line; a delimiter row after as many makes a table of it.
     """
 
-    lines: list[str]
-    offset: int
     column: int
     quoted: bool = False
     quotes: int = 0
+    lines: list[str] = field(default_factory=list)
+    offset: int = 0
+    references: _References = field(default_factory=_References)
+    last_pipe: int = -1  # the index of the last line holding a pipe
+
+    def add(self, line: str, offset: int) -> None:
+        """Add ``line``, which starts at ``offset`` in the text."""
+        if self.references.defined == len(self.lines):
+            self.offset = offset  # the content starts here, unless this line is a definition
+        if "|" in line:
+            self.last_pipe = len(self.lines)
+        self.lines.append(line.strip(" \t"))
+        self.references.read(line.lstrip(" \t"))
+
+    @property
+    def has_pipe(self) -> bool:
+        """Whether a line after the definitions holds a pipe."""
+        return self.last_pipe >= self.references.defined
+
+    @property
+    def has_content(self) -> bool:
+        """Whether lines follow the definitions: they make a setext heading's text or a
+        table's header. A paragraph of definitions only has none."""
+        return len(self.lines) > self.references.defined
+
+    def content(self) -> list[str]:
+        """The lines after the definitions."""
+        return self.lines[self.references.defined :]
 
 
 @dataclass(slots=True)
@@ -281,17 +507,15 @@ class _MarkdownEnd:
 
     ``items``: the open list items, outermost first, as (content column, list kind: the
     bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
-    open paragraph's container column and whether it is quoted. ``table``: an open table's
-    container column. ``table_pipe``: whether that table's header paragraph holds a pipe:
-    league/commonmark 2.10.1 (BookStack 26.05) only makes a table of one that does, 2.10.4
-    (26.09) of any. ``table_quoted``: the table sits in a block quote, so a line without
+    open paragraph's container column, whether it is quoted and whether it has content past
+    the link reference definitions it starts with. ``table``: an open table's
+    container column. ``table_quoted``: the table sits in a block quote, so a line without
     quote markers is out of its container. ``raw``: a fenced code or raw HTML block is open.
     """
 
     items: tuple[tuple[int, str], ...]
-    paragraph: tuple[int, bool] | None
+    paragraph: tuple[int, bool, bool] | None
     table: int | None
-    table_pipe: bool
     table_quoted: bool
     raw: bool
 
@@ -304,9 +528,8 @@ def continued_block(
     ``"list"``: its first line starts a list item, either in a list open at the end of
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
     number) or nested in the last open item. ``"table"``: it is rows of the table that ends
-    ``text``: each of its lines starts with a pipe, goes on with that table (``rules``)
-    and is no delimiter row (which would start a table of its own), and the table is one in
-    every BookStack version (its header paragraph holds a pipe). Before BookStack 26.12, any
+    ``text`` (``rules``): each of its lines starts with a pipe, goes on with that table
+    and is no delimiter row (which would start a table of its own). Before BookStack 26.12, any
     line holding a pipe in the table's container goes on with the table, whatever block it
     starts ("## A | B" becomes a row), so other content is not joined to it there. ``None``
     otherwise. A blank line in between instead would make the list loose (its items become
@@ -326,16 +549,21 @@ def continued_block(
     if end.raw:
         return None
     if rows:
-        table = end.table is not None and end.table_pipe
+        table = end.table is not None
         return "table" if table and all(_row(row, end, tables) for row in lines) else None
     indent = _indent(line)
     depth = _open_items(end, indent)
     column = end.items[depth - 1][0] if depth else 0
     rest = _dedent(line, column)
     para = end.paragraph
+    # A paragraph in the item's container keeps some items from interrupting it: one with
+    # content, and from BookStack 26.12 one of link reference definitions only too.
+    interrupts = False
+    if para is not None and para[:2] == (column, False):
+        interrupts = para[2] or rules.definitions_interrupt
     kind = _block_start(
         rest,
-        interrupts=para == (column, False),
+        interrupts=interrupts,
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
         padded_one=rules.padded_one,
@@ -392,9 +620,9 @@ def _scan_markdown(
     A line-based approximation of CommonMark's block structure, as BookStack renders it
     (league/commonmark with GFM tables): list items are followed by their content column,
     paragraphs by their lines, so that a setext underline makes a heading of the whole
-    paragraph above it, in the same container. Fenced code, raw HTML blocks and tables hide
-    their lines (``rules.tables``: which lines go on with a table); block quotes are not
-    entered, so their headings are not listed.
+    paragraph above it, in the same container, past the link reference definitions it starts
+    with. Fenced code, raw HTML blocks and tables hide their lines (``rules.tables``: which
+    lines go on with a table); block quotes are not entered, so their headings are not listed.
 
     The offset of a heading is the start of its first line, its end the end of its last.
     """
@@ -408,7 +636,6 @@ def _scan_markdown(
     html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
     table: int | None = None  # container column of an open table
     table_quotes = 0  # how many block quotes hold it: the quote markers before its rows
-    table_pipe = False  # whether its header paragraph holds a pipe
     para: _Paragraph | None = None
     offset = 0
     for raw in _LINE.findall(text):
@@ -447,6 +674,10 @@ def _scan_markdown(
         column = lists[depth - 1] if depth else 0
         rest = _dedent(line, column)
         here_para = para is not None and para.column == column and not para.quoted
+        # Only a paragraph with content becomes a setext heading or gives a table its header.
+        # It keeps some list items from interrupting it, and from BookStack 26.12 a paragraph
+        # of link reference definitions only does too.
+        content = para is not None and here_para and para.has_content
         # A row of an open table, after the quote markers of the block quotes holding it.
         marks, row, contained = 0, rest, False
         if table is not None:
@@ -459,7 +690,7 @@ def _scan_markdown(
         tail = _LineTail(rest)
         kind = _block_start(
             rest,
-            interrupts=here_para,
+            interrupts=content or (here_para and rules.definitions_interrupt),
             paragraph=para is not None,
             lazy=lazy,
             tail=tail,
@@ -476,27 +707,26 @@ def _scan_markdown(
         if para is not None and kind is None and (para.column > column or para.quoted):
             # A lazy continuation line: it belongs to the paragraph although it is not
             # indented for (or quoted like) it, and cannot underline it.
-            para.lines.append(rest.strip(" \t"))
+            para.add(rest, here)
             continue
         for ended in item_ends[depth:]:
             ended[0] = here
         del lists[depth:], kinds[depth:], item_ends[depth:]
         empty_item = False
         if para is not None and here_para:
-            if underline := _MD_SETEXT.match(rest):
+            if content and (underline := _MD_SETEXT.match(rest)):
                 level = 1 if underline.group(1)[0] == "=" else 2
-                title = _heading_text("\n".join(para.lines))
+                title = _heading_text("\n".join(para.content()))
                 items = list(zip(lists, item_ends, strict=True))
                 found.append((level, title, None, para.offset, here + len(line), items))
                 para = None
                 continue
             columns = _table_columns(rest)
-            if columns and columns == _table_cells(para.lines[-1]):
-                table_pipe = any("|" in header for header in para.lines)
+            if content and columns and _table_header(para, columns, rules):
                 table, table_quotes, para = column, 0, None
                 continue
             if kind is None:
-                para.lines.append(rest.strip(" \t"))
+                para.add(rest, here)
                 continue
         above, para = para, None
 
@@ -509,7 +739,13 @@ def _scan_markdown(
             assert item is not None  # noqa: S101 - kind "list" means it matched
             start = column + item.end() - at
             gap = _indent(rest, start, at=item.end())
-            skip = 1 if gap > 4 or tail.blank_from(item.end()) else gap
+            # The content starts one column past the marker when the gap is wider than four,
+            # or when the item is blank: before BookStack 26.09.3 league/commonmark takes it
+            # for blank when at most one character follows the gap (``short_items``).
+            past = _SPACES.match(rest, item.end())
+            assert past is not None  # noqa: S101 - the pattern matches the empty string
+            blank = len(rest) - past.end() <= (0 if rules.short_items else 1)
+            skip = 1 if gap > 4 or blank else gap
             column = start + skip
             cut, at = _skip_columns(rest, item.end(), skip, start)
             if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
@@ -544,10 +780,10 @@ def _scan_markdown(
                 columns
                 and above is not None
                 and (above.column, above.quotes) == (column, marks)
-                and columns == _table_cells(above.lines[-1])
+                and above.has_content
+                and _table_header(above, columns, rules)
             ):
                 # A delimiter row in the same block quotes makes a table of the paragraph.
-                table_pipe = any("|" in header for header in above.lines)
                 table, table_quotes = column, marks
                 continue
             if (
@@ -559,7 +795,7 @@ def _scan_markdown(
             ):
                 # Fewer quote markers than the paragraph's, and no block: a lazy continuation
                 # line of it, which no delimiter row after it can make a table.
-                above.lines.append(inner.strip(" \t"))
+                above.add(inner, here)
                 para = above
                 continue
             quoted = _MD_QUOTE.sub("", rest, count=1)
@@ -571,23 +807,20 @@ def _scan_markdown(
                     and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
                 )
                 para = _Paragraph(
-                    [(inner if plain else quoted).strip(" \t")],
-                    here,
-                    column,
-                    quoted=True,
-                    quotes=marks if plain else 0,
+                    column, quoted=True, quotes=marks if plain else 0, references=_References(rules)
                 )
+                para.add(inner if plain else quoted, here)
         elif kind is None and rest.strip(" \t"):
-            para = _Paragraph([rest.strip(" \t")], here, column)
+            para = _Paragraph(column, references=_References(rules))
+            para.add(rest, here)
     headings = [
         (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
         for level, title, anchor, start, end, items in found
     ]
     return headings, _MarkdownEnd(
         items=tuple(zip(lists, kinds, strict=True)),
-        paragraph=None if para is None else (para.column, para.quoted),
+        paragraph=None if para is None else (para.column, para.quoted, para.has_content),
         table=table,
-        table_pipe=table_pipe,
         table_quoted=table is not None and table_quotes > 0,
         raw=fence is not None or html is not None,
     )
@@ -688,6 +921,15 @@ def _table_columns(line: str) -> int:
     return len(cells) if all(_MD_TABLE_DELIMITER_CELL.fullmatch(c) for c in cells) else 0
 
 
+def _table_header(para: _Paragraph, columns: int, rules: MarkdownRules) -> bool:
+    """Whether ``para``, which has content, gives its last line as the header of a table
+    whose delimiter row declares ``columns`` (``MarkdownRules.matched_header``)."""
+    cells = _table_cells(para.lines[-1])
+    if rules.matched_header:
+        return cells == columns
+    return cells <= columns and para.has_pipe
+
+
 def _table_cells(line: str) -> int:
     """How many cells a table header row has, split on pipes that are not escaped."""
     cells = _MD_TABLE_PIPE.split(line.strip(" \t").removeprefix("|"))
@@ -724,27 +966,34 @@ def _past_spaces(line: str, at: int) -> int:
 
 def _skip_columns(line: str, at: int, columns: int, start: int) -> tuple[str, int]:
     """Skip ``columns`` columns of the spaces and tabs at ``line[at:]`` (starting at column
-    ``start``), as ``_dedent`` does: ``line`` and the offset past them, or, when a tab only
-    partly falls inside, a new line that starts with the rest of its width as spaces."""
+    ``start``): ``line`` and the offset past them.
+
+    What is left must be measured from the column it starts at, while the scanner counts
+    columns from the offset where it goes on, with tab stops every four. The two agree when
+    it starts at a multiple of four. Otherwise, when a tab only partly falls inside or one
+    follows in the whitespace left, the result is a new line whose whitespace from there on
+    is spaces, each tab as wide as it is where it stands.
+    """
     width, i = 0, at
     while i < len(line) and width < columns and line[i] in " \t":
         width += 1 if line[i] == " " else 4 - (start + width) % 4
         i += 1
-    if width > columns:
-        return " " * (width - columns) + line[i:], 0
-    return line, i
+    rest = _SPACES.match(line, i)
+    assert rest is not None  # noqa: S101 - the pattern matches the empty string
+    if width <= columns and ((start + columns) % 4 == 0 or "\t" not in rest.group()):
+        return line, i
+    column = start + width
+    for char in rest.group():
+        column += 1 if char == " " else 4 - column % 4
+    return " " * (column - start - columns) + line[rest.end() :], 0
 
 
 def _dedent(line: str, columns: int, start: int = 0) -> str:
     """``line`` (starting at column ``start``) without its first ``columns`` columns of leading
-    whitespace, or all of it if it has less; a tab that only partly falls inside leaves the
-    rest of its width as spaces."""
-    width = 0
-    for i, char in enumerate(line):
-        if width >= columns or char not in " \t":
-            return " " * (width - columns) + line[i:]
-        width += 1 if char == " " else 4 - (start + width) % 4
-    return " " * max(0, width - columns)
+    whitespace, or all of it if it has less; a tab in the whitespace left keeps the width it
+    has where it stands (see ``_skip_columns``)."""
+    rest, at = _skip_columns(line, 0, columns, start)
+    return rest[at:]
 
 
 def mask_html_comments(text: str) -> str:

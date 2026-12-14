@@ -1,11 +1,14 @@
 """HTML compared the way BookStack stores it."""
 
 import time
+from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import markup, same_page
+from bookstack_mcp.editing._markup import _page, markup, same_page
 from bookstack_mcp.editing.verify import Checks, verify
+
+from .growth import assert_linear
 
 
 @pytest.mark.parametrize(
@@ -37,13 +40,13 @@ def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> Non
     [
         ('<p id="bkmrk-a">a</p>\n<p id="bkmrk-b">b</p>', "<p>a</p>\n<p>b</p>"),
         ('<p id="bkmrk-a">a</p>', "\n\n<p>a</p>\r\n"),
-        ('<pre id="bkmrk-a">a\nb</pre>', "<pre>a\r\nb</pre>"),
-        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br/>y</p>"),
-        ('<p id="bkmrk-">x<br>y</p>', "<p>x<br></br>y</p>"),
+        ('<pre id="bkmrk-a-b">a\nb</pre>', "<pre>a\r\nb</pre>"),
+        ('<p id="bkmrk-xy">x<br>y</p>', "<p>x<br/>y</p>"),
+        ('<p id="bkmrk-xy">x<br>y</p>', "<p>x<br></br>y</p>"),
         ('<div id="bkmrk-"></div>', "<div/>"),
-        ('<p id="bkmrk-a">a&nbsp;b</p>', "<p>a\xa0b</p>"),
-        ('<p id="bkmrk-1">1 &lt; 2</p>', "<p>1 < 2</p>"),
-        ('<script id="bkmrk-">a<b</script>', "<script>a<b</script>"),
+        ('<p id="bkmrk-a%C2%A0b">a&nbsp;b</p>', "<p>a\xa0b</p>"),
+        ('<p id="bkmrk-1-%3C-2">1 &lt; 2</p>', "<p>1 < 2</p>"),
+        ('<script id="bkmrk-a%3Cb">a<b</script>', "<script>a<b</script>"),
         ('<p id="bkmrk-x">x</p><!-- note -->', "<p>x</p><!-- note -->"),
         (
             '<h2 id="bkmrk-a">A</h2><p id="bkmrk-to-a"><a href="#bkmrk-a">to A</a></p>',
@@ -52,6 +55,34 @@ def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> Non
         (
             '<p id="bkmrk-x"><a href="#elsewhere">x</a></p>',
             '<p><a href="#elsewhere">x</a></p>',
+        ),
+        # A link directly in the body keeps its target: BookStack only points the links
+        # nested in an element at new ids.
+        (
+            '<h2 id="bkmrk-a">A</h2><a href="#a" id="bkmrk-to-a">to A</a>',
+            '<h2 id="a">A</h2><a href="#a">to A</a>',
+        ),
+        # Of elements given the same id, a link follows the last.
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+            '<p id="bkmrk-x"><a href="#bkmrk-b">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="a">B</h2><p><a href="#a">x</a></p>',
+        ),
+        # "#" and "" name no id, as an element without one has: a nested link with either
+        # follows the last element BookStack gave an id to in place of none.
+        (
+            '<p id="bkmrk-one">one</p><p id="bkmrk-two-top-e">'
+            'two <a href="#bkmrk-two-top-e">top</a> <a href="#bkmrk-two-top-e">e</a></p>',
+            '<p>one</p><p>two <a href="#">top</a> <a href="">e</a></p>',
+        ),
+        # Only an id that PHP takes for true ("0" is not) makes a nested element take one.
+        (
+            '<div id="bkmrk-zl">z<p><a href="#bkmrk-zl">l</a></p></div>',
+            '<div id="0">z<p><a href="#0">l</a></p></div>',
+        ),
+        (
+            '<p id="bkmrk-nl"><span id="0">n</span><a href="#0">l</a></p>',
+            '<p><span id="0">n</span><a href="#0">l</a></p>',
         ),
         (
             '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
@@ -66,21 +97,31 @@ def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> Non
 @pytest.mark.parametrize(
     ("stored", "sent"),
     [
-        ('<p id="bkmrk-a">a b</p>', "<p>a  b</p>"),
-        ('<p id="bkmrk-a">a b</p>', "<p>a&nbsp;b</p>"),
-        ('<p id="bkmrk-b"><b>b</b></p>', "<p>&lt;b&gt;b&lt;/b&gt;</p>"),
+        ('<p id="bkmrk-a-b">a b</p>', "<p>a  b</p>"),
+        ('<p id="bkmrk-a%C2%A0b">a b</p>', "<p>a&nbsp;b</p>"),
+        ('<p id="bkmrk-%3Cb%3Eb%3C%2Fb%3E"><b>b</b></p>', "<p>&lt;b&gt;b&lt;/b&gt;</p>"),
         ('<p id="bkmrk-a">a</p>', "<p>a</p><p>b</p>"),
         ('<p id="bkmrk-a" class="x">a</p>', "<p>a</p>"),
         ('<p id="bkmrk-a">a</p>', "<div>a</div>"),
-        ('<script id="bkmrk-">a&lt;b</script>', "<script>a<b</script>"),
-        # A link directly in the body keeps its old target, which no longer exists.
+        ('<script id="bkmrk-a%3Cb">a&lt;b</script>', "<script>a<b</script>"),
+        # BookStack points no link directly in the body at a new id.
         (
-            '<h2 id="bkmrk-a">A</h2><a href="#a">to A</a>',
+            '<h2 id="bkmrk-a">A</h2><a href="#bkmrk-a" id="bkmrk-to-a">to A</a>',
             '<h2 id="a">A</h2><a href="#a">to A</a>',
         ),
         (
-            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2><p><a href="#bkmrk-b">x</a></p>',
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+            '<p id="bkmrk-x"><a href="#bkmrk-b">x</a></p>',
             '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">x</a></p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+            '<p id="bkmrk-x"><a href="#bkmrk-a">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="a">B</h2><p><a href="#a">x</a></p>',
+        ),
+        (
+            '<p id="bkmrk-one">one</p><p id="bkmrk-two-top">two <a href="#">top</a></p>',
+            '<p>one</p><p>two <a href="#">top</a></p>',
         ),
         ('<p id="bkmrk-"><img src="x.png" alt="b"></p>', '<p><img src="data:x" alt="a"></p>'),
         ('<p id="bkmrk-"><img src="x.png"></p>', '<p><img src="y.png"></p>'),
@@ -89,6 +130,12 @@ def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> Non
             '<p id="bkmrk-"><img src="" alt="a"></p>',
             '<p><img src="data:image/png;base64,AA" alt="a"></p>',
         ),
+        # Ids BookStack keeps, or makes from the text, that the page does not have.
+        (
+            '<h2 id="bkmrk-setup">Setup</h2><h2 id="bkmrk-install">Install</h2>',
+            '<h2 id="bkmrk-install">Setup</h2><h2 id="bkmrk-setup">Install</h2>',
+        ),
+        ('<h2 id="bkmrk-start">Install</h2>', "<h2>Install</h2>"),
     ],
 )
 def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:
@@ -98,13 +145,42 @@ def test_same_page_keeps_real_differences(stored: str, sent: str) -> None:
 @pytest.mark.parametrize(
     ("stored", "sent"),
     [
-        ('<p id="bkmrk-a"><a href="/a%2Fb">x</a></p>', '<p><a href="/a/b">x</a></p>'),
+        # A `bkmrk` id an element before took, and any other id, is made from the text:
+        # numbered when taken, the first 20 characters, trimmed, each run of whitespace a
+        # `-`, ASCII letters in lower case and the rest URL-encoded.
         (
-            '<p id="bkmrk-a"><a href="https://h/p%3Fq=1">x</a></p>',
+            '<p id="bkmrk-install">Install</p><h2 id="bkmrk-install-1">Install</h2>'
+            '<p id="bkmrk-install-2">Install</p>',
+            '<p>Install</p><h2 id="bkmrk-install">Install</h2><p>Install</p>',
+        ),
+        (
+            '<h2 id="bkmrk-step-1%3A-installing-t">  Step 1:\tInstalling the   Server  </h2>'
+            '<p id="bkmrk-%C3%84bc%C2%A0d">ÄBC&nbsp;d</p>',
+            "<h2>  Step 1:\tInstalling the   Server  </h2><p>ÄBC&nbsp;d</p>",
+        ),
+        # Script text is text; a comment is not.
+        (
+            '<div id="bkmrk-a-s%28%29b">\n  <p>a <!-- c --><script>s()</script>b</p></div>'
+            '<p id="bkmrk-a%7Eb%2Bc">a~b+c</p>',
+            '<div id="x">\n  <p>a <!-- c --><script>s()</script>b</p></div><p>a~b+c</p>',
+        ),
+    ],
+)
+def test_same_page_wants_the_ids_bookstack_gives(stored: str, sent: str) -> None:
+    assert same_page(stored, sent)
+    assert not same_page(stored.replace('id="bkmrk-', 'id="bkmrk-z', 1), sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('<p id="bkmrk-x"><a href="/a%2Fb">x</a></p>', '<p><a href="/a/b">x</a></p>'),
+        (
+            '<p id="bkmrk-x"><a href="https://h/p%3Fq=1">x</a></p>',
             '<p><a href="https://h/p?q=1">x</a></p>',
         ),
-        ('<p id="bkmrk-a"><a href="/?q=a%26b">x</a></p>', '<p><a href="/?q=a&amp;b">x</a></p>'),
-        ('<p id="bkmrk-a"><a href="/a%23b">x</a></p>', '<p><a href="/a#b">x</a></p>'),
+        ('<p id="bkmrk-x"><a href="/?q=a%26b">x</a></p>', '<p><a href="/?q=a&amp;b">x</a></p>'),
+        ('<p id="bkmrk-x"><a href="/a%23b">x</a></p>', '<p><a href="/a#b">x</a></p>'),
     ],
 )
 def test_escaped_url_characters_stay_distinct(stored: str, sent: str) -> None:
@@ -117,9 +193,9 @@ def test_escaped_url_characters_stay_distinct(stored: str, sent: str) -> None:
     [
         # libxml2 2.9 escapes all but a few reserved characters, 2.13 and 2.14 only space,
         # control and non-ASCII characters; 2.15 keeps the leading whitespace.
-        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC%5B1%5D?x=1&amp;y=%26">x</a></p>',
-        '<p id="bkmrk-a"><a href="/a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
-        '<p id="bkmrk-a"><a href=" /a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-x"><a href="/a%20b/%C3%BC%5B1%5D?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-x"><a href="/a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
+        '<p id="bkmrk-x"><a href=" /a%20b/%C3%BC[1]?x=1&amp;y=%26">x</a></p>',
     ],
 )
 def test_url_escaping_of_any_libxml2_version_is_undone(stored: str) -> None:
@@ -193,6 +269,24 @@ def test_html_is_tokenized_in_linear_time(text: str) -> None:
     elapsed = time.perf_counter() - started
     # Retrying the tag pattern at every `<` took over 20 s per input here.
     assert elapsed < 1
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        lambda n: "<b>" * n + "</i>" * n,  # end tags of no open element, deep down
+        lambda n: "<p>" + '<b id="x"><a href="#x">x</a>' * n,  # links BookStack follows
+        lambda n: "<p>x</p>" * n,  # ids BookStack numbers
+        # ids made from text after much whitespace
+        lambda n: '<b id="a"> ' * n + "\n" * n + "x" + " " * n + "y",
+    ],
+)
+def test_pages_are_compared_in_linear_time(page: Callable[[int], str]) -> None:
+    def compare(text: str) -> bool:
+        _page.cache_clear()
+        return same_page(text, text)
+
+    assert_linear(page, compare, size=100, max_size=100_000, base_seconds=0.02)
 
 
 @pytest.mark.parametrize(

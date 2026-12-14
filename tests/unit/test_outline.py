@@ -1,5 +1,6 @@
 import pytest
 
+from bookstack_mcp.client import Features, parse_version
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import (
     Heading,
@@ -437,6 +438,141 @@ def test_setext_and_atx_headings_as_commonmark_reads_them(
     assert [(h.level, h.text) for h in build_outline(text, "markdown")] == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A paragraph of link reference definitions only has no content to make a heading of:
+        # the underline is a thematic break, or text.
+        ("[docs]: https://example.com\n---\n", []),
+        ("[docs]: https://example.com\n===\n", []),
+        ('[a]: /u "Title"\n[b]: <v w>\n---\n', []),
+        ('[a]:\n/u\n"Title over\nlines"\n---\n', []),
+        # league/commonmark unescapes a title before it looks for the closing quote.
+        ('[a]: /u "t\\"\n---\n', []),
+        ('[a]: /u "t&quot;\n---\n', []),
+        # The lines after the definitions are the heading's text.
+        ("[docs]: https://example.com\nRead me\n---\n", [(2, "Read me")]),
+        # These are no definitions.
+        ('[a]: /u "t" more\n---\n', [(2, '[a]: /u "t" more')]),
+        ("Intro\n[docs]: https://example.com\n---\n", [(2, "Intro [docs]: https://example.com")]),
+        ("[ ]: /u\n---\n", [(2, "[ ]: /u")]),
+        # Without content the paragraph lets any list item start, and gives no table header.
+        ("[a]: /u\n2. x\n---\n", []),
+        ("[a]: /u\n|---|\n---\n", [(2, "|---|")]),
+    ],
+)
+def test_link_reference_definitions_are_no_setext_headings_text(
+    text: str, expected: list[tuple[int, str]]
+) -> None:
+    assert [(h.level, h.text) for h in build_outline(text, "markdown")] == expected
+
+
+def test_setext_heading_after_link_reference_definitions_starts_at_its_text() -> None:
+    text = "Intro\n\n[docs]: https://example.com\nRead me\n---\nbody\n"
+    [heading] = build_outline(text, "markdown")
+    assert text[heading.offset : heading.offset + heading.heading_length] == "Read me\n---"
+    # Before BookStack 26.12 only content keeps an item numbered other than 1 from starting
+    # below it; from 26.12 (league/commonmark 2.10.9) definitions do too.
+    assert continued_block("- [b]: /v", "  2. x") == "list"
+    rules = Features.from_version("26.09.3").markdown
+    assert continued_block("- [b]: /v", "  2. x", rules=rules) == "list"
+    rules = Features.from_version("26.12").markdown
+    assert continued_block("- [b]: /v", "  2. x", rules=rules) is None
+    assert continued_block("- [b]: /v", "  1. x", rules=rules) == "list"
+    assert continued_block("- text", "  2. x") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "by_version"),
+    [
+        # From league/commonmark 2.10.5 (BookStack 26.09.3) a title in parentheses holds no
+        # unescaped "(": the line is no definition, and the underline makes it a heading.
+        ("[a]: /u (t(x)\n===\n", ([], ["[a]: /u (t(x)"], ["[a]: /u (t(x)"])),
+        ("[a]: /u (t\\(x)\n===\n", ([], [], [])),
+        # From 2.10.8 (BookStack 26.12) other text after the destination makes the line no
+        # definition; before, another definition may start there.
+        ("[a]: /u [b]: /v\n===\n", ([], [], ["[a]: /u [b]: /v"])),
+        # From 2.10.9 (BookStack 26.12) a paragraph of definitions only keeps list items that
+        # are empty or numbered other than 1 from interrupting it, as one with content does.
+        ("[a]: /u\n2. x\n===\n", ([], [], ["2. x"])),
+        ("[a]: /u\n- \n===\n", ([], [], ["-"])),
+        ("- [a]: /u\n  2. x\n  ===\n", ([], [], ["2. x"])),
+        # ... and an item numbered "01" may interrupt a paragraph, as one numbered "1" may.
+        ("text\n01. x\n===\n", (["text 01. x"], ["text 01. x"], [])),
+        ("text\n1. x\n===\n", ([], [], [])),
+    ],
+)
+def test_link_reference_definitions_and_items_after_them_follow_the_versions_rules(
+    text: str, by_version: tuple[list[str], list[str], list[str]]
+) -> None:
+    for version, expected in zip(("26.09.2", "26.09.3", "26.12"), by_version, strict=True):
+        outline = build_outline(text, "markdown", rules=Features.from_version(version).markdown)
+        assert [h.text for h in outline] == expected, version
+
+
+_DATA_URI = "data:image/png;base64," + "A" * 8170  # 8,192 bytes
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "from_26_12"),
+    [
+        # Before BookStack 26.12 PHP's regex engine gives up on a title of 6,144 bytes or more
+        # on a line, an escape counting once, and on a destination in angle brackets of 8,192:
+        # the definition ends there, and its line is the text of the paragraph.
+        ('[a]: /u "' + "x" * 6143 + '"\n---\n', [], []),
+        ('[a]: /u "' + "x" * 6144 + '"\n---\n', ['[a]: /u "' + "x" * 6144 + '"\n---'], []),
+        ('[a]: /u "' + '\\"' * 6143 + '"\n---\n', [], []),
+        (
+            "[a]: /u\n'" + "é" * 3072 + "'\nText\n---\n",
+            ["'" + "é" * 3072 + "'\nText\n---"],
+            ["Text\n---"],
+        ),
+        ("[logo]: <" + _DATA_URI[:-1] + ">\nIntro\n---\n", ["Intro\n---"], ["Intro\n---"]),
+        (
+            "[logo]: <" + _DATA_URI + ">\nIntro\n---\n",
+            ["[logo]: <" + _DATA_URI + ">\nIntro\n---"],
+            ["Intro\n---"],
+        ),
+    ],
+    ids=["title-6143", "title-6144", "escapes", "title-bytes", "destination-8191", "destination"],
+)
+def test_long_link_reference_definition_ends_where_php_gives_up_before_26_12(
+    text: str, before: list[str], from_26_12: list[str]
+) -> None:
+    for version, expected in (("26.05", before), ("26.09.3", before), ("26.12", from_26_12)):
+        outline = build_outline(text, "markdown", rules=Features.from_version(version).markdown)
+        assert [text[h.offset : h.offset + h.heading_length] for h in outline] == expected, version
+
+
+@pytest.mark.parametrize(
+    ("start", "unit", "end"),
+    [
+        ("", "[a]: /u\n", ""),  # many definitions
+        ("", "[a]: /u ", ""),  # many on one line
+        ('[a]: /u "', 't\\" ', ""),  # a long title, escaped quotes in it
+        ("[", "a\n", "]: /u\n"),  # a label over many lines
+        ("[a]: ", "x\\(", "\n"),  # a long destination, escaped parentheses in it
+        ("[a]: <", "x\\>", "\n"),  # an angle bracket that never closes
+        ("[a]: /u (", "t\\(", ")\n"),  # a long title in parentheses
+    ],
+)
+@pytest.mark.parametrize("version", ["26.05", "26.12"])
+def test_link_reference_definitions_are_read_in_linear_time(
+    start: str, unit: str, end: str, version: str
+) -> None:
+    def page(count: int) -> str:
+        return f"{start}{unit * count}{end}\n---\n"
+
+    rules = Features.from_version(version).markdown
+    assert_linear(
+        page,
+        lambda text: build_outline(text, "markdown", rules=rules),
+        size=100,
+        max_size=200_000,
+        base_seconds=0.02,
+    )
+
+
 def test_setext_heading_inside_a_list_item_starts_at_the_items_line() -> None:
     text = "Intro\n\n- item one\n  ---\n"
     [heading] = build_outline(text, "markdown")
@@ -691,6 +827,97 @@ def test_a_tab_only_partly_skipped_after_a_list_marker_is_not_read_as_a_second_i
     # on after the marker instead of reading the same marker again as a nested list.
     assert _scan_markdown("-\t\tx\n")[1].items == ((2, "-"),)
     assert continued_block("1)\t\tx", "    - c") == "list"
+
+
+@pytest.mark.parametrize(
+    ("text", "headings"),
+    [
+        # A tab at column 2 reaches column 4: two columns into the item's content, too few
+        # to make code of the heading (league/commonmark renders it inside the item).
+        ("- a\n  \t# T\n", [("T", ((2, None),))]),
+        ("* s\n  \t- b\n    # C\n", [("C", ((2, None),))]),
+        ("1. a\n   \t# T\n", [("T", ((3, None),))]),
+        ("- a\n\n\t# T\n", [("T", ((2, None),))]),
+        # At the top level the same tab makes code.
+        ("a\n\n\t# T\n", []),
+    ],
+)
+def test_a_tab_in_a_list_items_content_is_as_wide_as_where_it_stands(
+    text: str, headings: list[tuple[str, tuple[tuple[int, int | None], ...]]]
+) -> None:
+    assert [(h.text, h.list_items) for h in build_outline(text, "markdown")] == headings
+
+
+@pytest.mark.parametrize("unit", ["-\t", "- \t", "-  \t", "1.\t", "  \t"])
+def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        return f"{unit * count}x\n- a\n  {unit * count}# H\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
+@pytest.mark.parametrize(
+    ("text", "before_26_09_3", "from_26_09_3"),
+    [
+        # Before league/commonmark 2.10.5 (BookStack 26.09.3) an item with at most one
+        # character after its marker and gap counts as blank: its content starts one column
+        # past the marker, not past the gap. From 2.10.5 the gap counts.
+        ("-  x\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("-\tx\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("- \tx\n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ())]),
+        ("1.  x\n   # H\n", [(1, "H", ((3, None),))], [(1, "H", ())]),
+        ("-\tt\n  ===\n", [(1, "t", ((2, None),))], []),
+        ("-  x\n    # H\n", [(1, "H", ((2, None),))], [(1, "H", ((3, None),))]),
+        # With more than one character, including a space after it, the gap counts.
+        ("-  xy\n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        ("-  x \n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        ("-\txy\n  # H\n", [(1, "H", ())], [(1, "H", ())]),
+        # A blank item has its content one column past the marker in every version.
+        ("-  \n  # H\n", [(1, "H", ((2, None),))], [(1, "H", ((2, None),))]),
+    ],
+)
+@pytest.mark.parametrize("version", ["26.05", "26.09.2", "26.09.3", "26.12"])
+def test_an_item_with_one_character_has_its_content_one_column_past_the_marker_before_26_09_3(
+    text: str,
+    before_26_09_3: list[tuple[int, str, tuple[tuple[int, int | None], ...]]],
+    from_26_09_3: list[tuple[int, str, tuple[tuple[int, int | None], ...]]],
+    version: str,
+) -> None:
+    rules = Features.from_version(version).markdown
+    headings = from_26_09_3 if parse_version(version) >= (26, 9, 3) else before_26_09_3
+    outline = build_outline(text, "markdown", rules=rules)
+    assert [(h.level, h.text, h.list_items) for h in outline] == headings
+
+
+@pytest.mark.parametrize(
+    ("text", "before_26_09", "from_26_09"),
+    [
+        # Before BookStack 26.09 (league/commonmark 2.10.2) a table's header may have fewer
+        # cells than its delimiter row, but its paragraph must hold a pipe; from 26.09 the
+        # header has as many cells as the delimiter row, pipe or not.
+        ("Item | Cost\n---|---|---\nTea | 2\n---\n", [], ["Item | Cost ---|---|--- Tea | 2"]),
+        ("text\n|---|\n===\n", ["text |---|"], []),
+        ("a | b\nhead\n|---|\n===\n", [], []),
+        ("a | b\n|---|\nrow\n===\n", ["a | b |---| row"], ["a | b |---| row"]),
+        ("[x]: /u\na|b\n-|-|-\n===\n", [], ["a|b -|-|-"]),
+        # A pipe in a link reference definition before the header does not count.
+        ('[x]: /u "a|b"\nc\n-|-|-\n===\n', ["c -|-|-"], ["c -|-|-"]),
+        ("- a\n  b|c\n  -|-|-\n  ===\n", [], ["a b|c -|-|-"]),
+    ],
+)
+@pytest.mark.parametrize("version", ["26.05", "26.05.5", "26.09", "26.12"])
+def test_table_header_follows_the_versions_rule(
+    text: str, before_26_09: list[str], from_26_09: list[str], version: str
+) -> None:
+    rules = Features.from_version(version).markdown
+    headings = from_26_09 if parse_version(version) >= (26, 9, 0) else before_26_09
+    assert [h.text for h in build_outline(text, "markdown", rules=rules)] == headings
+
+
+def test_a_fence_in_a_list_item_closes_on_a_tab_that_stays_within_three_columns() -> None:
+    text = "- a\n  ```\n  \t```\n  # After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["After"]
+    assert continued_block("- a\n  ```\n  \t```", "- b") == "list"
 
 
 @pytest.mark.parametrize(

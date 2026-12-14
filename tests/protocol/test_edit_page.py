@@ -1,7 +1,8 @@
 """edit_page through MCP: request shape, guards, error details and the result fields.
 
-The fake below only stores what was PUT so the re-read sees it; what BookStack really
-stores is proven by tests/integration/test_edit_page.py.
+The fake below stores what was PUT so the re-read sees it, with the ids BookStack gives
+plain paragraphs; what BookStack really stores is proven by
+tests/integration/test_edit_page.py.
 """
 
 from __future__ import annotations
@@ -83,12 +84,27 @@ class PageStore(FakeBookStack):
                     page["markdown"] = body["markdown"]
                 if "html" in body:
                     page["markdown"] = ""
-                    page["raw_html"] = re.sub(
-                        r"<p>", lambda _: f'<p id="bkmrk-{len(self.puts)}">', body["html"]
-                    )
+                    page["raw_html"] = _with_ids(body["html"])
                 page["updated_at"] = LATER
                 page["revision_count"] += 1
         return httpx2.Response(200, json=page)
+
+
+def _with_ids(html: str) -> str:
+    """``html`` with the ids BookStack gives its plain paragraphs: ``bkmrk-`` and the text,
+    lower case, numbered when taken."""
+    taken: set[str] = set()
+
+    def named(match: re.Match[str]) -> str:
+        new = base = "bkmrk-" + "-".join(match[1].split()).lower()[:20]
+        number = 0
+        while new in taken:
+            number += 1
+            new = f"{base}-{number}"
+        taken.add(new)
+        return f'<p id="{new}">{match[1]}'
+
+    return re.sub(r"<p>([^<]*)", named, html)
 
 
 @pytest.fixture
@@ -147,7 +163,9 @@ async def test_html_page_is_written_as_html_and_verifies_despite_ids(
         changelog="Translate",
     )
     assert fake_bookstack.puts == [{"html": "<p>One</p>\n<p>Deux</p>", "changelog": "Translate"}]
-    assert 'id="bkmrk-1"' in fake_bookstack.pages[8]["raw_html"]
+    assert fake_bookstack.pages[8]["raw_html"] == (
+        '<p id="bkmrk-one">One</p>\n<p id="bkmrk-deux">Deux</p>'
+    )
     assert result.structured_content["source_field"] == "html"
     assert result.structured_content["verified"] is True
 
