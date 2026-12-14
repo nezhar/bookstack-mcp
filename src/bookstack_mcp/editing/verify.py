@@ -187,7 +187,7 @@ def checks_for_edits(
             wanted = _overlapping(after.strip(), e.new_string)
             if wanted > _overlapping(before, e.new_string):
                 must_grow.append(Added(e.new_string, wanted, exact=True))
-    changed = after != before if field == "markdown" else not same_page(after, before)
+    changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain, must_not_contain, must_grow, must_change=before if changed else None
     )

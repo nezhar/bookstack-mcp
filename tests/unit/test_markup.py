@@ -1,11 +1,14 @@
 """HTML compared the way BookStack stores it."""
 
 import time
+from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import markup, same_page
+from bookstack_mcp.editing._markup import _page, markup, same_page
 from bookstack_mcp.editing.verify import Checks, verify
+
+from .growth import assert_linear
 
 
 @pytest.mark.parametrize(
@@ -53,6 +56,34 @@ def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> Non
             '<p id="bkmrk-x"><a href="#elsewhere">x</a></p>',
             '<p><a href="#elsewhere">x</a></p>',
         ),
+        # A link directly in the body keeps its target: BookStack only points the links
+        # nested in an element at new ids.
+        (
+            '<h2 id="bkmrk-a">A</h2><a href="#a" id="bkmrk-to-a">to A</a>',
+            '<h2 id="a">A</h2><a href="#a">to A</a>',
+        ),
+        # Of elements given the same id, a link follows the last.
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+            '<p id="bkmrk-x"><a href="#bkmrk-b">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="a">B</h2><p><a href="#a">x</a></p>',
+        ),
+        # "#" and "" name no id, as an element without one has: a nested link with either
+        # follows the last element BookStack gave an id to in place of none.
+        (
+            '<p id="bkmrk-one">one</p><p id="bkmrk-two-top-e">'
+            'two <a href="#bkmrk-two-top-e">top</a> <a href="#bkmrk-two-top-e">e</a></p>',
+            '<p>one</p><p>two <a href="#">top</a> <a href="">e</a></p>',
+        ),
+        # Only an id that PHP takes for true ("0" is not) makes a nested element take one.
+        (
+            '<div id="bkmrk-zl">z<p><a href="#bkmrk-zl">l</a></p></div>',
+            '<div id="0">z<p><a href="#0">l</a></p></div>',
+        ),
+        (
+            '<p id="bkmrk-nl"><span id="0">n</span><a href="#0">l</a></p>',
+            '<p><span id="0">n</span><a href="#0">l</a></p>',
+        ),
         (
             '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
             '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
@@ -73,14 +104,23 @@ def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> Non
         ('<p id="bkmrk-a" class="x">a</p>', "<p>a</p>"),
         ('<p id="bkmrk-a">a</p>', "<div>a</div>"),
         ('<script id="bkmrk-">a&lt;b</script>', "<script>a<b</script>"),
-        # A link directly in the body keeps its old target, which no longer exists.
+        # BookStack points no link directly in the body at a new id.
         (
-            '<h2 id="bkmrk-a">A</h2><a href="#a">to A</a>',
+            '<h2 id="bkmrk-a">A</h2><a href="#bkmrk-a" id="bkmrk-to-a">to A</a>',
             '<h2 id="a">A</h2><a href="#a">to A</a>',
         ),
         (
             '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2><p><a href="#bkmrk-b">x</a></p>',
             '<h2 id="a">A</h2><h2 id="b">B</h2><p><a href="#a">x</a></p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><h2 id="bkmrk-b">B</h2>'
+            '<p id="bkmrk-x"><a href="#bkmrk-a">x</a></p>',
+            '<h2 id="a">A</h2><h2 id="a">B</h2><p><a href="#a">x</a></p>',
+        ),
+        (
+            '<p id="bkmrk-one">one</p><p id="bkmrk-two-top">two <a href="#">top</a></p>',
+            '<p>one</p><p>two <a href="#">top</a></p>',
         ),
         ('<p id="bkmrk-"><img src="x.png" alt="b"></p>', '<p><img src="data:x" alt="a"></p>'),
         ('<p id="bkmrk-"><img src="x.png"></p>', '<p><img src="y.png"></p>'),
@@ -193,6 +233,21 @@ def test_html_is_tokenized_in_linear_time(text: str) -> None:
     elapsed = time.perf_counter() - started
     # Retrying the tag pattern at every `<` took over 20 s per input here.
     assert elapsed < 1
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        lambda n: "<b>" * n + "</i>" * n,  # end tags of no open element, deep down
+        lambda n: "<p>" + '<b id="x"><a href="#x">x</a>' * n,  # links BookStack follows
+    ],
+)
+def test_pages_are_compared_in_linear_time(page: Callable[[int], str]) -> None:
+    def compare(text: str) -> bool:
+        _page.cache_clear()
+        return same_page(text, text)
+
+    assert_linear(page, compare, size=100, max_size=100_000, base_seconds=0.02)
 
 
 @pytest.mark.parametrize(

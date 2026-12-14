@@ -12,7 +12,7 @@ import functools
 import html
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeGuard
 
 # A start or end tag. A quote opens a value only right after `=`, and that value must close;
@@ -78,7 +78,7 @@ _BOOLEAN = frozenset(
 # leading whitespace dropped, gives one form whichever version stored the page.
 _URI = frozenset({"href", "src", "action"})
 _URI_KEPT = "@/:=?;#%&,+<>" + "!~*'()"
-_LINK_TARGET = "\x00"
+_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 
 
@@ -97,6 +97,7 @@ class _Start:
     name: str
     attributes: tuple[tuple[str, str], ...]
     closed: bool = False
+    href: str | None = field(default=None, compare=False)  # as the DOM reads it, unescaped
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,9 +130,9 @@ def markup(text: str) -> str:
 def same_page(stored: str, sent: str) -> bool:
     """Whether BookStack stored ``sent`` as ``stored``, allowing only for its save-time changes.
 
-    Ids are left out; a link to an element on the page is compared by the element it points
-    at. An image sent with a ``data:image`` source must come back with the URL BookStack
-    uploaded it to.
+    Ids are left out. A link BookStack points at an element's new id must point at the id
+    the element at that place has in ``stored``; any other link must be as sent. An image
+    sent with a ``data:image`` source must come back with the URL BookStack uploaded it to.
     """
     return compare_pages(stored, sent)[0]
 
@@ -140,10 +141,14 @@ def compare_pages(stored: str, sent: str) -> tuple[bool, int]:
     """``same_page``, and how many images sent with a ``data:image`` source came back with
     an empty one: BookStack empties the source when it cannot upload the image."""
     kept, wanted = _page(stored), _page(sent)
-    if len(kept) != len(wanted):
+    if len(kept.tokens) != len(wanted.tokens):
         return False, 0
     same, dropped = True, 0
-    for have, want in zip(kept, wanted, strict=True):
+    for index, (have, want) in enumerate(zip(kept.tokens, wanted.tokens, strict=True)):
+        if (target := wanted.links.get(index)) is not None and isinstance(want, _Start):
+            new_id = kept.ids[target] if target < len(kept.ids) else ""
+            same = same and bool(new_id)
+            want = _with_href(want, _escape_uri("#" + new_id))
         if _embedded_image(want) and isinstance(have, _Start):
             source = dict(have.attributes).get("src", "")
             dropped += not source
@@ -165,46 +170,73 @@ def uploaded_image(url: str) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _Page:
+    """A page's tokens without ids, each start tag's id in order, and the links BookStack
+    points at a new id: by token index, the place (among the start tags) of the element
+    whose new id the link gets."""
+
+    tokens: tuple[_Token, ...]
+    ids: tuple[str, ...]
+    links: dict[int, int]
+
+
 @functools.lru_cache(maxsize=4)
-def _page(text: str) -> tuple[_Token, ...]:
-    tokens = _tokens(_NEWLINE.sub("\n", text).strip())
-    targets: dict[str, int] = {}
-    starts = [t for t in tokens if isinstance(t, _Start)]
-    for ordinal, start in enumerate(starts):
-        for name, value in start.attributes:
-            if name == "id" and value:
-                # An id as a link names it: escaped like the link (BookStack's own ids are
-                # escaped already, `bkmrk-caf%C3%A9`).
-                targets.setdefault(_escape_uri(value), ordinal)
+def _page(text: str) -> _Page:
+    """``text`` as ``compare_pages`` compares it, with BookStack's id and link changes worked
+    out as ``PageContent::formatHtml`` makes them.
+
+    BookStack gives an id to each element directly in the body, each heading and each
+    element with an id (one that PHP takes for true: not empty, not ``0``). It keeps a
+    ``bkmrk`` id that is not taken yet and replaces any other, remembering the element's new
+    id under the old one (``""`` for none), the last such element winning. Then it points a
+    link at the new id when the link, without the ``#`` it starts with, is an old id: only
+    links nested in an element in the body, not those directly in it.
+    """
     page: list[_Token] = []
-    for token in tokens:
-        if isinstance(token, _End) and token.name in _VOID:
+    ids: list[str] = []
+    replaced: dict[str, int] = {}  # old id -> place of the last element that had it
+    linked: list[tuple[int, str]] = []  # token index and href of the links BookStack follows
+    open_elements: list[str] = []
+    open_names: dict[str, int] = {}  # how many of each name are open, to look up at once
+    for token in _tokens(_NEWLINE.sub("\n", text).strip()):
+        if isinstance(token, _End):
+            if token.name not in _VOID:
+                page.append(token)
+                while open_names.get(token.name):
+                    closed = open_elements.pop()
+                    open_names[closed] -= 1
+                    if closed == token.name:
+                        break
             continue
         if not isinstance(token, _Start):
             page.append(token)
             continue
-        attributes = sorted(
-            (name, _link(value, targets) if name == "href" else value)
-            for name, value in token.attributes
-            if name != "id"
-        )
-        page.append(_Start(token.name, tuple(attributes)))
-        if token.closed and token.name not in _VOID:
+        element_id = dict(token.attributes).get("id", "")
+        given = not open_elements or token.name in _HEADINGS or element_id not in ("", "0")
+        if given and not element_id.startswith("bkmrk"):
+            replaced[element_id] = len(ids)
+        ids.append(element_id)
+        if token.href is not None and open_elements:
+            linked.append((len(page), token.href))
+        kept = sorted((name, value) for name, value in token.attributes if name != "id")
+        page.append(_Start(token.name, tuple(kept)))
+        if token.name in _VOID:
+            continue
+        if token.closed:
             page.append(_End(token.name))
-    return tuple(page)
+        else:
+            open_elements.append(token.name)
+            open_names[token.name] = open_names.get(token.name, 0) + 1
+    links = {
+        index: replaced[href.lstrip("#")] for index, href in linked if href.lstrip("#") in replaced
+    }
+    return _Page(tuple(page), tuple(ids), links)
 
 
-def _link(value: str, targets: dict[str, int]) -> str:
-    """Point an in-page link at its target's position, which BookStack keeps.
-
-    ``#`` and an id link to that element. BookStack also points a link at an element whose
-    id it replaces (one not starting with ``bkmrk``) when the link is the id after any
-    number of ``#``, such as ``intro`` or ``##intro``; other links stay as they are.
-    """
-    target = targets.get(value[1:]) if value.startswith("#") else None
-    if target is None and not (replaced := value.lstrip("#")).startswith("bkmrk"):
-        target = targets.get(replaced)
-    return value if target is None else f"{_LINK_TARGET}{target}"
+def _with_href(tag: _Start, href: str) -> _Start:
+    attributes = tuple((n, href if n == "href" else v) for n, v in tag.attributes)
+    return _Start(tag.name, attributes, tag.closed)
 
 
 def _embedded_image(token: _Token) -> TypeGuard[_Start]:
@@ -252,8 +284,8 @@ def _tokens(text: str) -> list[_Token]:
         if tag["end"]:
             tokens.append(_End(name))
             continue
-        attributes, closed = _attributes(name, tag["attributes"])
-        tokens.append(_Start(name, attributes, closed))
+        attributes, closed, href = _attributes(name, tag["attributes"])
+        tokens.append(_Start(name, attributes, closed, href))
         if name in _RAW_TEXT and not closed:
             close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at)
             content_end = len(text) if close_tag is None else close_tag.start()
@@ -265,9 +297,12 @@ def _tokens(text: str) -> list[_Token]:
     return tokens
 
 
-def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], bool]:
+def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], bool, str | None]:
+    """A tag's attributes as libxml2 writes them, whether it closes itself, and its ``href``
+    as the DOM reads it (references decoded, not escaped)."""
     closed = source.rstrip().endswith("/")
     attributes: dict[str, str] = {}
+    href = None
     for match in _ATTRIBUTE.finditer(source):
         name = match[1].lower()
         if name in attributes:
@@ -276,12 +311,14 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         if value[:1] in ("'", '"'):
             value = value[1:-1]
         value = _decode(value)
+        if name == "href":
+            href = value
         if name in _BOOLEAN:
             value = ""
         elif name in _URI or (name == "name" and tag == "a"):
             value = _escape_uri(value)
         attributes[name] = value
-    return tuple(attributes.items()), closed
+    return tuple(attributes.items()), closed, href
 
 
 def _escape_uri(value: str) -> str:

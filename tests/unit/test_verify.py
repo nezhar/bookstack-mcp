@@ -507,6 +507,17 @@ def test_markdown_with_many_embedded_images_is_checked_in_linear_time() -> None:
     assert_linear(page, verified, size=10, max_size=100_000, base_seconds=0.02)
 
 
+def test_html_edit_that_bookstack_turns_back_into_the_page_needs_no_change() -> None:
+    # Without its id the paragraph gets the same one again, and the link, which names no
+    # replaced id, stays: storing the edited page gives the page as it was.
+    before = '<p id="bkmrk-a">a</p><p id="bkmrk-two-top">two <a href="#bkmrk-two-top">top</a></p>'
+    edits = [Edit('<p id="bkmrk-two-top">two', "<p>two")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert checks.must_change is None
+    assert verify(before, "html", checks).verified
+
+
 def test_chained_markdown_indentation_change_is_checked_exactly() -> None:
     before = "- a\n- b\n\nfoo\n"
     edits = [Edit("- b", "  - b"), Edit("foo", "bar")]
