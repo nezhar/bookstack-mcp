@@ -399,6 +399,7 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
         # Rows of the table the page ends with.
         (TABLE, "| 3 | 4 |", TABLE + "\n| 3 | 4 |"),
         (TABLE + "\n", "| 3 | 4 |\n| 5 | 6 |", TABLE + "\n| 3 | 4 |\n| 5 | 6 |\n"),
+        (TABLE, "| 3 | 4 |\n\n", TABLE + "\n| 3 | 4 |\n\n"),
         # A blank line otherwise: another kind of list, a table of its own, other text.
         ("- a\n- b", "* c", "- a\n- b\n\n* c"),
         ("1. a", "1) b", "1. a\n\n1) b"),
@@ -409,6 +410,11 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
         ("Para | with a pipe", "| 3 |", "Para | with a pipe\n\n| 3 |"),
         ("- a", "Text", "- a\n\nText"),
         ("```\n- a", "- b", "```\n- a\n\n- b"),  # inside an open fence
+        ("- a\n  <div>", "  - b", "- a\n  <div>\n\n  - b"),  # inside an open HTML block
+        # Only an item numbered 1 may interrupt the paragraph of the last item.
+        ("1. a", "   2. x", "1. a\n\n   2. x"),
+        ("- a", "  2. x", "- a\n\n  2. x"),
+        ("1. a", "   1. x", "1. a\n   1. x"),
         ("- a\n<!-- x", "- b", "- a\n<!-- x\n\n- b"),  # inside an open comment
         # Any line with a pipe would go on with the table: only rows join it.
         (TABLE, "## Filters | Pipes\n\nText.", TABLE + "\n\n## Filters | Pipes\n\nText."),

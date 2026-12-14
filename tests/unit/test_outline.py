@@ -1,7 +1,7 @@
 import pytest
 
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
-from bookstack_mcp.editing.outline import Heading, build_outline, find_section
+from bookstack_mcp.editing.outline import Heading, build_outline, continued_block, find_section
 
 from .growth import assert_linear
 
@@ -542,3 +542,8 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
     # Asking whether each nested item's line is a thematic break once took time in
     # proportion to the rest of the line: about 14 s for 20,000 markers.
     assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
+@pytest.mark.parametrize("following", ["", "\n", " \n\t\n"])
+def test_blank_text_continues_nothing(following: str) -> None:
+    assert continued_block("- a\n- b", following) is None
