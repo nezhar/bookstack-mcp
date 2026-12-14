@@ -3,6 +3,7 @@ import pytest
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import (
     Heading,
+    TableRows,
     _block_start,
     _scan_markdown,
     build_outline,
@@ -467,18 +468,38 @@ def test_table_before_an_html_block_follows_bookstack() -> None:
     assert build_outline(text, "markdown") == []
 
 
+_TABLE_LINES = [
+    # Before BookStack 26.12 a table takes every line with a pipe in its container, whatever
+    # block the line starts; from 26.12 a line that starts a block ends the table.
+    ("x | y\n--- | ---\na | b\n# B | C\n", [], [], ["B | C"]),
+    ("x | y\n--- | ---\na | b\n# B\n", ["B"], ["B"], ["B"]),
+    ("- x | y\n  --- | ---\n  a | b\n  # In | item\n", [], [], ["In | item"]),
+    ("x | y\n--- | ---\n```a | b\n# Hidden\n```\n# After\n", ["Hidden"], ["Hidden"], ["After"]),
+    (
+        "x | y\n--- | ---\n<div> | x\n# Hidden\n\n# After\n",
+        ["Hidden", "After"],
+        ["Hidden", "After"],
+        ["After"],
+    ),
+    # Before 26.09.3 a line out of the table's list item goes on with it lazily; from
+    # 26.09.3 it ends the item, and the table, so the underline makes it a heading.
+    ("- x | y\n  --- | ---\nlazy\n---\n", [], ["lazy"], ["lazy"]),
+    ("- x | y\n  --- | ---\n lazy | row\n---\n", [], ["lazy | row"], ["lazy | row"]),
+]
+
+
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("text", "tables", "expected"),
     [
-        # BookStack's league/commonmark continues a table on any line with a pipe.
-        ("x | y\n--- | ---\na | b\n# B | C\n", []),
-        ("x | y\n--- | ---\na | b\n# B\n", ["B"]),
+        (text, tables, expected)
+        for text, *by_rule in _TABLE_LINES
+        for tables, expected in zip(("pipe", "contained", "no_block"), by_rule, strict=True)
     ],
 )
-def test_heading_line_after_a_table_is_a_row_when_it_has_a_pipe(
-    text: str, expected: list[str]
+def test_lines_after_a_table_go_on_with_it_as_the_version_reads_them(
+    text: str, tables: TableRows, expected: list[str]
 ) -> None:
-    assert [h.text for h in build_outline(text, "markdown")] == expected
+    assert [h.text for h in build_outline(text, "markdown", tables=tables)] == expected
 
 
 def test_fence_inside_a_list_item_ends_with_the_item() -> None:

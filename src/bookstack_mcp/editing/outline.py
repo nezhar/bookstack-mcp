@@ -84,6 +84,18 @@ _HTML_COMMENT = re.compile(r"<!--(?:-?>|[\s\S]*?--!?>|[\s\S]*)")
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _HTML_ID = re.compile(r"""(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.IGNORECASE)
 
+TableRows = Literal["pipe", "contained", "no_block"]
+"""Which lines go on with an open markdown table, by the league/commonmark version that
+BookStack renders with (``Features.table_rows``).
+
+``"pipe"`` (up to 2.10.4, BookStack 26.05 to 26.09.2): a line holding a pipe in the
+table's container (the list item holding it, or the page), and any line that starts no
+block, in the container or lazily out of it. ``"contained"`` (from 2.10.5, BookStack
+26.09.3): the same, in the table's container only. ``"no_block"`` (from 2.10.10, BookStack
+26.12): a line in the table's container that starts no block, pipe or not, so a line that
+starts one ends the table ("# B | C" is a heading).
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Heading:
@@ -109,9 +121,10 @@ class Heading:
     list_items: tuple[tuple[int, int | None], ...] = ()
 
 
-def build_outline(text: str, field: SourceField) -> list[Heading]:
-    """List the headings of ``text``, parsed as markdown or HTML according to ``field``."""
-    raw = _scan_markdown(text)[0] if field == "markdown" else _html_headings(text)
+def build_outline(text: str, field: SourceField, *, tables: TableRows = "pipe") -> list[Heading]:
+    """List the headings of ``text``, parsed as markdown or HTML according to ``field``.
+    ``tables``: which lines go on with a markdown table."""
+    raw = _scan_markdown(text, tables)[0] if field == "markdown" else _html_headings(text)
     # A section ends at the next heading of the same or a higher level: keep the headings
     # still open on a stack, and close those a new heading ends.
     section_ends = [len(text)] * len(raw)
@@ -259,18 +272,21 @@ class _MarkdownEnd:
     raw: bool
 
 
-def continued_block(text: str, following: str) -> Literal["list", "table"] | None:
+def continued_block(
+    text: str, following: str, *, tables: TableRows = "pipe"
+) -> Literal["list", "table"] | None:
     """What markdown ``following``, placed right after ``text`` and one line break, continues.
 
     ``"list"``: its first line starts a list item, either in a list open at the end of
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
     number) or nested in the last open item. ``"table"``: it is rows of the table that ends
-    ``text``: each of its lines starts with a pipe, goes on with that table and is no
-    delimiter row (which would start a table of its own), and the table is one in both
-    BookStack versions (its header paragraph holds a pipe). Any line holding a pipe would go
-    on with the table, whatever block it starts ("## A | B" becomes a row), so other content
-    is not joined to it. ``None`` otherwise. A blank line in between instead would make the
-    list loose (its items become paragraphs) or end the table.
+    ``text``: each of its lines starts with a pipe, goes on with that table (``tables``)
+    and is no delimiter row (which would start a table of its own), and the table is one in
+    every BookStack version (its header paragraph holds a pipe). Before BookStack 26.12, any
+    line holding a pipe in the table's container goes on with the table, whatever block it
+    starts ("## A | B" becomes a row), so other content is not joined to it there. ``None``
+    otherwise. A blank line in between instead would make the list loose (its items become
+    paragraphs) or end the table.
     """
     lines = [raw.rstrip("\r\n") for raw in _LINE.findall(following)]
     while lines and not lines[-1].strip(" \t"):
@@ -281,15 +297,13 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
     rows = all(row.lstrip(" \t").startswith("|") and not _table_columns(row) for row in lines)
     if not rows and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
         return None  # neither rows nor an item: skip reading the text
-    end = _scan_markdown(text)[1]
+    end = _scan_markdown(text, tables)[1]
     if end.raw:
         return None
     if rows:
         table = end.table is not None and end.table_pipe
-        return "table" if table and all(_row(row, end) for row in lines) else None
+        return "table" if table and all(_row(row, end, tables) for row in lines) else None
     indent = _indent(line)
-    if end.table is not None and "|" in line and indent >= end.table:
-        return None  # the table would take the item as a row
     depth = _open_items(end, indent)
     column = end.items[depth - 1][0] if depth else 0
     rest = _dedent(line, column)
@@ -300,6 +314,8 @@ def continued_block(text: str, following: str) -> Literal["list", "table"] | Non
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
     )
+    if end.table is not None and _table_row(tables, line, indent >= end.table, kind):
+        return None  # the table would take the item as a row
     item = _MD_LIST_ITEM.match(rest) if kind == "list" else None
     if item is None or not end.items:
         return None
@@ -317,16 +333,29 @@ def _open_items(end: _MarkdownEnd, indent: int) -> int:
     return depth
 
 
-def _row(line: str, end: _MarkdownEnd) -> bool:
-    """Whether ``line``, starting with a pipe, goes on with the table open at the end: in
-    the table's container, or lazily, out of it, unless it is indented code there."""
+def _row(line: str, end: _MarkdownEnd, tables: TableRows) -> bool:
+    """Whether ``line``, starting with a pipe, goes on with the table open at the end. The
+    only block it can start is indented code, in the table's container or where it falls
+    out of it."""
     assert end.table is not None  # noqa: S101 - only asked with a table open
     indent = _indent(line)
     depth = _open_items(end, indent)
-    return indent >= end.table or indent - (end.items[depth - 1][0] if depth else 0) < 4
+    code = indent - (end.items[depth - 1][0] if depth else 0) >= 4
+    return _table_row(tables, line, indent >= end.table, "code" if code else None)
 
 
-def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
+def _table_row(tables: TableRows, line: str, contained: bool, kind: str | None) -> bool:
+    """Whether ``line`` goes on with an open table (``TableRows``). ``contained``: it is in
+    the table's container. ``kind``: the block it starts (``_block_start``), there or in
+    the container it falls back to."""
+    if tables == "no_block":
+        return contained and kind is None
+    if contained and "|" in line:
+        return True
+    return kind is None and (contained or tables == "pipe")
+
+
+def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHeading], _MarkdownEnd]:
     """The ATX and setext headings of ``text``, at the top level or inside list items, and
     what is open at its end.
 
@@ -334,7 +363,8 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
     (league/commonmark with GFM tables): list items are followed by their content column,
     paragraphs by their lines, so that a setext underline makes a heading of the whole
     paragraph above it, in the same container. Fenced code, raw HTML blocks and tables hide
-    their lines; block quotes are not entered, so their headings are not listed.
+    their lines (``tables``: which lines go on with a table); block quotes are not entered,
+    so their headings are not listed.
 
     The offset of a heading is the start of its first line, its end the end of its last.
     """
@@ -391,8 +421,7 @@ def _scan_markdown(text: str) -> tuple[list[_RawHeading], _MarkdownEnd]:
             rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
         )
         if table is not None:
-            # A table row holds a pipe; a line starting no block is a row too (lazily).
-            if ("|" in line and indent >= table) or kind is None:
+            if _table_row(tables, line, indent >= table, kind):
                 continue
             table = None
         if para is not None and kind is None and (para.column > column or para.quoted):

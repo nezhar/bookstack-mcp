@@ -152,6 +152,21 @@ async def test_after_heading_lands_below_the_heading(
     )
 
 
+@pytest.mark.parametrize(("version", "separator"), [("v26.09.3", "\n\n"), ("v26.12", "\n")])
+async def test_item_after_a_table_joins_the_list_as_the_version_reads_it(
+    make_server: MakeServer, fake_bookstack: PageStore, version: str, separator: str
+) -> None:
+    # From BookStack 26.12 the item ends the table and goes on with the list; before, the
+    # table would take it as a row, so it gets a blank line of its own.
+    markdown = "- a\n  | x | y |\n  |---|---|\n"
+    fake_bookstack.page(7, markdown=markdown)
+    result = await call(
+        make_server(tools=[append_to_page], version=version), page_id=7, content="  - b | c"
+    )
+    assert not result.is_error, result.content
+    assert fake_bookstack.puts[0]["markdown"] == markdown.rstrip("\n") + separator + "  - b | c\n"
+
+
 async def test_plain_text_on_html_page_becomes_paragraphs(
     make_server: MakeServer, fake_bookstack: PageStore
 ) -> None:

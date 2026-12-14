@@ -177,6 +177,17 @@ async def test_outline_has_source_offsets_and_no_content(
         assert RAW_HTML[heading["offset"] :].startswith("<h2")
 
 
+@pytest.mark.parametrize(("version", "outline"), [("v26.09.3", []), ("v26.12", ["B | C"])])
+async def test_outline_reads_tables_as_the_version_does(
+    make_server: MakeServer, fake_bookstack: TextFakeBookStack, version: str, outline: list[str]
+) -> None:
+    # From BookStack 26.12 a line that starts a block ends a table, even with a pipe.
+    markdown = "x | y\n--- | ---\na | b\n# B | C\n"
+    fake_bookstack.add("GET", "/api/pages/3", page(3, markdown=markdown))
+    out = await call(make_server(tools=[read_page], version=version), page_id=3, format="outline")
+    assert [h["text"] for h in out["outline"]] == outline
+
+
 async def test_section_of_markdown(make_server: MakeServer, pages: Any) -> None:
     out = await call(make_server(tools=[read_page]), page_id=1, section="setup")
     assert out["section"] == "Setup"

@@ -8,6 +8,7 @@ import re
 import httpx2
 import pytest
 
+from bookstack_mcp.client import Features
 from bookstack_mcp.editing.outline import build_outline
 
 from .conftest import _expect, api
@@ -48,9 +49,13 @@ def rendered_headings(
         "<div>\r\r\n# H",
         # An HTML block starts before a table can: `# Next` stays inside it.
         "<p>Name</p> | Value\n---|---\nx | y\n# Next",
-        # A table takes every following line with a pipe, a heading line included.
+        # Before BookStack 26.12 a table takes every following line with a pipe, a heading
+        # line or a fence included; from 26.12 a line that starts a block ends it.
         "x | y\n--- | ---\na | b\n# B | C",
         "x | y\n--- | ---\na | b\n# B",
+        "x | y\n--- | ---\n```a | b\n# Hidden\n```\n# After",
+        # Before 26.09.3 a line out of the table's list item is a row; from 26.09.3 it is not.
+        "- x | y\n  --- | ---\n  a | b\nTitle\n---",
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",
@@ -59,5 +64,7 @@ def rendered_headings(
 def test_outline_lists_the_headings_bookstack_renders(
     admin_client: httpx2.Client, sandbox_book: int, markdown: str
 ) -> None:
-    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown")]
+    version = _expect(api(admin_client, "GET", "/system"), 200)["version"]
+    tables = Features.from_version(version).table_rows
+    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown", tables=tables)]
     assert outline == rendered_headings(admin_client, sandbox_book, markdown)
