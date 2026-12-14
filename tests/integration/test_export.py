@@ -305,6 +305,25 @@ async def test_rendered_exports_inside_the_scope_without_includes(
     assert pdf.structured_content["mime_type"] == "application/pdf"
 
 
+async def test_html_exports_show_the_id_of_each_page_and_chapter(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    # The check compares these ids with the pages and chapters it read.
+    chapter = create(admin_client, "/chapters", book_id=books.inside, name="Id chapter")
+    top = create(admin_client, "/pages", book_id=books.inside, name="Top", markdown="Top.")
+    deeper = create(admin_client, "/pages", chapter_id=chapter["id"], name="In", html="<p>In.</p>")
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        book = await out(mcp, kind="book", id=books.inside, format="html")
+        in_chapter = await out(mcp, kind="chapter", id=chapter["id"], format="html")
+
+    def shown(html: str) -> set[str]:
+        return set(re.findall(r'<h1 id="((?:page|chapter)-[0-9]+)">', html))
+
+    pages = {f"page-{top['id']}", f"page-{deeper['id']}"}
+    assert shown(book["content"]) == {*pages, f"chapter-{chapter['id']}"}
+    assert shown(in_chapter["content"]) == {f"page-{deeper['id']}"}
+
+
 async def test_include_from_outside_is_refused_in_rendered_exports(
     bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
 ) -> None:

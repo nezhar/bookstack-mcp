@@ -911,6 +911,97 @@ async def test_too_many_pages_to_check_are_refused_before_reading_them(
     assert not [r for r in library.requests if r.url.path.startswith("/api/pages/")]
 
 
+# -- pages the lists cannot show ----------------------------------------------------------
+
+
+async def test_a_listed_page_that_cannot_be_read_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    # Hidden from the API user, or deleted, between the list and the read: hidden, it could
+    # be shown again while BookStack renders the export.
+    library.add("GET", "/api/pages/20", page(20))
+
+    def listed(request: httpx2.Request) -> dict[str, Any]:
+        rows = library.list_items(request)
+        library.routes.pop(("GET", "/api/pages/20"), None)
+        return rows
+
+    library.add("GET", "/api/pages", listed)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="book", id=3, format="plaintext")
+    assert message.startswith("Export refused: BookStack listed page 20 for this export but did")
+    assert message.endswith("Try again.")
+    assert exports(library) == []
+
+
+@pytest.mark.parametrize("fmt", ["html", "plaintext", "pdf"])
+async def test_a_page_missing_from_its_own_list_is_refused(
+    make_server: MakeServer, library: FileFakeBookStack, fmt: str
+) -> None:
+    # Read, then hidden from the API user when listed: its content would go unchecked.
+    library.add("GET", "/api/pages", {"data": [], "total": 0})
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind="page", id=1, format=fmt)
+    assert message.startswith("Export refused: BookStack listed page 1 for this export but did")
+    assert exports(library) == []
+
+
+def heading(name: str, item_id: int) -> str:
+    """The heading BookStack's HTML export of a chapter or book puts above a page or chapter."""
+    return f'<div class="page-break"></div>\n<h1 id="{name}-{item_id}">{name.title()}</h1>\n'
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "shown"),
+    [
+        pytest.param("book", 3, [("page", 1), ("page", 20), ("chapter", 5)], id="book"),
+        pytest.param("chapter", 5, [("page", 20)], id="chapter"),
+    ],
+)
+async def test_html_export_showing_the_pages_checked_is_returned(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    shown: list[tuple[str, int]],
+) -> None:
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5))
+    body = "<html>" + "".join(heading(*item) for item in shown) + "</html>"
+    library.add_file(f"/api/{kind}s/{item_id}/export/html", body)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    result = await call(server, kind=kind, id=item_id, format="html")
+    assert result.structured_content["content"] == body
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "shown"),
+    [
+        # Moved into the book and out again, or hidden from the API user and shown again.
+        pytest.param("book", 3, ("page", OUTSIDE), id="book-page"),
+        pytest.param("book", 3, ("chapter", 91), id="book-chapter"),
+        pytest.param("chapter", 5, ("page", 1), id="chapter-page"),
+    ],
+)
+async def test_html_export_showing_a_page_not_checked_is_refused(
+    make_server: MakeServer,
+    library: FileFakeBookStack,
+    kind: str,
+    item_id: int,
+    shown: tuple[str, int],
+) -> None:
+    body = f"<html>{heading(*shown)}<p>{SECRET}</p></html>"
+    library.add_file(f"/api/{kind}s/{item_id}/export/html", body)
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    message = await error(server, kind=kind, id=item_id, format="html")
+    name, number = shown
+    assert message.startswith(f"Export refused: this {kind}'s HTML export shows {name} {number},")
+    assert SECRET not in message
+    # Without a scope nothing is checked.
+    unscoped = make_server(tools=[export], **FILES)
+    result = await call(unscoped, kind=kind, id=item_id, format="html")
+    assert result.structured_content["content"] == body
+
+
 # -- images in HTML and PDF exports ---------------------------------------------------------
 
 PHOTO = "/uploads/images/gallery/2026-12/photo.png"

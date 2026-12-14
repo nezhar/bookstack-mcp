@@ -15,10 +15,22 @@ stored too: BookStack's sort moves a page out of a chapter and back without chan
 PDF exports also embed every image from BookStack's storage they show, whichever page it belongs
 to (`ExportFormatter::containHtml`), so for those each image must belong to a page in the scope
 (see `content/images.py`). Everything the check reads is listed first and again after the export,
-and the export is thrown away when anything changed in between. A page moved into the item and
-out again while BookStack makes the export is in neither list and goes unseen; moving it takes
-someone who can edit pages both in the item's book and in a book outside the scope, who could
-as well copy the page into the scope.
+and the export is thrown away when anything changed in between, or when a page it listed cannot
+be read, or a page export's own page is not in the list.
+
+Lists cannot show a page that is outside the item, or hidden from the API user, both times they
+are read, yet inside and visible while BookStack renders the export: a page moved into the item
+and out again, or one whose permissions someone hides from the API user's roles and shows again
+(BookStack changes no listed field for that). Such a page goes unchecked, and an include in it
+is rendered. An HTML export of a chapter or book shows each page it renders under a heading with
+the page's id (`<h1 id="page-<id>">`, and `chapter-<id>` for a book's chapters, in
+`exports/parts/page-item` and `chapter-item`, the same in BookStack 26.05 to 26.12), so one
+showing a page or chapter the check did not read is thrown away. Plain-text and PDF exports of a
+chapter or book, and a book's markdown export, show no ids, so for those the race stays open. It
+takes someone who, within the seconds BookStack spends on the export, moves a page into the
+item and out again (rights to move it between the item's book and another one), or hides a page
+in the item from the API user's roles and shows it again (rights to manage its permissions); the
+page must hold an include tag, and the included page only needs to be visible to the API user.
 
 A text export longer than one chunk is kept (`Deps.exports`) for the calls that read the rest
 (`offset` above 0), so they neither download it again nor repeat the check. Such a call uses it
@@ -34,6 +46,7 @@ a new export, and says so in a note.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -209,6 +222,8 @@ async def export(
             state = await _state(deps, kind, id, item)
         exported = await _download(deps, kind, id, format, item.url)
         await _check_unchanged(deps, kind, checked)
+        if format == "html" and kind != "page" and checked and isinstance(exported, str):
+            await asyncio.to_thread(_check_shown, exported, kind, checked)
 
     def result(**fields: Any) -> ExportResult:
         return ExportResult(
@@ -436,6 +451,9 @@ async def _check_scope(
     # see count too: BookStack shows them at the book's top level. Drafts the API user owns
     # count as well.
     pages, listing = await _read_listed(deps, "page", filters, _too_many(advice))
+    if kind == "page" and [page.get("id") for page in pages] != [item_id]:
+        # Read a moment ago, so hidden from the API user, or deleted, since.
+        raise _changed("page", item_id)
     if kind == "book" and format == "markdown":
         pages = [page for page in pages if not _keeps_markdown(page)]
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
@@ -482,10 +500,13 @@ async def _read_listed(
             )
         try:
             item = await deps.client.get_json(_READS[kind].path(row_id))
-        except BookStackNotFound:  # deleted since the list was read
-            continue
-        if isinstance(item, Mapping):
-            items.append(item)
+        except BookStackNotFound:
+            # Deleted since the list was read, or hidden from the API user, who may see it
+            # again while BookStack makes the export: then it would go unchecked.
+            raise _changed(kind, row_id) from None
+        if not isinstance(item, Mapping):
+            raise _changed(kind, row_id)
+        items.append(item)
     for item in items:
         updated = _timestamp(item.get("updated_at"))
         if updated is None:
@@ -514,6 +535,14 @@ _READS: Mapping[ExportKind, Endpoint] = {
     "chapter": CHAPTERS_READ,
     "book": BOOKS_READ,
 }
+
+
+def _changed(name: str, item_id: object) -> ToolError:
+    return ToolError(
+        f"Export refused: BookStack listed {name} {item_id} for this export but did not return "
+        "it when this server read it, or the other way round: it was deleted, moved or hidden "
+        "from the API user meanwhile. Try again."
+    )
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -554,6 +583,29 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
                 f"Export refused: {what} changed while BookStack made the export, so it may "
                 "contain content this server did not check against BOOKSTACK_MCP_SCOPE. "
                 "Try again."
+            )
+
+
+# The heading BookStack's HTML export of a chapter or book puts above each page and chapter
+# (`exports/parts/page-item.blade.php`, `chapter-item.blade.php`).
+_SHOWN = re.compile(r'<h1 id="(page|chapter)-([0-9]+)">')
+
+
+def _check_shown(exported: str, kind: ExportKind, checked: list[_Listing]) -> None:
+    """Throw away an HTML export of a chapter or book that shows a page or chapter the check did
+    not read: one that was outside the item, or hidden from the API user, when it was listed."""
+    read: dict[str, set[object]] = {"page": set(), "chapter": set()}
+    for listing in checked:
+        if listing.kind in read:
+            read[listing.kind] |= set(listing.updated)
+    for name, number in _SHOWN.findall(exported):
+        if int(number) not in read[name]:
+            raise ToolError(
+                f"Export refused: this {kind}'s HTML export shows {name} {number}, which was not "
+                "in the item when this server checked it, or not visible to the API user: it "
+                "was moved in, or its permissions changed, while BookStack made the export. Try "
+                "again; if this keeps happening, a page's own content may carry a heading like "
+                f'<h1 id="{name}-{number}">, which this check takes for one BookStack adds.'
             )
 
 
