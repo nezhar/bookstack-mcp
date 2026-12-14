@@ -48,7 +48,7 @@ def test_features_26_12() -> None:
     assert Features.from_version("v26.12") == replace(
         Features.from_version("v26.09.3"),
         unique_revision_numbers=True,
-        markdown=MarkdownRules(tables="no_block"),
+        markdown=MarkdownRules(tables="no_block", padded_one=True),
     )
 
 

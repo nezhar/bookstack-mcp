@@ -104,6 +104,10 @@ class MarkdownRules:
 
     tables: TableRows = "pipe"
     """Which lines go on with an open table."""
+    padded_one: bool = False
+    """Whether an ordered list item numbered 1 with leading zeros ("01.", "001)") may
+    interrupt a paragraph, as "1." may (from league/commonmark 2.10.9, BookStack 26.12).
+    Before, only a literal "1" may."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -334,6 +338,7 @@ def continued_block(
         interrupts=para == (column, False),
         paragraph=para is not None,
         lazy=para is not None or end.table is not None,
+        padded_one=rules.padded_one,
     )
     contained = end.table is not None and indent >= end.table and not end.table_quoted
     if end.table is not None and _table_row(tables, line, contained, kind):
@@ -452,7 +457,12 @@ def _scan_markdown(
         lazy = para is not None or (table is not None and (tables == "pipe" or contained))
         tail = _LineTail(rest)
         kind = _block_start(
-            rest, interrupts=here_para, paragraph=para is not None, lazy=lazy, tail=tail
+            rest,
+            interrupts=here_para,
+            paragraph=para is not None,
+            lazy=lazy,
+            tail=tail,
+            padded_one=rules.padded_one,
         )
         if table is not None:
             row_kind = (
@@ -578,14 +588,16 @@ def _block_start(
     lazy: bool,
     tail: _LineTail | None = None,
     at: int = 0,
+    padded_one: bool = False,
 ) -> str | None:
     """What block ``line[at:]`` (relative to its container) starts, or ``None`` for text.
 
     ``interrupts``: a paragraph is open in the same container, so only some list items may
-    start. ``paragraph``: a paragraph is open, so indented code may not start. ``lazy``: a
-    paragraph or a table is open and would take the line, so a lone tag (HTML block kind 7)
-    may not start. ``tail``: the ``_LineTail`` of ``line``, when it is asked from several
-    offsets.
+    start: not an empty one, and of the ordered ones only one numbered 1 ("1.", and with
+    ``padded_one`` "01." too: ``MarkdownRules.padded_one``). ``paragraph``: a paragraph is
+    open, so indented code may not start. ``lazy``: a paragraph or a table is open and would
+    take the line, so a lone tag (HTML block kind 7) may not start. ``tail``: the
+    ``_LineTail`` of ``line``, when it is asked from several offsets.
     """
     if _indent(line, at=at) >= 4:
         return None if paragraph else "code"
@@ -599,8 +611,9 @@ def _block_start(
     if _thematic_break(line, tail, at):
         return "break"
     if item := _MD_LIST_ITEM.match(line, at):
-        empty = tail.blank_from(item.end())
-        if not interrupts or not (empty or (item.group(1) is not None and int(item.group(1)) != 1)):
+        number = item.group(1)
+        one = number is None or (int(number) == 1 if padded_one else number == "1")
+        if not interrupts or (one and not tail.blank_from(item.end())):
             return "list"
     if _html_block_start(line, lone_tag=not lazy, at=at) is not None:
         return "html"

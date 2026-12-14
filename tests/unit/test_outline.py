@@ -632,6 +632,25 @@ def test_outline_of_a_table_in_many_block_quotes_is_built_in_linear_time(
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "before", "from_26_12"),
+    [
+        # Only an item numbered 1 interrupts a paragraph: before BookStack 26.12 only a
+        # literal "1", from 26.12 also one with leading zeros.
+        ("Para\n01. item\n---\n", ["Para 01. item"], []),
+        ("Para\n001) item\n---\n", ["Para 001) item"], []),
+        ("Para\n1. item\n---\n", [], []),
+        ("Para\n2. item\n---\n", ["Para 2. item"], ["Para 2. item"]),
+    ],
+)
+def test_item_numbered_one_with_leading_zeros_interrupts_a_paragraph_from_26_12(
+    text: str, before: list[str], from_26_12: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == before
+    rules = MarkdownRules("no_block", padded_one=True)
+    assert [h.text for h in build_outline(text, "markdown", rules=rules)] == from_26_12
+
+
 @pytest.mark.parametrize("following", ["", "\n", " \n\t\n"])
 def test_blank_text_continues_nothing(following: str) -> None:
     assert continued_block("- a\n- b", following) is None

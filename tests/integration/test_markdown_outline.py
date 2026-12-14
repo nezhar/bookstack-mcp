@@ -58,6 +58,8 @@ def rendered_headings(
         "- x | y\n  --- | ---\n  a | b\nTitle\n---",
         "- x | y\n  --- | ---\n<span>\n# Hidden",  # from 26.09.3 the tag opens an HTML block
         "# Intro\n\n> | a | b |\n> |---|---|\nNotes\n---\nbody",  # and the quote ends it
+        # From 26.12 an item numbered "01." interrupts a paragraph, as "1." does.
+        "Para\n01. item\n---",
         # Not a fence (backtick in the info string); not a closing fence (no-break space).
         "```a`b\n# Heading\n```",
         "```\ncode\n```\u00a0\n# Inside\n```\n# After",

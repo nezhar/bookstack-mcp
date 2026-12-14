@@ -483,6 +483,16 @@ def test_default_separator_follows_the_versions_table_rule(
     )
 
 
+@pytest.mark.parametrize(("padded_one", "separator"), [(False, "\n\n"), (True, "\n")])
+def test_default_separator_for_an_item_numbered_01_follows_the_version(
+    padded_one: bool, separator: str
+) -> None:
+    # Before BookStack 26.12 "01." cannot interrupt the paragraph of the item: it would
+    # become text of "a".
+    rules = MarkdownRules(padded_one=padded_one)
+    assert insert("1. a", "   01. x", "markdown", rules=rules) == "1. a" + separator + "   01. x"
+
+
 def test_section_after_a_table_follows_the_versions_table_rule() -> None:
     # From BookStack 26.12 "# B | C" is a heading; before, it is a row of the table.
     text = "x | y\n--- | ---\na | b\n# B | C\n"

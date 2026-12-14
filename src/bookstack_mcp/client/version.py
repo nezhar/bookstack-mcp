@@ -47,7 +47,8 @@ class Features:
     markdown: MarkdownRules
     """How BookStack reads markdown, by the league/commonmark version it bundles
     (``editing.outline.MarkdownRules``). Tables: ``"pipe"`` up to 26.09.2 (2.10.4),
-    ``"contained"`` in 26.09.3 (2.10.7), ``"no_block"`` from 26.12 (2.10.11)."""
+    ``"contained"`` in 26.09.3 (2.10.7), ``"no_block"`` from 26.12 (2.10.11); "01." may
+    interrupt a paragraph from 26.12."""
 
     @classmethod
     def from_version(cls, version: str | Version) -> Features:
@@ -63,5 +64,5 @@ class Features:
             image_data=v >= (25, 11, 0),
             imports_api=v >= (25, 7, 0),
             unique_revision_numbers=v >= (26, 12, 0),
-            markdown=MarkdownRules(tables=tables),
+            markdown=MarkdownRules(tables=tables, padded_one=v >= (26, 12, 0)),
         )
