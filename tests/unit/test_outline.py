@@ -694,6 +694,39 @@ def test_a_tab_only_partly_skipped_after_a_list_marker_is_not_read_as_a_second_i
 
 
 @pytest.mark.parametrize(
+    ("text", "headings"),
+    [
+        # A tab at column 2 reaches column 4: two columns into the item's content, too few
+        # to make code of the heading (league/commonmark renders it inside the item).
+        ("- a\n  \t# T\n", [("T", ((2, None),))]),
+        ("* s\n  \t- b\n    # C\n", [("C", ((2, None),))]),
+        ("1. a\n   \t# T\n", [("T", ((3, None),))]),
+        ("- a\n\n\t# T\n", [("T", ((2, None),))]),
+        # At the top level the same tab makes code.
+        ("a\n\n\t# T\n", []),
+    ],
+)
+def test_a_tab_in_a_list_items_content_is_as_wide_as_where_it_stands(
+    text: str, headings: list[tuple[str, tuple[tuple[int, int | None], ...]]]
+) -> None:
+    assert [(h.text, h.list_items) for h in build_outline(text, "markdown")] == headings
+
+
+@pytest.mark.parametrize("unit", ["-\t", "- \t", "-  \t", "1.\t", "  \t"])
+def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        return f"{unit * count}x\n- a\n  {unit * count}# H\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
+def test_a_fence_in_a_list_item_closes_on_a_tab_that_stays_within_three_columns() -> None:
+    text = "- a\n  ```\n  \t```\n  # After\n"
+    assert [h.text for h in build_outline(text, "markdown")] == ["After"]
+    assert continued_block("- a\n  ```\n  \t```", "- b") == "list"
+
+
+@pytest.mark.parametrize(
     ("line", "kind"),
     [
         # Three or more of one mark, with only spaces and tabs between and around them.

@@ -46,6 +46,7 @@ _MD_FENCE = re.compile(r" {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 _MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
 _MD_TABLE_DELIMITER_CELL = re.compile(r"[ \t]*:?-+:?[ \t]*")
 _MD_TABLE_PIPE = re.compile(r"(?<!\\)\|")
+_SPACES = re.compile(r"[ \t]*")
 # CommonMark's raw HTML blocks: what opens one (after up to three spaces), and what closes it
 # (None: a blank line). Their lines are HTML, never headings.
 _MD_BLOCK_TAGS = (
@@ -724,27 +725,34 @@ def _past_spaces(line: str, at: int) -> int:
 
 def _skip_columns(line: str, at: int, columns: int, start: int) -> tuple[str, int]:
     """Skip ``columns`` columns of the spaces and tabs at ``line[at:]`` (starting at column
-    ``start``), as ``_dedent`` does: ``line`` and the offset past them, or, when a tab only
-    partly falls inside, a new line that starts with the rest of its width as spaces."""
+    ``start``): ``line`` and the offset past them.
+
+    What is left must be measured from the column it starts at, while the scanner counts
+    columns from the offset where it goes on, with tab stops every four. The two agree when
+    it starts at a multiple of four. Otherwise, when a tab only partly falls inside or one
+    follows in the whitespace left, the result is a new line whose whitespace from there on
+    is spaces, each tab as wide as it is where it stands.
+    """
     width, i = 0, at
     while i < len(line) and width < columns and line[i] in " \t":
         width += 1 if line[i] == " " else 4 - (start + width) % 4
         i += 1
-    if width > columns:
-        return " " * (width - columns) + line[i:], 0
-    return line, i
+    rest = _SPACES.match(line, i)
+    assert rest is not None  # noqa: S101 - the pattern matches the empty string
+    if width <= columns and ((start + columns) % 4 == 0 or "\t" not in rest.group()):
+        return line, i
+    column = start + width
+    for char in rest.group():
+        column += 1 if char == " " else 4 - column % 4
+    return " " * (column - start - columns) + line[rest.end() :], 0
 
 
 def _dedent(line: str, columns: int, start: int = 0) -> str:
     """``line`` (starting at column ``start``) without its first ``columns`` columns of leading
-    whitespace, or all of it if it has less; a tab that only partly falls inside leaves the
-    rest of its width as spaces."""
-    width = 0
-    for i, char in enumerate(line):
-        if width >= columns or char not in " \t":
-            return " " * (width - columns) + line[i:]
-        width += 1 if char == " " else 4 - (start + width) % 4
-    return " " * max(0, width - columns)
+    whitespace, or all of it if it has less; a tab in the whitespace left keeps the width it
+    has where it stands (see ``_skip_columns``)."""
+    rest, at = _skip_columns(line, 0, columns, start)
+    return rest[at:]
 
 
 def mask_html_comments(text: str) -> str:
