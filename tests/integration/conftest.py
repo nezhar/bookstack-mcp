@@ -6,13 +6,14 @@ Docker or a stack that never comes up fails the run; it never turns into skips.
 BookStack only creates API tokens through its web UI, so the fixture writes the token rows with
 ``php artisan tinker`` inside the container (approach from pnocera/bookstack-mcp-server, MIT).
 All credentials below exist only in the throwaway test instance.
+
+The ``bookstack`` and ``admin_client`` fixtures and the skip are in ``tests/conftest.py``, so
+the contract test (``tests/contract``) shares them: one instance per run.
 """
 
 from __future__ import annotations
 
-import os
 import secrets
-import shutil
 import subprocess
 import time
 import uuid
@@ -74,15 +75,6 @@ class BookStackInstance:
             headers={"Authorization": credentials.authorization, "Accept": "application/json"},
             timeout=30.0,
         )
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if os.environ.get("RUN_INTEGRATION") == "1":
-        return
-    skip = pytest.mark.skip(reason="integration test; set RUN_INTEGRATION=1 (needs Docker)")
-    for item in items:
-        if item.get_closest_marker("integration") is not None:
-            item.add_marker(skip)
 
 
 def _compose(*args: str, check: bool = True, timeout: float = 600.0) -> str:
@@ -230,40 +222,6 @@ def _dump_logs(config: pytest.Config) -> None:
     if reporter is not None:
         reporter.write_sep("-", "docker compose logs bookstack")
         reporter.write_line(logs)
-
-
-@pytest.fixture(scope="session")
-def bookstack(request: pytest.FixtureRequest) -> Iterator[BookStackInstance]:
-    if shutil.which("docker") is None:
-        pytest.fail("RUN_INTEGRATION=1 but the docker CLI is not on PATH", pytrace=False)
-
-    # Tear down in a finally so a failed boot or provisioning still honours BSMCP_IT_DOWN.
-    setup_failed = True
-    try:
-        _compose("up", "-d")
-        _wait_for_boot()
-
-        instance = BookStackInstance(base_url=BASE_URL, admin=ADMIN, viewer=VIEWER)
-        _provision_token(ADMIN_EMAIL, ADMIN)
-        with instance.client(ADMIN) as admin:
-            _expect(api(admin, "GET", "/books", params={"count": 1}), 200)
-            _ensure_viewer(admin)
-        _provision_token(VIEWER_EMAIL, VIEWER)
-        setup_failed = False
-
-        yield instance
-    finally:
-        if os.environ.get("BSMCP_IT_DOWN") == "1":
-            # The stack is about to go; keep the BookStack logs of a failed run.
-            if setup_failed or request.session.testsfailed:
-                _dump_logs(request.config)
-            _compose("down", "-v", check=False)
-
-
-@pytest.fixture(scope="session")
-def admin_client(bookstack: BookStackInstance) -> Iterator[httpx2.Client]:
-    with bookstack.client(bookstack.admin) as client:
-        yield client
 
 
 @pytest.fixture(scope="session")

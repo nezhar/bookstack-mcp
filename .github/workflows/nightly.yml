@@ -11,6 +11,7 @@ on:
       - .github/workflows/nightly.yml
       - scripts/bookstack_release.py
       - src/bookstack_mcp/client/endpoints.py
+      - tests/conftest.py
       - tests/contract/**
 
 permissions:
