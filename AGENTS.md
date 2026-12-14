@@ -120,8 +120,9 @@ async def rename_page(
   hides the parameter from the schema. Never use module globals for these.
 - Endpoints: build request paths from `client/endpoints.py` (`PAGES_READ.path(page_id)`).
   A new endpoint, or a new field sent to one, goes there first, with the `Features` flag
-  a version needs for it: the protocol tests' fake BookStack fails a request the registry
-  does not list, and the contract test checks the registry against BookStack's API docs.
+  a version needs for it: the protocol tests fail a request the registry does not list for
+  the BookStack version under test, and the contract test checks the registry against
+  BookStack's API docs.
 - Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
   them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
   it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
@@ -173,7 +174,9 @@ async def rename_page(
 
 Protocol tests use `tests/protocol/conftest.py`: `make_server(tools=[...], **settings)` builds
 a server with only the given tools around a real `BookStackClient` whose transport is the
-`fake_bookstack` fixture; `json_logs` captures the JSON log lines.
+`fake_bookstack` fixture, through `registry_check`: it fails the test when a request is
+missing from `client/endpoints.py` (wrap the handler of a transport a test builds itself in
+`RegistryCheck` too); `json_logs` captures the JSON log lines.
 
 ```python
 from fastmcp import Client
