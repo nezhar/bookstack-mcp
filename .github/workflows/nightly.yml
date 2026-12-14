@@ -5,7 +5,7 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
   # A pull request that changes the registry, the contract test or this workflow runs it too;
-  # it never opens an issue.
+  # only runs of main open an issue.
   pull_request:
     paths:
       - .github/workflows/nightly.yml
@@ -82,7 +82,9 @@ jobs:
   release-issue:
     name: Issue for a new BookStack release
     needs: newest-release
-    if: needs.newest-release.outputs.tag != '' && github.event_name != 'pull_request'
+    # Only runs of main (the schedule, or a manual run of main) open issues: not pull
+    # requests, and not manual runs of other branches.
+    if: needs.newest-release.outputs.tag != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
