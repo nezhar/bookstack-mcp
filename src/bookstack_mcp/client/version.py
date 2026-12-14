@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from bookstack_mcp.editing.outline import TableRows
+from bookstack_mcp.editing.outline import MarkdownRules, TableRows
 
 Version = tuple[int, int, int]
 
@@ -44,14 +44,17 @@ class Features:
     """Revision numbers are unique per page (26.12+). The upgrade to 26.12 renumbers a page's
     duplicate numbers above its ``revision_count``, so the page's next save raises the count
     past them, by more than one (``Page::incrementRevisionCount``)."""
-    table_rows: TableRows
-    """Which markdown lines go on with a table (``editing.outline.TableRows``), by the
-    league/commonmark version BookStack bundles: ``"pipe"`` up to 26.09.2 (2.10.4),
+    markdown: MarkdownRules
+    """How BookStack reads markdown, by the league/commonmark version it bundles
+    (``editing.outline.MarkdownRules``). Tables: ``"pipe"`` up to 26.09.2 (2.10.4),
     ``"contained"`` in 26.09.3 (2.10.7), ``"no_block"`` from 26.12 (2.10.11)."""
 
     @classmethod
     def from_version(cls, version: str | Version) -> Features:
         v = parse_version(version) if isinstance(version, str) else version
+        tables: TableRows = (
+            "no_block" if v >= (26, 12, 0) else "contained" if v >= (26, 9, 3) else "pipe"
+        )
         return cls(
             changelog=v >= (26, 9, 0),
             scoped_search=v >= (26, 9, 0),
@@ -60,7 +63,5 @@ class Features:
             image_data=v >= (25, 11, 0),
             imports_api=v >= (25, 7, 0),
             unique_revision_numbers=v >= (26, 12, 0),
-            table_rows=(
-                "no_block" if v >= (26, 12, 0) else "contained" if v >= (26, 9, 3) else "pipe"
-            ),
+            markdown=MarkdownRules(tables=tables),
         )

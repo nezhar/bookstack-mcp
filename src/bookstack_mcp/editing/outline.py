@@ -86,15 +86,28 @@ _HTML_ID = re.compile(r"""(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""
 
 TableRows = Literal["pipe", "contained", "no_block"]
 """Which lines go on with an open markdown table, by the league/commonmark version that
-BookStack renders with (``Features.table_rows``).
+BookStack renders with (``MarkdownRules.tables``).
 
 ``"pipe"`` (up to 2.10.4, BookStack 26.05 to 26.09.2): a line holding a pipe in the
 table's container (the list items and block quotes holding it, or the page), and any line
-that starts no block, in the container or lazily out of it. ``"contained"`` (from 2.10.5, BookStack
-26.09.3): the same, in the table's container only. ``"no_block"`` (from 2.10.10, BookStack
-26.12): a line in the table's container that starts no block, pipe or not, so a line that
-starts one ends the table ("# B | C" is a heading).
+that starts no block, in the container or lazily out of it. ``"contained"`` (from 2.10.5,
+BookStack 26.09.3): the same, in the table's container only. ``"no_block"`` (from 2.10.10,
+BookStack 26.12): a line in the table's container that starts no block, pipe or not, so a
+line that starts one ends the table ("# B | C" is a heading).
 """
+
+
+@dataclass(frozen=True, slots=True)
+class MarkdownRules:
+    """How BookStack reads markdown where the league/commonmark versions it bundles differ
+    (``Features.markdown``). The defaults are those of the oldest supported version."""
+
+    tables: TableRows = "pipe"
+    """Which lines go on with an open table."""
+
+
+OLDEST_RULES = MarkdownRules()
+"""The markdown rules of the oldest supported BookStack version."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,10 +134,12 @@ class Heading:
     list_items: tuple[tuple[int, int | None], ...] = ()
 
 
-def build_outline(text: str, field: SourceField, *, tables: TableRows = "pipe") -> list[Heading]:
-    """List the headings of ``text``, parsed as markdown or HTML according to ``field``.
-    ``tables``: which lines go on with a markdown table."""
-    raw = _scan_markdown(text, tables)[0] if field == "markdown" else _html_headings(text)
+def build_outline(
+    text: str, field: SourceField, *, rules: MarkdownRules = OLDEST_RULES
+) -> list[Heading]:
+    """List the headings of ``text``, parsed as markdown (by ``rules``) or HTML according
+    to ``field``."""
+    raw = _scan_markdown(text, rules)[0] if field == "markdown" else _html_headings(text)
     # A section ends at the next heading of the same or a higher level: keep the headings
     # still open on a stack, and close those a new heading ends.
     section_ends = [len(text)] * len(raw)
@@ -278,14 +293,14 @@ class _MarkdownEnd:
 
 
 def continued_block(
-    text: str, following: str, *, tables: TableRows = "pipe"
+    text: str, following: str, *, rules: MarkdownRules = OLDEST_RULES
 ) -> Literal["list", "table"] | None:
     """What markdown ``following``, placed right after ``text`` and one line break, continues.
 
     ``"list"``: its first line starts a list item, either in a list open at the end of
     ``text`` (an item of the same kind: the same bullet, or the same delimiter after the
     number) or nested in the last open item. ``"table"``: it is rows of the table that ends
-    ``text``: each of its lines starts with a pipe, goes on with that table (``tables``)
+    ``text``: each of its lines starts with a pipe, goes on with that table (``rules``)
     and is no delimiter row (which would start a table of its own), and the table is one in
     every BookStack version (its header paragraph holds a pipe). Before BookStack 26.12, any
     line holding a pipe in the table's container goes on with the table, whatever block it
@@ -302,7 +317,8 @@ def continued_block(
     rows = all(row.lstrip(" \t").startswith("|") and not _table_columns(row) for row in lines)
     if not rows and not _MD_LIST_ITEM.match(line.lstrip(" \t")):
         return None  # neither rows nor an item: skip reading the text
-    end = _scan_markdown(text, tables)[1]
+    tables = rules.tables
+    end = _scan_markdown(text, rules)[1]
     if end.raw:
         return None
     if rows:
@@ -362,7 +378,9 @@ def _table_row(tables: TableRows, line: str, contained: bool, kind: str | None) 
     return kind is None and (contained or tables == "pipe")
 
 
-def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHeading], _MarkdownEnd]:
+def _scan_markdown(
+    text: str, rules: MarkdownRules = OLDEST_RULES
+) -> tuple[list[_RawHeading], _MarkdownEnd]:
     """The ATX and setext headings of ``text``, at the top level or inside list items, and
     what is open at its end.
 
@@ -370,11 +388,12 @@ def _scan_markdown(text: str, tables: TableRows = "pipe") -> tuple[list[_RawHead
     (league/commonmark with GFM tables): list items are followed by their content column,
     paragraphs by their lines, so that a setext underline makes a heading of the whole
     paragraph above it, in the same container. Fenced code, raw HTML blocks and tables hide
-    their lines (``tables``: which lines go on with a table); block quotes are not entered,
-    so their headings are not listed.
+    their lines (``rules.tables``: which lines go on with a table); block quotes are not
+    entered, so their headings are not listed.
 
     The offset of a heading is the start of its first line, its end the end of its last.
     """
+    tables = rules.tables
     found: list[_OpenHeading] = []
     lists: list[int] = []  # content columns of the open list items, innermost last
     kinds: list[str] = []  # the kind of each open item's list: its bullet or delimiter

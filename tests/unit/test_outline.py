@@ -3,6 +3,7 @@ import pytest
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.outline import (
     Heading,
+    MarkdownRules,
     TableRows,
     _block_start,
     _scan_markdown,
@@ -519,7 +520,9 @@ _TABLE_LINES = [
 def test_lines_after_a_table_go_on_with_it_as_the_version_reads_them(
     text: str, tables: TableRows, expected: list[str]
 ) -> None:
-    assert [h.text for h in build_outline(text, "markdown", tables=tables)] == expected
+    assert [
+        h.text for h in build_outline(text, "markdown", rules=MarkdownRules(tables))
+    ] == expected
 
 
 def test_fence_inside_a_list_item_ends_with_the_item() -> None:
@@ -617,13 +620,13 @@ def test_outline_of_a_table_in_many_block_quotes_is_built_in_linear_time(
 
     assert_linear(
         page,
-        lambda text: build_outline(text, "markdown", tables=tables),
+        lambda text: build_outline(text, "markdown", rules=MarkdownRules(tables)),
         size=1000,
         max_size=200_000,
     )
     assert_linear(
         page,
-        lambda text: continued_block(text, "| 1 | 2 |\n", tables=tables),
+        lambda text: continued_block(text, "| 1 | 2 |\n", rules=MarkdownRules(tables)),
         size=1000,
         max_size=200_000,
     )

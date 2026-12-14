@@ -2,7 +2,7 @@ import pytest
 
 from bookstack_mcp.editing.append import insert, plain_text_to_html, prepare_content
 from bookstack_mcp.editing.errors import InvalidArgument, SectionNotFound
-from bookstack_mcp.editing.outline import TableRows, build_outline
+from bookstack_mcp.editing.outline import MarkdownRules, TableRows, build_outline
 
 MD = """\
 # Title
@@ -478,7 +478,9 @@ def test_default_separator_follows_the_versions_table_rule(
     text: str, content: str, joined: tuple[TableRows, ...], tables: TableRows
 ) -> None:
     separator = "\n" if tables in joined else "\n\n"
-    assert insert(text, content, "markdown", tables=tables) == text + separator + content
+    assert (
+        insert(text, content, "markdown", rules=MarkdownRules(tables)) == text + separator + content
+    )
 
 
 def test_section_after_a_table_follows_the_versions_table_rule() -> None:
@@ -487,7 +489,12 @@ def test_section_after_a_table_follows_the_versions_table_rule() -> None:
     with pytest.raises(SectionNotFound):
         insert(text, "Text", "markdown", position="section_end", section="B | C")
     out = insert(
-        text, "Text", "markdown", position="section_end", section="B | C", tables="no_block"
+        text,
+        "Text",
+        "markdown",
+        position="section_end",
+        section="B | C",
+        rules=MarkdownRules("no_block"),
     )
     assert out == text + "\nText\n"
 

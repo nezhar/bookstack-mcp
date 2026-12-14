@@ -67,6 +67,6 @@ def test_outline_lists_the_headings_bookstack_renders(
     admin_client: httpx2.Client, sandbox_book: int, markdown: str
 ) -> None:
     version = _expect(api(admin_client, "GET", "/system"), 200)["version"]
-    tables = Features.from_version(version).table_rows
-    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown", tables=tables)]
+    rules = Features.from_version(version).markdown
+    outline = [(h.level, h.text) for h in build_outline(markdown, "markdown", rules=rules)]
     assert outline == rendered_headings(admin_client, sandbox_book, markdown)
