@@ -28,12 +28,20 @@ def _matrix_tags() -> list[str]:
 def test_releases_are_oldest_first() -> None:
     assert list(SUPPORTED_RELEASES) == sorted(SUPPORTED_RELEASES, key=parse_version)
     assert parse_version(OLDEST_SUPPORTED_VERSION) == parse_version(SUPPORTED_RELEASES[0])
-    assert SUPPORTED_VERSIONS == "26.05, 26.09 and 26.12"
+    *older, newest = SUPPORTED_RELEASES
+    assert f"{', '.join(older)} and {newest}" == SUPPORTED_VERSIONS
 
 
 def test_readme_names_the_supported_releases() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"Supported BookStack versions: {SUPPORTED_VERSIONS}." in readme
+
+
+def test_readme_names_the_version_assumed_while_bookstack_does_not_answer() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assumed = SUPPORTED_RELEASES[0]
+    assert f"assumes BookStack {assumed}, so what needs a newer release" in readme
+    assert f"the server keeps {assumed} until it is restarted." in readme
 
 
 def test_agents_md_names_the_supported_releases_and_the_matrix() -> None:
