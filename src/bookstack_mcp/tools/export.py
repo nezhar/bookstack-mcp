@@ -15,7 +15,10 @@ stored too: BookStack's sort moves a page out of a chapter and back without chan
 PDF exports also embed every image from BookStack's storage they show, whichever page it belongs
 to (`ExportFormatter::containHtml`), so for those each image must belong to a page in the scope
 (see `content/images.py`). Everything the check reads is listed first and again after the export,
-and the export is thrown away when anything changed in between.
+and the export is thrown away when anything changed in between. A page moved into the item and
+out again while BookStack makes the export is in neither list and goes unseen; moving it takes
+someone who can edit pages both in the item's book and in a book outside the scope, who could
+as well copy the page into the scope.
 
 A text export longer than one chunk is kept (`Deps.exports`) for the calls that read the rest
 (`offset` above 0), so they neither download it again nor repeat the check. Such a call uses it
