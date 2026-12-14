@@ -9,6 +9,13 @@ from typing import Annotated, Any, Literal
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import (
+    BOOKS_LIST,
+    BOOKS_UPDATE,
+    CHAPTERS_UPDATE,
+    SHELVES_READ,
+    SHELVES_UPDATE,
+)
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -149,7 +156,7 @@ async def update_item(
 
     if kind == "book":
         await deps.scope.require(item_id, write=True)
-        stored = await deps.client.put_json(f"/books/{item_id}", body)
+        stored = await deps.client.put_json(BOOKS_UPDATE.path(item_id), body)
         url = deps.links.book(str(stored.get("slug", "")))
         return _result(kind, item_id, url, body, stored, [])
     if kind == "chapter":
@@ -165,14 +172,14 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
         await deps.scope.chapter(chapter_id, write=True)
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
-        found = await deps.client.list_page("/books", count=1, filters={"id": book_id})
+        found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
         if not found.data:
             raise ToolError(
                 f"Book {book_id} was not found, or the API user cannot see it, so chapter "
                 f"{chapter_id} was not moved. Nothing was written; find the book's id with "
                 "browse or search."
             )
-    stored = await deps.client.put_json(f"/chapters/{chapter_id}", body)
+    stored = await deps.client.put_json(CHAPTERS_UPDATE.path(chapter_id), body)
     url = deps.links.chapter(str(stored.get("book_slug", "")), str(stored.get("slug", "")))
     return _result("chapter", chapter_id, url, body, stored, [])
 
@@ -192,10 +199,10 @@ async def _update_shelf(
         wanted, notes = await _new_book_list(deps, shelf_id, books, add_books, remove_books)
         if wanted is not None:
             body["books"] = wanted
-        stored: Mapping[str, Any] = await deps.client.put_json(f"/shelves/{shelf_id}", body)
+        stored: Mapping[str, Any] = await deps.client.put_json(SHELVES_UPDATE.path(shelf_id), body)
         url = deps.links.shelf(str(stored.get("slug", "")))
         try:
-            reread = await deps.client.get_json(f"/shelves/{shelf_id}")
+            reread = await deps.client.get_json(SHELVES_READ.path(shelf_id))
         except BookStackError as exc:
             await deps.scope.refresh_shelf(shelf_id, None)
             notes.append(
@@ -222,7 +229,7 @@ async def _new_book_list(
         or remove_books is not None
         or (books is not None and deps.scope.active)
     ):
-        current = _book_ids(await deps.client.get_json(f"/shelves/{shelf_id}"))
+        current = _book_ids(await deps.client.get_json(SHELVES_READ.path(shelf_id)))
     wanted: list[int] | None = None
     if books is not None:
         wanted = _unique(books)

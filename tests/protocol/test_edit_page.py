@@ -20,7 +20,14 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.edit_page import edit_page
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
+from .conftest import (
+    BASE_URL,
+    FakeBookStack,
+    MakeServer,
+    RegistryCheck,
+    make_settings,
+    system_info,
+)
 
 UPDATED = "2026-10-01T10:00:00.000000Z"
 LATER = "2026-10-02T10:00:00.000000Z"
@@ -236,27 +243,28 @@ async def _parallel_edits(store: PageStore, **extra: Any) -> list[Any]:
         return store.handler(request)
 
     store.page(7, markdown="## A\nalpha: todo\n\n## B\nbeta: todo\n")
+    check = RegistryCheck(slow)
     async with BookStackClient(
-        BASE_URL, "id", "secret", transport=httpx2.MockTransport(slow)
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(check)
     ) as client:
         server = build_server(make_settings(), client, system_info(), tools=[edit_page])
         async with Client(server) as mcp:
-            return list(
-                await asyncio.gather(
-                    *(
-                        mcp.call_tool(
-                            "edit_page",
-                            {
-                                "page_id": 7,
-                                "edits": [{"old_string": f"{w}: todo", "new_string": f"{w}: done"}],
-                                **extra,
-                            },
-                            raise_on_error=False,
-                        )
-                        for w in ("alpha", "beta")
+            outs = await asyncio.gather(
+                *(
+                    mcp.call_tool(
+                        "edit_page",
+                        {
+                            "page_id": 7,
+                            "edits": [{"old_string": f"{w}: todo", "new_string": f"{w}: done"}],
+                            **extra,
+                        },
+                        raise_on_error=False,
                     )
+                    for w in ("alpha", "beta")
                 )
             )
+    check.verify()
+    return list(outs)
 
 
 async def test_parallel_edits_of_one_page_both_land() -> None:
@@ -292,6 +300,7 @@ async def test_parallel_edits_with_the_same_read_refuse_the_second() -> None:
 async def test_another_save_between_read_and_write_is_reported(
     bookstack_client: BookStackClient,
     fake_bookstack: PageStore,
+    registry_check: RegistryCheck,
     version: str,
     assumed: bool,
     certain: bool,
@@ -299,6 +308,7 @@ async def test_another_save_between_read_and_write_is_reported(
     fake_bookstack.page(7, markdown="Hello world.\n")
     fake_bookstack.other_save_before_put = "Hello world. Someone else's line.\n"
     system = system_info(version).model_copy(update={"version_assumed": assumed})
+    registry_check.features = system.features
     server = build_server(make_settings(), bookstack_client, system, tools=[edit_page])
     result = await call(server, page_id=7, edits=[{"old_string": "world", "new_string": "there"}])
     data = result.structured_content

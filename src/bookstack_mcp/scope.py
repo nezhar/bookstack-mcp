@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from bookstack_mcp.client import BookStackClient, BookStackError, BookStackNotFound
+from bookstack_mcp.client.endpoints import CHAPTERS_READ, PAGES_READ, SHELVES_READ
 from bookstack_mcp.client.http import MAX_COUNT, ParamValue
 from bookstack_mcp.config import AccessMode, ScopeEntry, Settings
 
@@ -216,7 +217,9 @@ class Scope:
         shelf_books: dict[int, frozenset[int]] = {}
         for shelf_id in self._shelves:
             try:
-                ids = _shelf_book_ids(shelf_id, await self._client.get_json(f"/shelves/{shelf_id}"))
+                ids = _shelf_book_ids(
+                    shelf_id, await self._client.get_json(SHELVES_READ.path(shelf_id))
+                )
             except BookStackError as exc:
                 _log_unreadable(shelf_id, exc)
                 statuses.append(ShelfStatus(shelf_id, None, str(exc)))
@@ -346,13 +349,13 @@ class Scope:
 
     async def page(self, page_id: int, *, write: bool = False) -> Mapping[str, Any]:
         """`GET /pages/{page_id}`, then `require` its book (`write` for a write)."""
-        page = await self._client.get_json(f"/pages/{page_id}")
+        page = await self._client.get_json(PAGES_READ.path(page_id))
         await self.require(_book_id(page), write=write, via="page")
         return page if isinstance(page, Mapping) else {}
 
     async def chapter(self, chapter_id: int, *, write: bool = False) -> Mapping[str, Any]:
         """`GET /chapters/{chapter_id}`, then `require` its book (`write` for a write)."""
-        chapter = await self._client.get_json(f"/chapters/{chapter_id}")
+        chapter = await self._client.get_json(CHAPTERS_READ.path(chapter_id))
         await self.require(_book_id(chapter), write=write, via="chapter")
         return chapter if isinstance(chapter, Mapping) else {}
 

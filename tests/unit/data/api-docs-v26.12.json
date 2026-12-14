@@ -1,0 +1,80 @@
+{
+  "pages": [
+    {"name": "pages-list", "uri": "api/pages", "method": "GET", "body_params": null},
+    {"name": "pages-create", "uri": "api/pages", "method": "POST", "body_params": {"book_id": ["required_without:chapter_id", "integer"], "chapter_id": ["required_without:book_id", "integer"], "name": ["required", "string", "max:255"], "html": ["required_without:markdown", "string"], "markdown": ["required_without:html", "string"], "tags": ["array"], "priority": ["integer"], "changelog": ["string", "min:1", "max:180"]}},
+    {"name": "pages-read", "uri": "api/pages/{id}", "method": "GET", "body_params": null},
+    {"name": "pages-update", "uri": "api/pages/{id}", "method": "PUT", "body_params": {"book_id": ["integer"], "chapter_id": ["integer"], "name": ["string", "min:1", "max:255"], "html": ["string"], "markdown": ["string"], "tags": ["array"], "priority": ["integer"], "changelog": ["string", "min:1", "max:180"]}},
+    {"name": "pages-delete", "uri": "api/pages/{id}", "method": "DELETE", "body_params": null},
+    {"name": "pages-export-html", "uri": "api/pages/{id}/export/html", "method": "GET", "body_params": null},
+    {"name": "pages-export-pdf", "uri": "api/pages/{id}/export/pdf", "method": "GET", "body_params": null},
+    {"name": "pages-export-plain-text", "uri": "api/pages/{id}/export/plaintext", "method": "GET", "body_params": null},
+    {"name": "pages-export-markdown", "uri": "api/pages/{id}/export/markdown", "method": "GET", "body_params": null},
+    {"name": "pages-export-zip", "uri": "api/pages/{id}/export/zip", "method": "GET", "body_params": null}
+  ],
+  "chapters": [
+    {"name": "chapters-list", "uri": "api/chapters", "method": "GET", "body_params": null},
+    {"name": "chapters-create", "uri": "api/chapters", "method": "POST", "body_params": {"book_id": ["required", "integer"], "name": ["required", "string", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "tags": ["array"], "priority": ["integer"], "default_template_id": ["nullable", "integer"]}},
+    {"name": "chapters-read", "uri": "api/chapters/{id}", "method": "GET", "body_params": null},
+    {"name": "chapters-update", "uri": "api/chapters/{id}", "method": "PUT", "body_params": {"book_id": ["integer"], "name": ["string", "min:1", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "tags": ["array"], "priority": ["integer"], "default_template_id": ["nullable", "integer"]}},
+    {"name": "chapters-delete", "uri": "api/chapters/{id}", "method": "DELETE", "body_params": null},
+    {"name": "chapters-export-html", "uri": "api/chapters/{id}/export/html", "method": "GET", "body_params": null},
+    {"name": "chapters-export-pdf", "uri": "api/chapters/{id}/export/pdf", "method": "GET", "body_params": null},
+    {"name": "chapters-export-plain-text", "uri": "api/chapters/{id}/export/plaintext", "method": "GET", "body_params": null},
+    {"name": "chapters-export-markdown", "uri": "api/chapters/{id}/export/markdown", "method": "GET", "body_params": null},
+    {"name": "chapters-export-zip", "uri": "api/chapters/{id}/export/zip", "method": "GET", "body_params": null}
+  ],
+  "books": [
+    {"name": "books-list", "uri": "api/books", "method": "GET", "body_params": null},
+    {"name": "books-create", "uri": "api/books", "method": "POST", "body_params": {"name": ["required", "string", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "tags": ["array"], "image": ["nullable", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"], "default_template_id": ["nullable", "integer"]}},
+    {"name": "books-read", "uri": "api/books/{id}", "method": "GET", "body_params": null},
+    {"name": "books-update", "uri": "api/books/{id}", "method": "PUT", "body_params": {"name": ["string", "min:1", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "tags": ["array"], "image": ["nullable", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"], "default_template_id": ["nullable", "integer"]}},
+    {"name": "books-delete", "uri": "api/books/{id}", "method": "DELETE", "body_params": null},
+    {"name": "books-export-html", "uri": "api/books/{id}/export/html", "method": "GET", "body_params": null},
+    {"name": "books-export-pdf", "uri": "api/books/{id}/export/pdf", "method": "GET", "body_params": null},
+    {"name": "books-export-plain-text", "uri": "api/books/{id}/export/plaintext", "method": "GET", "body_params": null},
+    {"name": "books-export-markdown", "uri": "api/books/{id}/export/markdown", "method": "GET", "body_params": null},
+    {"name": "books-export-zip", "uri": "api/books/{id}/export/zip", "method": "GET", "body_params": null}
+  ],
+  "shelves": [
+    {"name": "shelves-list", "uri": "api/shelves", "method": "GET", "body_params": null},
+    {"name": "shelves-create", "uri": "api/shelves", "method": "POST", "body_params": {"name": ["required", "string", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "books": ["array"], "tags": ["array"], "image": ["nullable", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"]}},
+    {"name": "shelves-read", "uri": "api/shelves/{id}", "method": "GET", "body_params": null},
+    {"name": "shelves-update", "uri": "api/shelves/{id}", "method": "PUT", "body_params": {"name": ["string", "min:1", "max:255"], "description": ["string", "max:1900"], "description_html": ["string", "max:2000"], "books": ["array"], "tags": ["array"], "image": ["nullable", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"]}},
+    {"name": "shelves-delete", "uri": "api/shelves/{id}", "method": "DELETE", "body_params": null}
+  ],
+  "attachments": [
+    {"name": "attachments-list", "uri": "api/attachments", "method": "GET", "body_params": null},
+    {"name": "attachments-create", "uri": "api/attachments", "method": "POST", "body_params": {"name": ["required", "string", "min:1", "max:255"], "uploaded_to": ["required", "integer", "min:1"], "file": ["required_without:link", "file", "max:50000"], "link": ["required_without:file", "string", "min:1", "max:2000", "safe_url"]}},
+    {"name": "attachments-read", "uri": "api/attachments/{id}", "method": "GET", "body_params": null},
+    {"name": "attachments-update", "uri": "api/attachments/{id}", "method": "PUT", "body_params": {"name": ["string", "min:1", "max:255"], "uploaded_to": ["integer", "min:1"], "file": ["file", "max:50000"], "link": ["string", "min:1", "max:2000", "safe_url"]}},
+    {"name": "attachments-delete", "uri": "api/attachments/{id}", "method": "DELETE", "body_params": null}
+  ],
+  "comments": [
+    {"name": "comments-list", "uri": "api/comments", "method": "GET", "body_params": null},
+    {"name": "comments-create", "uri": "api/comments", "method": "POST", "body_params": {"page_id": ["required", "integer"], "reply_to": ["nullable", "integer"], "html": ["required", "string"], "content_ref": ["string"]}},
+    {"name": "comments-read", "uri": "api/comments/{id}", "method": "GET", "body_params": null},
+    {"name": "comments-update", "uri": "api/comments/{id}", "method": "PUT", "body_params": {"html": ["string"], "archived": ["boolean"]}},
+    {"name": "comments-delete", "uri": "api/comments/{id}", "method": "DELETE", "body_params": null}
+  ],
+  "image-gallery": [
+    {"name": "image-gallery-list", "uri": "api/image-gallery", "method": "GET", "body_params": null},
+    {"name": "image-gallery-create", "uri": "api/image-gallery", "method": "POST", "body_params": {"type": ["required", "string", "in:gallery,drawio"], "uploaded_to": ["required", "integer"], "image": ["required", "file", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"], "name": ["string", "max:180"]}},
+    {"name": "image-gallery-read-data-for-url", "uri": "api/image-gallery/url/data", "method": "GET", "body_params": {"url": ["required", "string", "url"]}},
+    {"name": "image-gallery-read", "uri": "api/image-gallery/{id}", "method": "GET", "body_params": null},
+    {"name": "image-gallery-read-data", "uri": "api/image-gallery/{id}/data", "method": "GET", "body_params": null},
+    {"name": "image-gallery-update", "uri": "api/image-gallery/{id}", "method": "PUT", "body_params": {"name": ["string", "max:180"], "image": ["file", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"]}},
+    {"name": "image-gallery-delete", "uri": "api/image-gallery/{id}", "method": "DELETE", "body_params": null}
+  ],
+  "search": [
+    {"name": "search-all", "uri": "api/search", "method": "GET", "body_params": {"query": ["required"], "page": ["integer", "min:1"], "count": ["integer", "min:1", "max:100"]}},
+    {"name": "search-book", "uri": "api/search/book/{id}", "method": "GET", "body_params": {"query": ["required"], "page": ["integer", "min:1"], "count": ["integer", "min:1", "max:100"]}},
+    {"name": "search-chapter", "uri": "api/search/chapter/{id}", "method": "GET", "body_params": {"query": ["required"], "page": ["integer", "min:1"], "count": ["integer", "min:1", "max:100"]}}
+  ],
+  "system": [
+    {"name": "system-read", "uri": "api/system", "method": "GET", "body_params": null}
+  ],
+  "tags": [
+    {"name": "tags-list-names", "uri": "api/tags/names", "method": "GET", "body_params": null},
+    {"name": "tags-list-values", "uri": "api/tags/values-for-name", "method": "GET", "body_params": {"name": ["required", "string"]}}
+  ]
+}

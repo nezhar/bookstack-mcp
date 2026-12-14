@@ -10,6 +10,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import BookStackServerError, BookStackUnavailable
+from bookstack_mcp.client.endpoints import COMMENTS_CREATE, COMMENTS_UPDATE
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.anchor import Anchor, AnchorError, anchor_text, find_anchor
 from bookstack_mcp.content.comments import comment_html, comment_tree, walk
@@ -135,7 +136,7 @@ async def add_comment(
         anchored = anchor.text
 
     try:
-        created: Mapping[str, Any] = await deps.client.post_json("/comments", body)
+        created: Mapping[str, Any] = await deps.client.post_json(COMMENTS_CREATE.path(), body)
     except (BookStackServerError, BookStackUnavailable) as exc:
         # The request may have reached BookStack before the answer was lost, and a POST is
         # not repeated: say so, so that a retry does not post the comment twice.
@@ -211,7 +212,7 @@ async def _archive(
         state = "archived" if archived else "not archived"
         return result.model_copy(update={"notes": [f"The thread already was {state}."]})
     updated: Mapping[str, Any] = await deps.client.put_json(
-        f"/comments/{comment_id}", {"archived": archived}
+        COMMENTS_UPDATE.path(comment_id), {"archived": archived}
     )
     stored = bool(updated.get("archived"))
     notes = [] if stored == archived else ["BookStack did not change the thread's archived state."]

@@ -20,7 +20,7 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import BASE_URL, MakeServer, make_settings, system_info
+from .conftest import BASE_URL, MakeServer, RegistryCheck, make_settings, system_info
 from .test_edit_page import LATER, UPDATED, PageStore
 
 
@@ -349,8 +349,9 @@ async def test_parallel_renames_with_the_same_read_refuse_the_second() -> None:
         await asyncio.sleep(0.01)
         return store.handler(request)
 
+    check = RegistryCheck(slow)
     async with BookStackClient(
-        BASE_URL, "id", "secret", transport=httpx2.MockTransport(slow)
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(check)
     ) as client:
         server = build_server(make_settings(), client, system_info(), tools=[update_page])
         async with Client(server) as mcp:
@@ -368,6 +369,7 @@ async def test_parallel_renames_with_the_same_read_refuse_the_second() -> None:
     [refused] = [r for r in results if r.is_error]
     assert "changed since it was read" in refused.content[0].text
     assert len(store.puts) == 1
+    check.verify()
     assert [r.method for r in store.requests] == ["GET", "PUT", "GET", "GET"]
 
 
@@ -546,10 +548,14 @@ async def test_changelog_is_not_sent_before_26_09(
 
 @pytest.mark.parametrize("content", [{}, {"markdown": "new text"}])
 async def test_changelog_note_says_when_the_version_is_not_known_yet(
-    bookstack_client: BookStackClient, fake_bookstack: MetaPageStore, content: dict[str, str]
+    bookstack_client: BookStackClient,
+    fake_bookstack: MetaPageStore,
+    registry_check: RegistryCheck,
+    content: dict[str, str],
 ) -> None:
     # What the server runs with until BookStack tells it its version.
     assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
+    registry_check.features = assumed.features
     add_page(fake_bookstack, 7, markdown="text")
     server = build_server(make_settings(), bookstack_client, assumed, tools=[update_page])
     result = await call(server, page_id=7, name="N", changelog="Renamed", **content)

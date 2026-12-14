@@ -28,6 +28,17 @@ from mcp_types import TextContent
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import Links
+from bookstack_mcp.client.endpoints import (
+    BOOKS_LIST,
+    BOOKS_READ,
+    CHAPTERS_LIST,
+    CHAPTERS_READ,
+    EXPORTS,
+    IMAGE_GALLERY_LIST,
+    PAGES_LIST,
+    PAGES_READ,
+    Endpoint,
+)
 from bookstack_mcp.client.errors import (
     BookStackForbidden,
     BookStackNotFound,
@@ -227,7 +238,7 @@ async def _download(
     deps: Deps, kind: ExportKind, item_id: int, format: ExportFormat, url: str
 ) -> str | bytes:
     """The export from BookStack: bytes for a PDF, text otherwise, within the size limits."""
-    path = f"/{kind}s/{item_id}/export/{format}"
+    path = EXPORTS[kind, format].path(item_id)
     timeout = max(deps.settings.timeout_seconds, EXPORT_TIMEOUT_S)
     limit = deps.settings.max_binary_bytes if format == "pdf" else MAX_TEXT_BYTES
     try:
@@ -265,7 +276,7 @@ async def _read_item(deps: Deps, kind: ExportKind, item_id: int) -> _Item:
         url = links.chapter(_text(chapter, "book_slug"), slug)
         return _Item(_text(chapter, "name"), slug, Links.prefer(chapter, url))
     await deps.scope.require(item_id)
-    book = await deps.client.get_json(f"/books/{item_id}")
+    book = await deps.client.get_json(BOOKS_READ.path(item_id))
     slug = _text(book, "slug")
     return _Item(_text(book, "name"), slug, Links.prefer(book, links.book(slug)))
 
@@ -305,7 +316,7 @@ def _too_many(advice: str) -> ToolError:
 class _Listing:
     """A list request for items the scope check read, and when each of them was last updated."""
 
-    path: str
+    kind: ExportKind
     filters: Mapping[str, int]
     updated: Mapping[object, object]
 
@@ -320,7 +331,7 @@ async def _check_scope(
     # Every page the token can see in the chapter or book. Pages in a chapter the token cannot
     # see count too: BookStack shows them at the book's top level. Drafts the API user owns
     # count as well.
-    pages, listing = await _read_listed(deps, "/pages", filters, _too_many(advice))
+    pages, listing = await _read_listed(deps, "page", filters, _too_many(advice))
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
     # The thread gets a copy of the context, and with it the request id of the log lines.
     await asyncio.to_thread(_check_pages, pages, advice)
@@ -331,7 +342,7 @@ async def _check_scope(
 
 
 async def _read_listed(
-    deps: Deps, path: str, filters: Mapping[str, int], too_many: ToolError
+    deps: Deps, kind: ExportKind, filters: Mapping[str, int], too_many: ToolError
 ) -> tuple[list[Mapping[str, Any]], _Listing]:
     """Every item a list request finds, read in full, and how to list them again afterwards.
 
@@ -342,21 +353,29 @@ async def _read_listed(
     little ahead of the one BookStack stamps `updated_at` with, so an item last updated up to
     two seconds before that time is refused too, and so is an answer without the header.
     """
-    listed = await deps.client.list_page(path, count=SCOPE_CHECK_MAX_READS + 1, filters=filters)
+    listed = await deps.client.list_page(
+        _LISTS[kind].path(), count=SCOPE_CHECK_MAX_READS + 1, filters=filters
+    )
     if listed.total > len(listed.data) or len(listed.data) > SCOPE_CHECK_MAX_READS:
         raise too_many
     if listed.date is None:
         raise ToolError(
             "Export refused: BookStack's answer had no Date header, so this server cannot tell "
-            f"whether one of the {_ITEM_NAMES[path]}s it shows changed a moment ago. Try again "
+            f"whether one of the {kind}s it shows changed a moment ago. Try again "
             "in a few seconds; if this keeps happening, make sure the web server in front of "
             "BookStack sends a Date header."
         )
     recent = _second(listed.date) - CLOCK_SKEW
     items: list[Mapping[str, Any]] = []
     for row in listed.data:
+        row_id = row.get("id")
+        if not isinstance(row_id, int) or isinstance(row_id, bool):
+            raise ToolError(
+                f"Export refused: BookStack listed a {kind} without an id, so this server "
+                "cannot read it to check what the export contains."
+            )
         try:
-            item = await deps.client.get_json(f"{path}/{row.get('id')}")
+            item = await deps.client.get_json(_READS[kind].path(row_id))
         except BookStackNotFound:  # deleted since the list was read
             continue
         if isinstance(item, Mapping):
@@ -365,21 +384,30 @@ async def _read_listed(
         updated = _timestamp(item.get("updated_at"))
         if updated is None:
             raise ToolError(
-                f"Export refused: BookStack did not say when {_ITEM_NAMES[path]} "
+                f"Export refused: BookStack did not say when {kind} "
                 f"{item.get('id')} last changed, so this server cannot tell whether it changes "
                 "while BookStack makes the export."
             )
         if _second(updated) >= recent:
             raise ToolError(
-                f"Export refused: {_ITEM_NAMES[path]} {item.get('id')} changed a moment ago, "
+                f"Export refused: {kind} {item.get('id')} changed a moment ago, "
                 "within two seconds of this server reading it, so a further change in that "
                 "second would not show; BookStack's change times count whole seconds. Try "
                 "again in a few seconds."
             )
-    return items, _listing(path, filters, items)
+    return items, _listing(kind, filters, items)
 
 
-_ITEM_NAMES = {"/pages": "page", "/chapters": "chapter", "/books": "book"}
+_LISTS: Mapping[ExportKind, Endpoint] = {
+    "page": PAGES_LIST,
+    "chapter": CHAPTERS_LIST,
+    "book": BOOKS_LIST,
+}
+_READS: Mapping[ExportKind, Endpoint] = {
+    "page": PAGES_READ,
+    "chapter": CHAPTERS_READ,
+    "book": BOOKS_READ,
+}
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -396,8 +424,10 @@ def _second(moment: datetime) -> datetime:
     return moment.replace(microsecond=0)
 
 
-def _listing(path: str, filters: Mapping[str, int], items: list[Mapping[str, Any]]) -> _Listing:
-    return _Listing(path, filters, {item.get("id"): item.get("updated_at") for item in items})
+def _listing(
+    kind: ExportKind, filters: Mapping[str, int], items: list[Mapping[str, Any]]
+) -> _Listing:
+    return _Listing(kind, filters, {item.get("id"): item.get("updated_at") for item in items})
 
 
 async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]) -> None:
@@ -408,7 +438,7 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
     """
     for listing in checked:
         listed = await deps.client.list_page(
-            listing.path, count=SCOPE_CHECK_MAX_READS + 1, filters=listing.filters
+            _LISTS[listing.kind].path(), count=SCOPE_CHECK_MAX_READS + 1, filters=listing.filters
         )
         now = {row.get("id"): row.get("updated_at") for row in listed.data}
         complete = listed.total <= len(listed.data)
@@ -456,15 +486,14 @@ async def _check_images(
     chapters. Returns how to list those chapters and that book again afterwards.
     """
     sources = [(f"page {page.get('id')}", page.get("raw_html")) for page in pages]
-    described: list[tuple[str, Mapping[str, int]]] = []
+    described: list[tuple[ExportKind, Mapping[str, int]]] = []
     if kind == "chapter":
-        described = [("/chapters", {"id": item_id})]
+        described = [("chapter", {"id": item_id})]
     elif kind == "book":
-        described = [("/books", {"id": item_id}), ("/chapters", {"book_id": item_id})]
+        described = [("book", {"id": item_id}), ("chapter", {"book_id": item_id})]
     checked: list[_Listing] = []
-    for path, filters in described:
-        items, listing = await _read_listed(deps, path, filters, _too_many(IMAGE_ADVICE))
-        name = _ITEM_NAMES[path]
+    for name, filters in described:
+        items, listing = await _read_listed(deps, name, filters, _too_many(IMAGE_ADVICE))
         sources += [(f"{name} {item.get('id')}", item.get("description_html")) for item in items]
         checked.append(listing)
 
@@ -508,7 +537,9 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object]) -> bool:
     must be stored at exactly `path`, and every one must belong to a page in the scope. An image
     the token cannot see, or no gallery image at all (a cover or a profile picture), fails.
     """
-    listed = await deps.client.list_page("/image-gallery", count=100, filters={"path": path})
+    listed = await deps.client.list_page(
+        IMAGE_GALLERY_LIST.path(), count=100, filters={"path": path}
+    )
     rows = listed.data
     if listed.total > len(rows) or not any(row.get("path") == path for row in rows):
         return False
@@ -519,7 +550,7 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object]) -> bool:
         if not isinstance(owner, int) or owner < 1:
             return False
         try:
-            page = await deps.client.get_json(f"/pages/{owner}")
+            page = await deps.client.get_json(PAGES_READ.path(owner))
         except BookStackNotFound:
             return False
         if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):

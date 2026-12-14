@@ -22,6 +22,12 @@ from fastmcp.tools import ToolResult
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import BookStackError, BookStackNotFound, BookStackResponseTooLarge
+from bookstack_mcp.client.endpoints import (
+    ATTACHMENTS_CREATE,
+    ATTACHMENTS_LIST,
+    ATTACHMENTS_READ,
+    PAGES_READ,
+)
 from bookstack_mcp.client.http import MAX_COUNT
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.scope import not_found
@@ -99,13 +105,13 @@ async def list_attachments(
     empty = AttachmentList(page_id=page_id, attachments=[], total=0)
     if deps.scope.active:
         try:
-            page = await deps.client.get_json(f"/pages/{page_id}")
+            page = await deps.client.get_json(PAGES_READ.path(page_id))
         except BookStackNotFound:
             return empty  # what BookStack lists for a page that does not exist
         if not await deps.scope.can_read(_field(page, "book_id")):
             return empty
     result = await deps.client.list_page(
-        "/attachments", count=MAX_COUNT, sort="order", filters={"uploaded_to": page_id}
+        ATTACHMENTS_LIST.path(), count=MAX_COUNT, sort="order", filters={"uploaded_to": page_id}
     )
     rows = [
         AttachmentRow(
@@ -184,7 +190,7 @@ async def read_attachment(
         await _require_page(deps, row)
     try:
         raw = await deps.client.get_bytes(
-            f"/attachments/{attachment_id}", _response_limit(max_bytes)
+            ATTACHMENTS_READ.path(attachment_id), _response_limit(max_bytes)
         )
     except BookStackResponseTooLarge:
         row = row or await _list_row(deps, attachment_id)
@@ -254,7 +260,9 @@ def _decode_content(content: Any) -> bytes:
 
 async def _list_row(deps: Deps, attachment_id: int) -> Mapping[str, Any]:
     """The attachment's details without its content, from the attachment list."""
-    found = await deps.client.list_page("/attachments", count=1, filters={"id": attachment_id})
+    found = await deps.client.list_page(
+        ATTACHMENTS_LIST.path(), count=1, filters={"id": attachment_id}
+    )
     if not found.data:
         raise not_found("attachment")
     return found.data[0]
@@ -262,8 +270,11 @@ async def _list_row(deps: Deps, attachment_id: int) -> Mapping[str, Any]:
 
 async def _require_page(deps: Deps, attachment: Mapping[str, Any]) -> None:
     """Pass when the scope may read the attachment's page; else it looks missing."""
+    page_id = _field(attachment, "uploaded_to")
+    if page_id is None:
+        raise not_found("attachment")
     try:
-        page = await deps.client.get_json(f"/pages/{_field(attachment, 'uploaded_to')}")
+        page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("attachment") from None
     await deps.scope.require(_field(page, "book_id"), via="attachment")
@@ -390,11 +401,11 @@ async def add_attachment(
     await deps.scope.page(page_id, write=True)
     if upload is None:
         body = {"name": name, "uploaded_to": page_id, "link": link}
-        created = await deps.client.post_json("/attachments", body)
+        created = await deps.client.post_json(ATTACHMENTS_CREATE.path(), body)
     else:
         upload_name, data = upload
         created = await deps.client.post_multipart(
-            "/attachments",
+            ATTACHMENTS_CREATE.path(),
             {"name": name, "uploaded_to": page_id},
             {"file": (upload_name, data, mime_type(PurePosixPath(upload_name).suffix[1:]))},
         )

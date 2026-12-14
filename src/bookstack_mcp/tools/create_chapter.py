@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import CHAPTERS_CREATE
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body, template_note
@@ -66,7 +67,7 @@ async def create_chapter(
     if default_template_id is not None:
         body["default_template_id"] = default_template_id
 
-    chapter = await deps.client.post_json("/chapters", body)
+    chapter = await deps.client.post_json(CHAPTERS_CREATE.path(), body)
 
     return CreatedChapter(
         chapter_id=chapter["id"],

@@ -11,6 +11,13 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import Links, ListPage
+from bookstack_mcp.client.endpoints import (
+    BOOKS_LIST,
+    BOOKS_READ,
+    CHAPTERS_READ,
+    SHELVES_LIST,
+    SHELVES_READ,
+)
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -170,17 +177,17 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
         # BookStack cannot filter a list by a set of ids: read the lists and keep the scope.
         readable = await deps.scope.readable_books()
         (shelves, shelf_notes), (books, book_notes) = await _both(
-            _scoped_list(deps, "/shelves", deps.scope.shelf_ids, offset, count, filters),
-            _scoped_list(deps, "/books", readable, offset, count, filters),
+            _scoped_list(deps, SHELVES_LIST.path(), deps.scope.shelf_ids, offset, count, filters),
+            _scoped_list(deps, BOOKS_LIST.path(), readable, offset, count, filters),
         )
         notes = shelf_notes + book_notes
     else:
         shelves, books = await _both(
             deps.client.list_page(
-                "/shelves", count=count, offset=offset, sort="name", filters=filters
+                SHELVES_LIST.path(), count=count, offset=offset, sort="name", filters=filters
             ),
             deps.client.list_page(
-                "/books", count=count, offset=offset, sort="name", filters=filters
+                BOOKS_LIST.path(), count=count, offset=offset, sort="name", filters=filters
             ),
         )
     links = deps.links
@@ -213,7 +220,7 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
 
 async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
     deps.scope.require_shelf(shelf_id)
-    shelf = await deps.client.get_json(f"/shelves/{shelf_id}")
+    shelf = await deps.client.get_json(SHELVES_READ.path(shelf_id))
     links = deps.links
     rows = _dicts(shelf.get("books"))
     if deps.scope.active:
@@ -233,7 +240,7 @@ async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
 async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
     """The book level of `browse`: the book's tags, chapters and pages, after the scope check."""
     await deps.scope.require(book_id)
-    book = await deps.client.get_json(f"/books/{book_id}")
+    book = await deps.client.get_json(BOOKS_READ.path(book_id))
     slug = str(book.get("slug", ""))
     contents = [
         node
@@ -257,7 +264,7 @@ async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
 
 
 async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
-    chapter = await deps.client.get_json(f"/chapters/{chapter_id}")
+    chapter = await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
     await deps.scope.require(chapter.get("book_id"), via="chapter")
     links = deps.links
     pages = [

@@ -15,6 +15,7 @@ All code lives under `src/bookstack_mcp/`:
 - `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read or write.
 - `logs.py` writes JSON logs to stderr.
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
+  `client/endpoints.py` lists every endpoint the server calls and the fields it sends.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
 - `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), tells whether stored page content may hold a page include (`includes.py`), and finds the stored images HTML refers to (`images.py`).
@@ -29,7 +30,8 @@ Tests:
 - `tests/unit/` for pure logic.
 - `tests/protocol/` drives the server through the FastMCP in-memory client.
 - `tests/integration/` runs against a real BookStack in Docker.
-  `tests/integration/conftest.py` starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875), provisions admin and viewer API tokens, and provides the fixtures `bookstack`, `admin_client`, `viewer_client`, `sandbox_book` and `tinker`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
+  The `bookstack` fixture starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875) and provisions admin and viewer API tokens. `bookstack` and `admin_client` are in `tests/conftest.py`, shared with `tests/contract/`; `viewer_client`, `sandbox_book`, `tinker` and the helpers are in `tests/integration/conftest.py`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
+- `tests/contract/` checks `client/endpoints.py` against the API docs of a real BookStack (`GET /api/docs.json`), on the same fixture.
 
 ## Commands
 
@@ -40,12 +42,13 @@ uv run ruff format .                            # format
 uv run mypy                                     # type-check (strict)
 uv run pytest tests/unit tests/protocol         # fast tests
 RUN_INTEGRATION=1 uv run pytest tests/integration  # needs Docker; the fixture starts BookStack
+RUN_INTEGRATION=1 uv run pytest tests/contract     # the endpoint registry against BookStack's API docs
 uv run bookstack-mcp                            # run the server over stdio
 uv run bookstack-mcp check                      # test the configuration against BookStack
 uv run python scripts/gen_tool_docs.py          # regenerate docs/tools.md
 ```
 
-CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance.
+CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance. The nightly workflow runs the contract and integration tests against every BookStack version in its matrix, and opens an issue when Docker Hub has a newer BookStack release.
 
 ## Conventions
 
@@ -69,6 +72,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import PAGES_UPDATE
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
@@ -86,7 +90,7 @@ async def rename_page(
     deps: Deps = CurrentDeps(),
 ) -> PageSummary:
     """Rename a page. The docstring is the tool description the model sees."""
-    page = await deps.client.put_json(f"/pages/{page_id}", {"name": name})
+    page = await deps.client.put_json(PAGES_UPDATE.path(page_id), {"name": name})
     return PageSummary(id=page["id"], name=page["name"], url=deps.links.page(page["id"]))
 ```
 
@@ -114,6 +118,11 @@ async def rename_page(
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
   hides the parameter from the schema. Never use module globals for these.
+- Endpoints: build request paths from `client/endpoints.py` (`PAGES_READ.path(page_id)`).
+  A new endpoint, or a new field sent to one, goes there first, with the `Features` flag
+  a version needs for it: the protocol tests fail a request the registry does not list for
+  the BookStack version under test, and the contract test checks the registry against
+  BookStack's API docs.
 - Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
   them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
   it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
@@ -165,7 +174,9 @@ async def rename_page(
 
 Protocol tests use `tests/protocol/conftest.py`: `make_server(tools=[...], **settings)` builds
 a server with only the given tools around a real `BookStackClient` whose transport is the
-`fake_bookstack` fixture; `json_logs` captures the JSON log lines.
+`fake_bookstack` fixture, through `registry_check`: it fails the test when a request is
+missing from `client/endpoints.py` (wrap the handler of a transport a test builds itself in
+`RegistryCheck` too); `json_logs` captures the JSON log lines.
 
 ```python
 from fastmcp import Client

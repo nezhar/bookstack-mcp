@@ -26,6 +26,7 @@ import httpx2
 from pydantic import BaseModel, ConfigDict
 
 from bookstack_mcp import __version__
+from bookstack_mcp.client.endpoints import SYSTEM_READ
 from bookstack_mcp.client.errors import (
     API_ACCESS_MESSAGE,
     BookStackError,
@@ -514,7 +515,7 @@ class BookStackClient:
         both, whatever language BookStack's message is in; its English message says which.
         """
         try:
-            body = await self.get_json("/system")
+            body = await self.get_json(SYSTEM_READ.path())
         except BookStackForbidden as exc:
             if exc.code is None or API_ACCESS_MESSAGE in exc.message:
                 raise  # not BookStack's own answer (a proxy's), or one that says which

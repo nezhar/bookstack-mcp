@@ -9,6 +9,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import ListPage
+from bookstack_mcp.client.endpoints import PAGES_LIST
 from bookstack_mcp.client.http import ParamValue
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
@@ -107,7 +108,7 @@ async def recent_changes(
         result = ListPage([], 0)  # what BookStack lists for a book that does not exist
     else:
         result = await deps.client.list_page(
-            "/pages", count=count, offset=offset, sort="-updated_at", filters=filters
+            PAGES_LIST.path(), count=count, offset=offset, sort="-updated_at", filters=filters
         )
     pages = [
         ChangedPage(
@@ -140,7 +141,7 @@ async def _scoped_pages(
     if not readable:
         return ListPage([], 0), []
     found = await deps.scope.scan_list(
-        "/pages",
+        PAGES_LIST.path(),
         keep=lambda row: row.get("book_id") in readable,
         sort="-updated_at",
         filters=filters,

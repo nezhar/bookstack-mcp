@@ -22,6 +22,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client import SystemInfo
+from bookstack_mcp.client.endpoints import PAGES_READ, PAGES_UPDATE
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.editing import diff
 from bookstack_mcp.editing.errors import PageStale
@@ -164,7 +165,7 @@ async def write_page(
     `compute` and the guards propagate for `tool_call` to map.
     """
     async with deps.page_locks(page_id):
-        page = await deps.client.get_json(f"/pages/{page_id}")
+        page = await deps.client.get_json(PAGES_READ.path(page_id))
         await deps.scope.require(page.get("book_id"), write=True, via="page")
         try:
             check_stale(str(page.get("updated_at")), expected_updated_at)
@@ -214,10 +215,10 @@ async def write_page(
             body["changelog"] = changelog
         elif changelog_given:
             notes.append(changelog_not_sent_note(deps.system))
-        await deps.client.put_json(f"/pages/{page_id}", body)
+        await deps.client.put_json(PAGES_UPDATE.path(page_id), body)
 
         try:
-            stored_page = await deps.client.get_json(f"/pages/{page_id}")
+            stored_page = await deps.client.get_json(PAGES_READ.path(page_id))
         except BookStackError as exc:
             notes.append(reread_failed_note(exc))
             return result.model_copy(

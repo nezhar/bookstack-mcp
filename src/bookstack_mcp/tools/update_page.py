@@ -10,6 +10,7 @@ from typing import Annotated, Any
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from bookstack_mcp.client.endpoints import PAGES_READ, PAGES_UPDATE
 from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.editing.errors import PageStale
@@ -261,7 +262,7 @@ async def update_page(
     async with deps.page_locks(page_id):
         page: Mapping[str, Any] | None = None
         if expected_updated_at is not None or dry_run or deps.scope.active:
-            page = await deps.client.get_json(f"/pages/{page_id}")
+            page = await deps.client.get_json(PAGES_READ.path(page_id))
             await deps.scope.require(page.get("book_id"), write=True, via="page")
             try:
                 check_stale(str(page.get("updated_at")), expected_updated_at)
@@ -282,9 +283,9 @@ async def update_page(
             body["changelog"] = changelog
         elif changelog_given:
             notes.append(changelog_not_sent_note(deps.system))
-        await deps.client.put_json(f"/pages/{page_id}", body)
+        await deps.client.put_json(PAGES_UPDATE.path(page_id), body)
         try:
-            stored = await deps.client.get_json(f"/pages/{page_id}")
+            stored = await deps.client.get_json(PAGES_READ.path(page_id))
         except BookStackError as exc:
             notes.append(reread_failed_note(exc))
             # The name sent, else the one read before the write; unknown without either.

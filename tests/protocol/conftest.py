@@ -19,6 +19,8 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
+import urllib.parse
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,16 +29,19 @@ import httpx2
 import pytest
 from fastmcp import FastMCP
 
-from bookstack_mcp.client import BookStackClient, SystemInfo
+from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
+from bookstack_mcp.client.version import Features
 from bookstack_mcp.config import Settings
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import ToolSpec
 
 BASE_URL = "https://docs.example.com"
+VERSION = "v26.09.2"
+"""The BookStack version protocol tests run against unless they name another."""
 
 
-def system_info(version: str = "v26.09.2") -> SystemInfo:
+def system_info(version: str = VERSION) -> SystemInfo:
     return SystemInfo(version=version, instance_id="test", app_name="BookStack", base_url=BASE_URL)
 
 
@@ -44,6 +49,84 @@ def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {"url": BASE_URL, "token_id": "id", "token_secret": "secret"}
     values.update(overrides)
     return Settings(**values, _env_file=None)
+
+
+LIST_PARAMS = frozenset({"count", "offset", "sort"})
+"""Query parameters of every list endpoint, which BookStack's API docs do not list as fields."""
+
+
+def form_fields(request: httpx2.Request) -> dict[str, str] | None:
+    """The fields of a form body (multipart or URL-encoded), with the values of text fields;
+    `None` for any other body."""
+    content_type = request.headers.get("content-type", "")
+    body = request.read()
+    if content_type.startswith("application/x-www-form-urlencoded"):
+        pairs = urllib.parse.parse_qsl(body.decode(), keep_blank_values=True)
+        return dict(pairs)
+    if content_type.startswith("multipart/form-data"):
+        text = body.decode("utf-8", "replace")
+        names = re.findall(r'form-data; name="([^"]+)"', text)
+        values = dict(re.findall(r'form-data; name="([^"]+)"\r\n\r\n([^\r]*)\r\n', text))
+        return {name: values.get(name, "") for name in names}
+    return None
+
+
+def unregistered(request: httpx2.Request, features: Features | None = None) -> list[str]:
+    """What a request sends that `bookstack_mcp.client.endpoints` does not list for a BookStack
+    version with `features` (by default that of `VERSION`): its endpoint, or fields of its
+    query or its JSON or form body.
+
+    Like Laravel, a form `POST` with `_method` goes to the endpoint of that method; list
+    parameters count as fields except on list endpoints.
+    """
+    features = features or Features.from_version(VERSION)
+    form = form_fields(request)
+    method = request.method
+    if form is not None and method == "POST" and "_method" in form:
+        method = form.pop("_method").upper()
+    endpoint = endpoints.find(method, request.url.path)
+    if endpoint is None:
+        return [f"{method} {request.url.path}"]
+    if not endpoint.available(features):
+        return [f"{endpoint}: not on this BookStack version (needs {endpoint.needs})"]
+    sent = {
+        name
+        for name in request.url.params
+        if not (endpoint.listing and (name in LIST_PARAMS or name.startswith("filter[")))
+    }
+    if form is not None:
+        sent |= set(form)
+    elif request.headers.get("content-type", "").startswith("application/json"):
+        body = request.read()
+        payload = json.loads(body) if body else None
+        sent |= set(payload) if isinstance(payload, dict) else set()
+    return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields_on(features))]
+
+
+class RegistryCheck:
+    """A fake BookStack's handler for `httpx2.MockTransport` that first notes what each request
+    sends outside `bookstack_mcp.client.endpoints`; `verify()` fails the test if anything.
+
+    Every request a tool sends must be in the registry the contract test checks against
+    BookStack's API docs. `bookstack_client` checks every protocol test this way; wrap the
+    handler of a transport built in a test the same way.
+    """
+
+    def __init__(self, handler: Callable[[httpx2.Request], Any], version: str = VERSION) -> None:
+        self.handler = handler
+        self.features = Features.from_version(version)
+        """What the BookStack version under test has; `make_server` sets it from `version`."""
+        self.outside: list[str] = []
+
+    def __call__(self, request: httpx2.Request) -> Any:
+        self.outside += unregistered(request, self.features)
+        return self.handler(request)
+
+    def verify(self) -> None:
+        assert not self.outside, (
+            "requests outside bookstack_mcp.client.endpoints; register them there: "
+            f"{sorted(set(self.outside))}"
+        )
 
 
 @dataclass
@@ -76,27 +159,36 @@ def fake_bookstack() -> FakeBookStack:
 
 
 @pytest.fixture
-async def bookstack_client(fake_bookstack: FakeBookStack) -> AsyncIterator[BookStackClient]:
+def registry_check(fake_bookstack: FakeBookStack) -> RegistryCheck:
+    return RegistryCheck(fake_bookstack.handler)
+
+
+@pytest.fixture
+async def bookstack_client(registry_check: RegistryCheck) -> AsyncIterator[BookStackClient]:
+    """The client on `fake_bookstack` (or a module's own fake), through `registry_check`."""
     client = BookStackClient(
-        BASE_URL, "id", "secret", transport=httpx2.MockTransport(fake_bookstack.handler)
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(registry_check)
     )
     yield client
     await client.aclose()
+    registry_check.verify()
 
 
 MakeServer = Callable[..., FastMCP[Any]]
 
 
 @pytest.fixture
-def make_server(bookstack_client: BookStackClient) -> MakeServer:
+def make_server(bookstack_client: BookStackClient, registry_check: RegistryCheck) -> MakeServer:
     """`make_server(tools=[...], version="v26.05.5", read_only=True, ...)`.
 
-    Keyword arguments other than `tools` and `version` are settings fields.
+    Keyword arguments other than `tools` and `version` are settings fields. `version` also
+    sets what `registry_check` allows.
     """
 
     def factory(
-        *, tools: Sequence[ToolSpec], version: str = "v26.09.2", **settings: Any
+        *, tools: Sequence[ToolSpec], version: str = VERSION, **settings: Any
     ) -> FastMCP[Any]:
+        registry_check.features = Features.from_version(version)
         return build_server(
             make_settings(**settings), bookstack_client, system_info(version), tools=tools
         )
