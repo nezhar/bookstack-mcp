@@ -21,16 +21,17 @@ be read, or a page export's own page is not in the list.
 Lists cannot show a page that is outside the item, or hidden from the API user, both times they
 are read, yet inside and visible while BookStack renders the export: a page moved into the item
 and out again, or one whose permissions someone hides from the API user's roles and shows again
-(BookStack changes no listed field for that). Such a page goes unchecked, and an include in it
-is rendered. An HTML export of a chapter or book shows each page it renders under a heading with
-the page's id (`<h1 id="page-<id>">`, and `chapter-<id>` for a book's chapters, in
-`exports/parts/page-item` and `chapter-item`, the same in BookStack 26.05 to 26.12), so one
-showing a page or chapter the check did not read is thrown away. Plain-text and PDF exports of a
-chapter or book, and a book's markdown export, show no ids, so for those the race stays open. It
-takes someone who, within the seconds BookStack spends on the export, moves a page into the
-item and out again (rights to move it between the item's book and another one), or hides a page
-in the item from the API user's roles and shows it again (rights to manage its permissions); the
-page must hold an include tag, and the included page only needs to be visible to the API user.
+(BookStack changes no listed field for that). Such a page goes unchecked: the export shows its
+content, and renders an include in it. An HTML export of a chapter or book shows each page it
+renders under a heading with the page's id (`<h1 id="page-<id>">`, and `chapter-<id>` for a
+book's chapters, in `exports/parts/page-item` and `chapter-item`, the same in BookStack 26.05 to
+26.12), so one showing a page or chapter the check did not read is thrown away. Plain-text and
+PDF exports of a chapter or book, and a book's markdown export, show no ids, so for those the
+race stays open. It takes someone who, within the seconds BookStack spends on the export, moves
+a page into the item and out again (rights to move it between the item's book and another one),
+or hides a page in the item from the API user's roles and shows it again (rights to manage its
+permissions). A page moved in from a book outside the scope shows its own content; any other
+such page shows only what an include tag in it brings in, from any page visible to the API user.
 
 A text export longer than one chunk is kept (`Deps.exports`) for the calls that read the rest
 (`offset` above 0), so they neither download it again nor repeat the check. Such a call uses it
