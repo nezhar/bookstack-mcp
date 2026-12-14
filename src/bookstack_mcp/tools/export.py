@@ -42,9 +42,10 @@ kept, unless the check read them already. Under a scope the pages are always lis
 export (by the check, or for a chapter's markdown, which is not checked, by `export` itself), so
 a page that left the item while BookStack made the export changes the list the next call
 compares. The kept text passed the check when it was made; the item is read and checked against
-the scope on every call, and a page moved out of the item changes the list, so a kept export
-shows nothing that has since left the scope. Otherwise the call makes and checks a new export,
-and says so in a note.
+the scope on every call, a page moved out of the item changes the list, and each page outside
+the item that an image in a kept HTML export belongs to is read again and must still be in the
+scope, so a kept export shows nothing that has since left the scope. Otherwise the call makes
+and checks a new export, and says so in a note.
 """
 
 from __future__ import annotations
@@ -217,9 +218,10 @@ async def export(
     fresh = exported is None
     checked: list[_Listing] = []
     listed_before: list[_Listing] = []
+    owners: set[int] = set()
     if exported is None:
         if deps.scope.active and (format != "markdown" or kind == "book"):
-            checked = await _check_scope(deps, kind, id, format)
+            checked = await _check_scope(deps, kind, id, format, owners)
         elif deps.scope.active and kind == "chapter" and format == "markdown":
             # Not checked, so listed here, for `_keep`: a page that leaves the chapter, and
             # maybe the scope, while BookStack makes the export must not be shown from a
@@ -250,7 +252,7 @@ async def export(
                 f"offset={window.next_offset}."
             )
             before = [*checked, *listed_before]
-            if fresh and not await _keep(deps, key, kind, id, item, before, exported):
+            if fresh and not await _keep(deps, key, kind, id, item, before, owners, exported):
                 notes.append(_not_kept_note(kind))
         text_result = result(
             size_bytes=None,
@@ -379,6 +381,9 @@ STATE_MAX_REQUESTS = 10
 class _Kept:
     """A text export kept for the calls that read its later chunks, and the state it shows."""
 
+    owners: frozenset[int]
+    """Pages outside the item whose images an HTML export embeds; they were in the scope when
+    the check read them, and must still be when a later chunk is read."""
     text: bytes
     """The export, UTF-8 encoded, and kept only up to `MAX_TEXT_BYTES` that way: BookStack's
     answer is at most that long, but decoded from another charset, or with a replacement
@@ -405,6 +410,7 @@ async def _keep(
     item_id: int,
     item: _Item,
     before: list[_Listing],
+    owners: set[int],
     text: str,
 ) -> bool:
     """Keep `text`, a fresh export longer than one chunk, for the calls that read the rest.
@@ -426,7 +432,7 @@ async def _keep(
         if listed.rows is None:
             return False
         rows |= listed.rows
-    deps.exports.put(key, _Kept(encoded, (item.updated, frozenset(rows))))
+    deps.exports.put(key, _Kept(frozenset(owners), encoded, (item.updated, frozenset(rows))))
     return True
 
 
@@ -452,10 +458,30 @@ async def _kept(
         rows |= listed.rows
     else:
         if kept.state == (item.updated, frozenset(rows)):
-            return kept.text.decode()
+            if await _owners_in_scope(deps, kept.owners):
+                return kept.text.decode()
+            deps.exports.drop(key)
+            notes.append(
+                "A page an image in this export belongs to has left BOOKSTACK_MCP_SCOPE since "
+                "the export earlier chunks came from, so this chunk comes from a new export, "
+                "checked again; read again from offset=0 for chunks of one export."
+            )
+            return None
     deps.exports.drop(key)
     notes.append(_changed_note(kind))
     return None
+
+
+async def _owners_in_scope(deps: Deps, owners: frozenset[int]) -> bool:
+    """Whether every page in `owners` is still one the API user can see inside the scope."""
+    for owner in sorted(owners):
+        try:
+            page = await deps.client.get_json(PAGES_READ.path(owner))
+        except BookStackNotFound:
+            return False
+        if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
+            return False
+    return True
 
 
 async def _list_contents(deps: Deps, kind: ExportKind, filters: Mapping[str, int]) -> _Listing:
@@ -527,10 +553,11 @@ class _Listing:
 
 
 async def _check_scope(
-    deps: Deps, kind: ExportKind, item_id: int, format: ExportFormat
+    deps: Deps, kind: ExportKind, item_id: int, format: ExportFormat, owners: set[int]
 ) -> list[_Listing]:
     """Refuse an export when BookStack could render a page include in it, or embed an image of
-    a page outside the scope. Returns how to list what the check read, to compare afterwards."""
+    a page outside the scope. Returns how to list what the check read, to compare afterwards,
+    and adds to `owners` the pages outside the item whose images an HTML or PDF export shows."""
     advice = BOOK_MARKDOWN_ADVICE if kind == "book" and format == "markdown" else SCOPE_ADVICE
     filters = {"id": item_id} if kind == "page" else {f"{kind}_id": item_id}
     # Every page the token can see in the chapter or book. Pages in a chapter the token cannot
@@ -547,7 +574,7 @@ async def _check_scope(
     await asyncio.to_thread(_check_pages, pages, advice)
     checked = [listing]
     if format in ("html", "pdf"):
-        checked += await _check_images(deps, kind, item_id, pages)
+        checked += await _check_images(deps, kind, item_id, pages, owners)
     return checked
 
 
@@ -739,7 +766,7 @@ def _check_page(page: Mapping[str, Any], advice: str) -> None:
 
 
 async def _check_images(
-    deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]]
+    deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]], owners: set[int]
 ) -> list[_Listing]:
     """Refuse an HTML or PDF export that would embed an image of a page outside the scope.
 
@@ -768,7 +795,7 @@ async def _check_images(
         )
     covered = {page.get("id") for page in pages}
     for path, where in paths.items():
-        if not await _image_in_scope(deps, path, covered):
+        if not await _image_in_scope(deps, path, covered, owners):
             raise _image_refused(where)
     return checked
 
@@ -791,12 +818,13 @@ def _images_shown(sources: list[tuple[str, object]]) -> dict[str, str]:
     return paths
 
 
-async def _image_in_scope(deps: Deps, path: str, covered: set[object]) -> bool:
+async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: set[int]) -> bool:
     """Whether the image stored at `path` belongs to a page inside the scope.
 
     The gallery list filters `path` regardless of letter case, so one of the images it returns
     must be stored at exactly `path`, and every one must belong to a page in the scope. An image
     the token cannot see, or no gallery image at all (a cover or a profile picture), fails.
+    Owners outside `covered`, the exported pages, are added to `owners`.
     """
     listed = await deps.client.list_page(
         IMAGE_GALLERY_LIST.path(), count=100, filters={"path": path}
@@ -816,6 +844,7 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object]) -> bool:
             return False
         if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
             return False
+        owners.add(owner)
     return True
 
 

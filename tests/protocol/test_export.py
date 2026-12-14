@@ -1121,6 +1121,35 @@ async def test_image_of_another_page_inside_the_scope_is_allowed(
     assert "/api/pages/2" in [r.url.path for r in library.requests]
 
 
+def owner_moved(fake: FileFakeBookStack) -> None:
+    change_page(fake, 2, book_id=9)  # keeping its change time
+
+
+def owner_deleted(fake: FileFakeBookStack) -> None:
+    fake.add("GET", "/api/pages/2", {"error": {"message": "Page not found."}}, 404)
+
+
+@pytest.mark.parametrize("leave", [owner_moved, owner_deleted], ids=["moved", "deleted"])
+async def test_a_later_chunk_showing_an_image_of_a_page_that_left_the_scope_fails(
+    make_server: MakeServer, library: FileFakeBookStack, leave: Callable[[FileFakeBookStack], None]
+) -> None:
+    # The image belongs to page 2, in the book but not in the chapter, so nothing the chapter's
+    # state holds changes when page 2 leaves the scope.
+    library.add("GET", "/api/pages/20", page(20, chapter_id=5, raw_html=SHOWS_PHOTO))
+    library.add("GET", "/api/pages/2", page(2))
+    library.add_image(PHOTO, uploaded_to=2)
+    two_exports(library, "/chapters/5/export/html")
+    server = make_server(tools=[export], scope=SCOPE, **FILES)
+    first, second = await chunks(server, 0, 10, kind="chapter", id=5, format="html")
+    assert (first["content"], second["content"]) == (FIRST[:10], FIRST[10:20])
+    leave(library)
+
+    message = await error(server, kind="chapter", id=5, format="html", offset=20, max_chars=10)
+
+    assert message.startswith("Export refused: page 20 shows an image from BookStack's storage")
+    assert exports(library) == ["/api/chapters/5/export/html"]
+
+
 @pytest.mark.parametrize("fmt", ["html", "pdf"])
 @pytest.mark.parametrize(
     "images",
