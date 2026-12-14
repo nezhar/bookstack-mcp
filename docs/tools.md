@@ -475,6 +475,8 @@ SET: to add one tag, read the page's tags first and send the full list. book_id 
 the page to that book's top level, chapter_id into that chapter. Pass updated_at
 from your read as expected_updated_at so a page changed in the meantime is refused.
 The result lists what changed and whether the re-read page holds it (verified).
+Repeating a call leaves the page the same but may add a revision; a retry with
+expected_updated_at after a lost answer is refused as stale if the first call landed.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
