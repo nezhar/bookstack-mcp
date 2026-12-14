@@ -493,7 +493,7 @@ def _scan_markdown(
             columns = _table_columns(rest)
             if columns and columns == _table_cells(para.lines[-1]):
                 table_pipe = any("|" in header for header in para.lines)
-                table, para = column, None
+                table, table_quotes, para = column, 0, None
                 continue
             if kind is None:
                 para.lines.append(rest.strip(" \t"))

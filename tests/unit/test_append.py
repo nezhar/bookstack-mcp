@@ -464,6 +464,12 @@ ITEM_TABLE_END = "- a\n  | x | y |\n  |---|---|"
     [
         # A row in the table's container goes on with it in every version.
         (TABLE, "| 3 | 4 |", ("pipe", "contained", "no_block")),
+        # Also after a table in a block quote, a table out of any quote takes rows without markers.
+        (
+            "> a | b\n> --- | ---\n\na | b\n--- | ---\nx | y",
+            "| 3 | 4 |",
+            ("pipe", "contained", "no_block"),
+        ),
         # Out of the table's list item or block quote, only before BookStack 26.09.3 (lazily).
         (ITEM_TABLE, "| 3 | 4 |", ("pipe",)),
         ("> | a | b |\n> |---|---|", "| 3 | 4 |", ("pipe",)),

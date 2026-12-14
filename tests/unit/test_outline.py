@@ -515,6 +515,9 @@ _TABLE_LINES = [
         ["Intro", "Setup"],
     ),
     ("> > x | y\n  > q | r\n>   --- | ---\n<span> | x\n  ===\n", [], [], []),
+    # A table out of any block quote takes its rows without quote markers, also after a
+    # table in a block quote.
+    ("# T\n\n> a | b\n> --- | ---\n\na | b\n--- | ---\nx | y\n---\n", ["T"], ["T"], ["T"]),
 ]
 
 
