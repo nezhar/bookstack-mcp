@@ -147,7 +147,7 @@ async def test_scope_refusal_says_when_the_version_was_assumed(
     assert result.is_error
     text = result.content[0].text
     assert "runs v26.05.0" not in text
-    assert "could not tell BookStack's version at startup" in text
+    assert "BookStack has not reported its version" in text
     assert "assumes v26.05.0" in text
     assert fake_bookstack.requests == []
 

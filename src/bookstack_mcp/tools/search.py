@@ -152,8 +152,8 @@ async def search(
         version = f"this instance runs {deps.system.version}"
         if deps.system.version_assumed:
             version = (
-                "the server could not tell BookStack's version at startup and assumes "
-                f"{deps.system.version} until BookStack tells it"
+                "BookStack has not reported its version, so the server assumes "
+                f"{deps.system.version}"
             )
         raise ToolError(
             f"Searching inside a book or chapter needs BookStack 26.09 or later; {version}. "

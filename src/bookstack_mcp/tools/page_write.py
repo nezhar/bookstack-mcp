@@ -111,13 +111,14 @@ def reread_failed_note(exc: BookStackError) -> str:
 def changelog_not_sent_note(system: SystemInfo) -> str:
     """The note for a changelog given to a BookStack that does not take one, or that may.
 
-    While the version is only assumed, the instance may well be 26.09 or later: say that
-    the version is not known yet rather than name the assumed one.
+    While the version is only assumed (BookStack did not answer, or answered without a
+    version number), the instance may well be 26.09 or later: say that BookStack has not
+    reported its version rather than name the assumed one.
     """
     if system.version_assumed:
         return (
-            "changelog not sent: BookStack's version is not known yet (it did not tell it at "
-            "startup), and only 26.09 or later accepts one."
+            "changelog not sent: BookStack has not reported its version, and only 26.09 or "
+            "later accepts one."
         )
     return (
         f"changelog not sent: BookStack {system.version} does not accept it (needs 26.09 or later)."

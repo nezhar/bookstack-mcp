@@ -317,7 +317,7 @@ async def test_changelog_is_not_sent_before_26_09(
 async def test_changelog_note_says_when_the_version_is_not_known_yet(
     bookstack_client: BookStackClient, fake_bookstack: PageStore, registry_check: RegistryCheck
 ) -> None:
-    # What the server runs with until BookStack tells it its version.
+    # What the server runs with while BookStack has not reported its version.
     assumed = system_info("v26.05.0").model_copy(update={"version_assumed": True})
     registry_check.features = assumed.features
     fake_bookstack.page(7, markdown="text")
@@ -326,8 +326,8 @@ async def test_changelog_note_says_when_the_version_is_not_known_yet(
     assert fake_bookstack.puts == [{"markdown": "text\n\nmore"}]
     [note] = result.structured_content["notes"]
     assert note == (
-        "changelog not sent: BookStack's version is not known yet (it did not tell it at "
-        "startup), and only 26.09 or later accepts one."
+        "changelog not sent: BookStack has not reported its version, and only 26.09 or "
+        "later accepts one."
     )
 
 

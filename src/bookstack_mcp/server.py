@@ -19,7 +19,8 @@ When BookStack did not tell its version at startup, the server runs with the old
 one and, given `late_system`, asks again in the background without holding up the handshake.
 An answer replaces the assumed version in `Deps` and in the `VersionGate` (calls already
 running keep the version they started with), and clients that made the handshake get
-`notifications/tools/list_changed` when that changes their tools.
+`notifications/tools/list_changed` when that changes their tools. An answer without a version
+number keeps the assumed version, with links on the base URL BookStack reported.
 """
 
 from __future__ import annotations

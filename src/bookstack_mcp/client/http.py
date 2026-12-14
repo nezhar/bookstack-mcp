@@ -120,8 +120,9 @@ class SystemInfo(BaseModel):
     app_logo: str | None = None
     base_url: str
     version_assumed: bool = False
-    """True when BookStack's version could not be told at startup and ``version`` is the
-    oldest supported one, assumed in its place."""
+    """True when BookStack has not reported its version (it did not answer, or answered
+    without a version number) and ``version`` is the oldest supported one, assumed in its
+    place."""
 
     @property
     def version_tuple(self) -> Version:
