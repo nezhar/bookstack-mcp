@@ -15,7 +15,7 @@ import re
 import struct
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -430,6 +430,31 @@ async def test_text_that_joins_into_an_include_is_refused(
     # No tag in any page names the outside page, yet BookStack includes it: the section's
     # text joins the "{{@" and "}}" around its tag once the block include splits the paragraph.
     assert SECRET in rendered(admin_client, host["id"])
+
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        message = await error(mcp, kind="page", id=host["id"], format="html")
+    assert message.startswith(f"Export refused: page {host['id']} may contain a page include")
+    assert SECRET not in message
+
+
+async def test_markup_libxml2_drops_in_a_page_saved_elsewhere_is_refused(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    books: Books,
+    tinker: Callable[[str], str],
+) -> None:
+    # As libxml2 2.9 saves it: one comment. libxml2 2.13 ends the comment at "<!--->" and
+    # drops the "</", which no name follows, so the text after it reads "{{@<id>}}".
+    stored = f"<p>Intro</p><p><!--->{{</{{@{books.outside_page}}}}}--></p>"
+    host = create(admin_client, "/pages", book_id=books.inside, name="Moved", html="<p>x</p>")
+    output = tinker(
+        'echo "rows=" . \\Illuminate\\Support\\Facades\\DB::table("entity_page_data")'
+        f'->where("page_id", {host["id"]})->update(["html" => \'{stored}\']) . PHP_EOL;'
+        'echo "libxml=" . LIBXML_DOTTED_VERSION . PHP_EOL;'
+    )
+    assert "rows=1" in output, output
+    if "libxml=2.13." in output:  # the libxml2 of the linuxserver images
+        assert SECRET in rendered(admin_client, host["id"])
 
     async with _mcp(bookstack, scope=books.scope) as mcp:
         message = await error(mcp, kind="page", id=host["id"], format="html")

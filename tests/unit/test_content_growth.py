@@ -37,6 +37,8 @@ MAX_SIZE = 1_000_000  # characters
         (may_hold_include_tag, ">{<"),
         (may_hold_include_tag, "{{<"),
         (may_hold_include_tag, "&#"),
+        (may_hold_include, "</"),
+        (may_hold_include_tag, "<</?"),
     ],
 )
 def test_time_grows_with_the_content(check: Callable[[str], object], unit: str) -> None:
@@ -46,3 +48,11 @@ def test_time_grows_with_the_content(check: Callable[[str], object], unit: str) 
         size=1000 // len(unit),
         max_size=MAX_SIZE // len(unit),
     )
+
+
+@pytest.mark.parametrize("check", [may_hold_include, may_hold_include_tag])
+def test_markup_that_vanishes_in_nested_runs_takes_linear_time(
+    check: Callable[[str], object],
+) -> None:
+    # Removing each `</` brings the next together: `<<<///` reads as nothing.
+    assert_linear(lambda count: "<" * count + "/" * count, check, size=500, max_size=MAX_SIZE // 2)

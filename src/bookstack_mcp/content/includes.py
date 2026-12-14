@@ -12,9 +12,12 @@ dropped, stray markup such as `</span>` or `</3>` left out of the text it splits
 So `may_hold_include` does not look for tags at all. Every tag starts with `{{`, and its two braces
 only meet in the text libxml2 builds when nothing but markup, dropped characters and references
 that decode to nothing lies between them; libxml2 also drops malformed references such as `&#;`,
-`&#x;` or a bare `&#`. A page may hold an include when its content, as stored or with character
-references decoded (invalid ones removed, dropped characters removed), and each of those again
-with every reference-like `&...;` removed, valid or not, has
+`&#x;` or a bare `&#`, and up to 2.13 it drops `</` and `<?` on the spot when no name follows
+them, without waiting for a `>` (`{</{@5}}` reads `{{@5}}`). A page may hold an include when its
+content, as stored or with character references decoded (invalid ones removed, dropped
+characters removed), each of those again with every reference-like `&...;` removed, valid or
+not, and each of all those again with every `</` and `<?` removed (and those that removing them
+brings together, until none is left), has
 
 - `{{`, or
 - a `{` right before markup (`{<`) and, anywhere after it, a `{` right after markup (`>{`), or
@@ -67,6 +70,7 @@ def may_hold_include_tag(content: str) -> bool:
 def _may_hold(content: str, may_form: Callable[[str], bool]) -> bool:
     texts = readings(content)
     texts |= {_REFERENCE_LIKE.sub("", text) for text in texts}
+    texts |= {_without_vanishing_markup(text) for text in texts}
     if _has_meta_tag(content) and any("charset" in text.lower() for text in texts):
         return True
     return any(may_form(text) for text in texts)
@@ -101,6 +105,29 @@ def _tag_may_form(text: str) -> bool:
         return True
     second = text.find(">{<", split + 2)  # ...and markup before the @ too
     return second >= 0 and text.find(">@", second + 3) >= 0
+
+
+def _without_vanishing_markup(text: str) -> str:
+    """`text` without every `</` and `<?`, which libxml2 up to 2.13 drops when no name follows
+    them, and without those that removing them brings together: `<</?/` reads as nothing."""
+    if "</" not in text and "<?" not in text:
+        return text
+    return _MARKUP_RUN.sub(_reduce_run, text)
+
+
+# Runs of the characters `</` and `<?` are made of: only within one can removing a pair bring
+# another together.
+_MARKUP_RUN = re.compile(r"[</?]{2,}")
+
+
+def _reduce_run(run: re.Match[str]) -> str:
+    kept: list[str] = []
+    for character in run.group():
+        if character != "<" and kept and kept[-1] == "<":
+            kept.pop()
+        else:
+            kept.append(character)
+    return "".join(kept)
 
 
 def readings(content: str) -> set[str]:

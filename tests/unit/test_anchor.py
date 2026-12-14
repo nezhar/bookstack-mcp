@@ -552,6 +552,11 @@ def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() 
         ('<p id="bkmrk-a">Own text</p><p>{{&#0;@90}}</p>', None),
         ('<p id="bkmrk-a">Own text</p><p>{\x01{@90}}</p>', None),
         ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{&#xD800;{@90}}"),
+        # libxml2 up to 2.13 drops `</` and `<?` when no name follows them; 2.9 saves the
+        # comment as written, and 2.13 ends it at `<!--->`, so the tag is read there.
+        ('<p id="bkmrk-a">Own text</p><p>{{</@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p><!--->{{</@90}}--></p>', None),
+        ('<p id="bkmrk-a">Own text</p><p><!--->{<?{@90}}--></p>', None),
     ],
 )
 def test_include_tags_are_found_in_the_whole_stored_source(

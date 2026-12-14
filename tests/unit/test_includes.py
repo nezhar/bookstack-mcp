@@ -1,7 +1,9 @@
 """may_hold_include: a page that BookStack could resolve an include in is never passed.
 
 Each case marked "BookStack resolves" was rendered with BookStack's own include parser
-(PageIncludeParser at v26.05.5 and v26.09.2 on libxml2), and an include was resolved.
+(PageIncludeParser at v26.05.5 and v26.09.2 on libxml2), and an include was resolved. Those
+marked libxml2 2.9 and 2.13 were read as BookStack reads a page (`HtmlDocument`, then
+`PageIncludeParser`'s query and pattern) with PHP's DOM on libxml2 2.9.14 and 2.13.9.
 """
 
 from __future__ import annotations
@@ -63,6 +65,24 @@ RESOLVED = [
     '<p>x</p><svg><meta charset="utf-7"/></svg><p>+AHsAew-@5}}</p>',
     '<meta http-equiv="Content-Type" content="charset=utf-7"><p>+AHsAew-@5}}</p>',
     '<meta http-equiv="content-type" content="text/html; chars\x01et=utf-7"><p>+AHsAew-@5}}</p>',
+    # libxml2 2.9 and 2.13 drop `</` and `<?` on the spot when no name follows them.
+    "<p>{</{@5}}</p>",
+    "<p>{<?{@5}}</p>",
+    "<p>{{</@5}}</p>",
+    "<p>{{<?@5}}</p>",
+    "<p>{</{</@5}}</p>",
+    "<p>{</</{@5}}</p>",
+    "<p>{<?</{@5}}</p>",
+    "<p>{</&#;{@5}}</p>",
+    "<p>{&#;</{@5}}</p>",
+    "<p>{\x01</{@5}}</p>",
+    "<p>&#123;</&#123;@5}}</p>",
+    # Saved as written by libxml2 2.9, which reads one comment; 2.13 ends the comment at
+    # `<!--->` or `<!-->` and resolves the include after it.
+    "<p><!--->{</{@5}}--></p>",
+    "<p><!--->{{</@5}}--></p>",
+    "<p><!--->{<?{@5}}--></p>",
+    "<p><!-->{</{@5}}--></p>",
 ]
 
 
