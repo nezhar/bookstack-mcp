@@ -450,7 +450,8 @@ def _scan_markdown(
         # A row of an open table, after the quote markers of the block quotes holding it.
         marks, row, contained = 0, rest, False
         if table is not None:
-            if table_quotes:
+            # Out of the table's list item, a quote marker starts a new block quote.
+            if table_quotes and indent >= table:
                 marks, row = _quotes(rest, table_quotes)
             contained = indent >= table and marks == table_quotes
         # An open table takes a lone tag lazily only where it would take any lazy line.

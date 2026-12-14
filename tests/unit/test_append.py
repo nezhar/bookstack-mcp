@@ -467,6 +467,9 @@ ITEM_TABLE_END = "- a\n  | x | y |\n  |---|---|"
         # Out of the table's list item or block quote, only before BookStack 26.09.3 (lazily).
         (ITEM_TABLE, "| 3 | 4 |", ("pipe",)),
         ("> | a | b |\n> |---|---|", "| 3 | 4 |", ("pipe",)),
+        # A quote marker out of the table's list item starts a new block quote, which ends
+        # the table: the row goes on with the quote's paragraph, in no version.
+        ("- > x | y\n  > --- | ---\n> q | r", "| 5 | 6 |", ()),
         # Indented by four, a row is indented code from 26.12, with or without a blank line.
         (TABLE, "    | 3 | 4 |", ("pipe", "contained")),
         # From 26.12 an item with a pipe ends the table and goes on with the list.

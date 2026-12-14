@@ -619,6 +619,7 @@ def test_outline_of_a_line_of_many_list_markers_is_built_in_linear_time(line: st
         "> x | y\n> --- | ---\n" + "> a | b\n{q}\n" * 4,  # rows with many markers
         "- {q}x | y\n  {q}--- | ---\n  {q}a | b\n  <br>\n",  # quotes in a list item
         "{q}x | y\n" + "> a | b\n" * 4 + "> --- | ---\n<br>\n",  # lazy quoted lines
+        "- {q}x | y\n  {q}--- | ---\n{q}a | b\n| 5 | 6 |\n",  # quotes out of the item
     ],
 )
 @pytest.mark.parametrize("tables", ["pipe", "contained", "no_block"])
