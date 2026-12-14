@@ -31,6 +31,7 @@ from bookstack_mcp.client.endpoints import (
     check_docs,
 )
 from bookstack_mcp.client.version import Features, parse_version
+from bookstack_mcp.tools import FEATURE_NAMES
 
 DATA = Path(__file__).with_name("data")
 
@@ -218,9 +219,22 @@ def test_find_gives_the_endpoint_of_a_request(
 
 def test_every_endpoint_is_registered_once_with_known_features() -> None:
     assert len({(e.method, e.uri) for e in ENDPOINTS}) == len(ENDPOINTS)
-    flags = {f.name for f in dataclasses.fields(Features)}
     for endpoint in ENDPOINTS:
-        assert endpoint.needs is None or endpoint.needs in flags
-        assert set(endpoint.field_needs.values()) <= flags
+        assert endpoint.needs is None or endpoint.needs in FEATURE_NAMES
+        assert set(endpoint.field_needs.values()) <= FEATURE_NAMES
         assert set(endpoint.field_needs) <= endpoint.fields
         assert not endpoint.listing or endpoint.method == "GET"
+
+
+@pytest.mark.parametrize(
+    "gates",
+    [
+        {"needs": "markdown"},
+        {"field_needs": {"name": "markdown"}},
+        {"needs": "no_such_feature"},
+    ],
+)
+def test_the_registry_takes_only_yes_or_no_features(gates: dict[str, Any]) -> None:
+    # `Features.markdown` holds the version's markdown rules: it is no feature an endpoint needs.
+    with pytest.raises(ValueError, match="are not yes-or-no Features fields"):
+        endpoints._add("GET", "api/not-registered", ("name",), **gates)

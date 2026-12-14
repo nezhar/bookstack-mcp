@@ -13,18 +13,18 @@ BookStack for. Two checks keep the list honest:
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, get_type_hints
 
 from bookstack_mcp.client.version import Features
 
 Method = Literal["GET", "POST", "PUT", "DELETE"]
 
 _PLACEHOLDER = re.compile(r"\{\w+\}")
-_FEATURES = frozenset(f.name for f in dataclasses.fields(Features))
+_FEATURES = frozenset(name for name, hint in get_type_hints(Features).items() if hint is bool)
+"""What `needs` and `field_needs` may name: the yes-or-no fields of `Features`."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -96,7 +96,9 @@ def _add(
         raise ValueError(f"{endpoint}: only GET endpoints list")
     flags = set(endpoint.field_needs.values()) | ({needs} if needs is not None else set())
     if not flags <= _FEATURES:
-        raise ValueError(f"{endpoint}: {sorted(flags - _FEATURES)} are not Features fields")
+        raise ValueError(
+            f"{endpoint}: {sorted(flags - _FEATURES)} are not yes-or-no Features fields"
+        )
     if not endpoint.field_needs.keys() <= endpoint.fields:
         raise ValueError(f"{endpoint}: field_needs names fields it does not send")
     if any((e.method, e.uri) == (method, uri) for e in _registered):
