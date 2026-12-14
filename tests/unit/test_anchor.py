@@ -548,7 +548,10 @@ def test_elements_holding_or_after_the_first_include_do_not_count_as_above_it() 
         ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{{@90}}"),
         # BookStack may read an include in these: in UTF-7, "+AHsAewBA-" is "{{@"
         ('<meta charset="utf-7"><p id="bkmrk-a">Own text</p><p>+AHsAewBA-90+AH0AfQ-</p>', None),
-        ('<p id="bkmrk-a">Own text</p><p>Hello {{ name }}</p>', None),
+        # libxml2 drops what lies between the braces and the @
+        ('<p id="bkmrk-a">Own text</p><p>{{&#0;@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p><p>{\x01{@90}}</p>', None),
+        ('<p id="bkmrk-a">Own text</p>', "Own text\n\n{&#xD800;{@90}}"),
     ],
 )
 def test_include_tags_are_found_in_the_whole_stored_source(
@@ -562,6 +565,28 @@ def test_include_tags_are_found_in_the_whole_stored_source(
         assert text.limit == text.content_start
         with pytest.raises(AnchorError, match="only the title of this page can be quoted"):
             find_anchor(text, "Own text")
+
+
+@pytest.mark.parametrize(
+    ("raw_html", "markdown"),
+    [
+        ('<p id="bkmrk-a">Hello {{ name }}</p>', None),
+        ('<p id="bkmrk-a">Hello {{name}} and {<b>x</b>{</p>', None),
+        ('<pre><code>{{ "@" }}</code></pre><p id="bkmrk-a">Hello</p>', None),
+        ('<p id="bkmrk-a">Hello</p>', "Hello {{ name }}"),
+    ],
+)
+def test_braces_no_include_tag_can_start_with_do_not_count(
+    raw_html: str, markdown: str | None
+) -> None:
+    # Every include tag starts with {{@: without an @ after the braces, BookStack resolves
+    # nothing, and the page view's text is used under a scope as well.
+    html = '<p id="bkmrk-a">Hello shown</p>'
+    page = anchor_text(
+        {"name": "P", "raw_html": raw_html, "markdown": markdown, "html": html}, scoped=True
+    )
+    assert page.limit is None
+    assert find_anchor(page, "Hello shown").element_id == "bkmrk-a"
 
 
 # -- under a scope, a page with includes: its stored source only -------------------------

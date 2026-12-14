@@ -23,14 +23,22 @@ with every reference-like `&...;` removed, valid or not, has
 
 This refuses some pages that hold no include, such as one showing `{{` in a code sample, and
 cannot pass a page in which BookStack resolves one.
+
+`may_hold_include_tag` is narrower in one point: the braces count only where an `@` may follow
+them, as it does in every tag. Its `@` meets the second brace under the same conditions as the
+two braces meet, so in the same readings there is `{{@`, or `{{` and `@` with markup between
+them (`{{<` and, anywhere after it, `>@`), or the braces with markup between them and then
+either `{@` or markup and `@`. Templating text such as `{{ name }}` passes it; `{{@` anywhere,
+in text, an attribute or a comment, does not, and neither does the `<meta>` rule's charset.
 """
 
 from __future__ import annotations
 
 import html
 import re
+from collections.abc import Callable
 
-__all__ = ["may_hold_include", "readings"]
+__all__ = ["may_hold_include", "may_hold_include_tag", "readings"]
 
 # Numeric character references, with or without the closing semicolon, as libxml2 reads them;
 # without digits (`&#;`, `&#x`) libxml2 drops the reference.
@@ -46,11 +54,22 @@ _DROPPED = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 def may_hold_include(content: str) -> bool:
     """True when BookStack could find a page include tag in `content`, a page's stored HTML or
     markdown."""
+    return _may_hold(content, _braces_may_meet)
+
+
+def may_hold_include_tag(content: str) -> bool:
+    """True when BookStack could find a page include tag in `content`, judged by where `{{@`
+    may form rather than `{{` (see the module's description): narrower than `may_hold_include`,
+    and as sure never to pass a page in which BookStack resolves an include."""
+    return _may_hold(content, _tag_may_form)
+
+
+def _may_hold(content: str, may_form: Callable[[str], bool]) -> bool:
     texts = readings(content)
     texts |= {_REFERENCE_LIKE.sub("", text) for text in texts}
     if _has_meta_tag(content) and any("charset" in text.lower() for text in texts):
         return True
-    return any(_braces_may_meet(text) for text in texts)
+    return any(may_form(text) for text in texts)
 
 
 def _has_meta_tag(content: str) -> bool:
@@ -64,6 +83,24 @@ def _braces_may_meet(text: str) -> bool:
         return True
     before_markup = text.find("{<")
     return before_markup >= 0 and text.find(">{", before_markup + 1) >= 0
+
+
+def _tag_may_form(text: str) -> bool:
+    """Whether `{`, `{` and `@` follow each other in `text`, each next to the one before it or
+    with markup (`<` up to a later `>`) between them. Each step takes the earliest place the
+    next can start from, so a few searches cover every way."""
+    if "{{@" in text:
+        return True
+    braces = text.find("{{<")  # markup between the braces and the @
+    if braces >= 0 and text.find(">@", braces + 3) >= 0:
+        return True
+    split = text.find("{<")  # markup between the braces...
+    if split < 0:
+        return False
+    if text.find(">{@", split + 2) >= 0:  # ...and the @ right after the second
+        return True
+    second = text.find(">{<", split + 2)  # ...and markup before the @ too
+    return second >= 0 and text.find(">@", second + 3) >= 0
 
 
 def readings(content: str) -> set[str]:

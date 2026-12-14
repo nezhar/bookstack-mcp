@@ -453,6 +453,25 @@ async def test_under_a_scope_anchors_above_an_include_resolve_in_the_page_view(
         assert (resolve(view, ref).status, resolve(view, ref).quote) == ("resolved", quote)
 
 
+async def test_template_braces_do_not_limit_quotes_under_a_scope(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    scoped_books: tuple[int, int, int, int],
+) -> None:
+    read_book, write_book, _, _ = scoped_books
+    scope = f"book:{read_book}=read,book:{write_book}=write"
+    html = '<p id="bkmrk-greet">Hello {{ name }}, welcome aboard.</p><p id="bkmrk-end">Bye.</p>'
+    host = create_page(admin_client, write_book, html=html)
+    async with mcp_client(bookstack, scope=scope) as mcp:
+        added = await call(mcp, "add_comment", page_id=host, text="x", quote="welcome aboard")
+        listed = await call(mcp, "list_comments", page_id=host)
+
+    assert added["quote"] == "welcome aboard"
+    assert read_comment(admin_client, added["id"])["content_ref"].startswith("bkmrk-greet:")
+    [comment] = listed["comments"]
+    assert (comment["quote"], comment["quote_status"]) == ("welcome aboard", "resolved")
+
+
 @pytest.mark.parametrize("holder", ["em", "section"])
 async def test_under_a_scope_a_paragraph_holding_an_include_tells_nothing_about_it(
     bookstack: BookStackInstance,

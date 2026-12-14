@@ -34,7 +34,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal
 
-from bookstack_mcp.content.includes import may_hold_include
+from bookstack_mcp.content.includes import may_hold_include_tag
 
 __all__ = [
     "JS_WHITESPACE",
@@ -658,16 +658,17 @@ def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
 
 def _has_include_tag(raw_html: str, markdown: object) -> bool:
     """Whether the stored source may hold an include: `{{@` anywhere, entities decoded and NULs
-    dropped, or what `may_hold_include` cannot rule out, such as `{{` or a `<meta>` naming a
-    charset (libxml2 2.9 reads the rest of the page in that charset when BookStack renders it,
-    where `+AHsAewBA-` is `{{@` in UTF-7, while 2.13 saves such a page as written).
+    dropped, or what `may_hold_include_tag` cannot rule out, such as `{{` and `@` with markup
+    between them, or a `<meta>` naming a charset (libxml2 2.9 reads the rest of the page in that
+    charset when BookStack renders it, where `+AHsAewBA-` is `{{@` in UTF-7, while 2.13 saves
+    such a page as written). Braces without an `@` after them, as in `{{ name }}`, do not count.
 
     Wider than what BookStack resolves (it looks in text nodes only), so it errs towards
     treating a page as one with includes.
     """
     sources = [raw_html, markdown] if isinstance(markdown, str) else [raw_html]
     return any(
-        INCLUDE_MARK in unescape(source).replace("\0", "") or may_hold_include(source)
+        INCLUDE_MARK in unescape(source).replace("\0", "") or may_hold_include_tag(source)
         for source in sources
     )
 
@@ -734,9 +735,9 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
                 raise AnchorError(
                     "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted: "
                     "its stored source may include another page where this server cannot tell, "
-                    "as it shows {{ (an include tag reads {{@...}}) outside the page's text or "
-                    "in another form, or has a <meta> naming a charset, in which BookStack may "
-                    "read one. Quote the title, or leave out quote."
+                    "as it shows {{@ (how an include tag starts) outside the page's text or in "
+                    "another form, or has a <meta> naming a charset, in which BookStack may read "
+                    "one. Quote the title, or leave out quote."
                 )
             raise AnchorError(
                 "The quote is not above the page's first page include ({{@...}}). With "

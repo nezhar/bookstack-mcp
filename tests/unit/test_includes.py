@@ -6,9 +6,11 @@ Each case marked "BookStack resolves" was rendered with BookStack's own include 
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
-from bookstack_mcp.content.includes import may_hold_include
+from bookstack_mcp.content.includes import may_hold_include, may_hold_include_tag
 
 # BookStack resolves an include in each of these.
 RESOLVED = [
@@ -64,9 +66,12 @@ RESOLVED = [
 ]
 
 
+@pytest.mark.parametrize("check", [may_hold_include, may_hold_include_tag])
 @pytest.mark.parametrize("content", RESOLVED)
-def test_content_bookstack_resolves_an_include_in_is_flagged(content: str) -> None:
-    assert may_hold_include(content)
+def test_content_bookstack_resolves_an_include_in_is_flagged(
+    content: str, check: Callable[[str], bool]
+) -> None:
+    assert check(content)
 
 
 @pytest.mark.parametrize(
@@ -111,3 +116,44 @@ def test_braces_that_could_meet_and_charsets_are_flagged(content: str) -> None:
 )
 def test_content_without_an_include_passes(content: str) -> None:
     assert not may_hold_include(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<p>{{@5}}</p>",
+        "<!-- {{@5}} -->",
+        '<p title="{{@5}}">x</p>',
+        "<p>{{<b></b>@5}}</p>",
+        "<p>{<i>x</i>{@5}}</p>",
+        "<p>{<i>x</i>{<b>y</b>@5}}</p>",
+        "<p>{{&#64;5}}</p>",
+        "<p>&lbrace;&lbrace;&commat;5}}</p>",
+        "<p>{&foo;{\x01@5}}</p>",
+        '<meta charset="utf-7"><p>+AHsAewBA-5+AH0AfQ-</p>',
+        '<meta name="x"><p>Charset: UTF-8</p>',
+    ],
+)
+def test_a_tag_that_could_form_is_flagged(content: str) -> None:
+    """Flagged though BookStack might not resolve some of them: the rule errs on the safe side,
+    as `may_hold_include` does, for every way `{{@` may form."""
+    assert may_hold_include_tag(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<p>{{ variable }} in a template</p>",
+        "<pre><code>{{</code></pre>",
+        "&lbrace;&lbrace;",
+        "<p>{<b>x</b>{</p>",
+        "<p>{<!-- note -->{</p>",
+        "<p>{{ name }} and @mention</p>",
+        "<p>{{ @5}}</p>",
+        "<p>@5}} and {{</p>",
+        "<p>{{x}}<b>@5</b></p>",
+    ],
+)
+def test_braces_no_tag_can_start_with_pass_the_tag_check(content: str) -> None:
+    assert may_hold_include(content)
+    assert not may_hold_include_tag(content)

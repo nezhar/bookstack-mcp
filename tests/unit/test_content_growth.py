@@ -12,7 +12,7 @@ from collections.abc import Callable
 import pytest
 
 from bookstack_mcp.content.images import find_images
-from bookstack_mcp.content.includes import may_hold_include
+from bookstack_mcp.content.includes import may_hold_include, may_hold_include_tag
 
 from .growth import assert_linear
 
@@ -33,6 +33,10 @@ MAX_SIZE = 1_000_000  # characters
         (may_hold_include, "&#"),
         (may_hold_include, "&a"),
         (may_hold_include, "<meta"),
+        (may_hold_include_tag, "{<"),
+        (may_hold_include_tag, ">{<"),
+        (may_hold_include_tag, "{{<"),
+        (may_hold_include_tag, "&#"),
     ],
 )
 def test_time_grows_with_the_content(check: Callable[[str], object], unit: str) -> None:
