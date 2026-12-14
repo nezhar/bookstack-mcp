@@ -6,8 +6,9 @@ import httpx2
 import pytest
 
 from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.client.version import Features
 
-from .conftest import BASE_URL, RegistryCheck, unregistered
+from .conftest import BASE_URL, MakeServer, RegistryCheck, unregistered
 
 
 class OwnFake:
@@ -79,4 +80,31 @@ async def test_requests_to_a_module_s_own_fake_are_checked(
         registry_check.verify()
     assert "GET /api/pages/1/export/zip" in str(failed.value)
     assert "PUT api/pages/{id}: field 'markdwn'" in str(failed.value)
+    registry_check.outside.clear()
+
+
+def test_an_endpoint_the_version_lacks_is_reported() -> None:
+    request = _request("GET", "/api/search/book/1", params={"query": "x"})
+    assert unregistered(request) == []
+    assert unregistered(request, Features.from_version("v26.05.5")) == [
+        "GET api/search/book/{id}: not on this BookStack version (needs scoped_search)"
+    ]
+
+
+def test_a_field_the_version_lacks_is_reported() -> None:
+    request = _request("PUT", "/api/pages/1", json={"markdown": "x", "changelog": "c"})
+    assert unregistered(request) == []
+    assert unregistered(request, Features.from_version("v26.05.5")) == [
+        "PUT api/pages/{id}: field 'changelog'"
+    ]
+
+
+async def test_the_server_s_version_sets_what_the_check_allows(
+    make_server: MakeServer, bookstack_client: BookStackClient, registry_check: RegistryCheck
+) -> None:
+    make_server(tools=[], version="v26.05.5")
+    await bookstack_client.get_json("/search/book/1", {"query": "x"})
+    assert registry_check.outside == [
+        "GET api/search/book/{id}: not on this BookStack version (needs scoped_search)"
+    ]
     registry_check.outside.clear()

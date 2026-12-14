@@ -29,15 +29,18 @@ import pytest
 from fastmcp import FastMCP
 
 from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
+from bookstack_mcp.client.version import Features
 from bookstack_mcp.config import Settings
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import ToolSpec
 
 BASE_URL = "https://docs.example.com"
+VERSION = "v26.09.2"
+"""The BookStack version protocol tests run against unless they name another."""
 
 
-def system_info(version: str = "v26.09.2") -> SystemInfo:
+def system_info(version: str = VERSION) -> SystemInfo:
     return SystemInfo(version=version, instance_id="test", app_name="BookStack", base_url=BASE_URL)
 
 
@@ -51,12 +54,16 @@ LIST_PARAMS = frozenset({"count", "offset", "sort"})
 """Query parameters of every list endpoint, which BookStack's API docs do not list as fields."""
 
 
-def unregistered(request: httpx2.Request) -> list[str]:
-    """What a request sends that `bookstack_mcp.client.endpoints` does not list: its endpoint,
-    or fields of its query or its JSON or form body."""
+def unregistered(request: httpx2.Request, features: Features | None = None) -> list[str]:
+    """What a request sends that `bookstack_mcp.client.endpoints` does not list for a BookStack
+    version with `features` (by default that of `VERSION`): its endpoint, or fields of its
+    query or its JSON or form body."""
+    features = features or Features.from_version(VERSION)
     endpoint = endpoints.find(request.method, request.url.path)
     if endpoint is None:
         return [f"{request.method} {request.url.path}"]
+    if not endpoint.available(features):
+        return [f"{endpoint}: not on this BookStack version (needs {endpoint.needs})"]
     sent = {
         name
         for name in request.url.params
@@ -70,7 +77,7 @@ def unregistered(request: httpx2.Request) -> list[str]:
     elif content_type.startswith("multipart/form-data"):
         sent |= set(re.findall(r'form-data; name="([^"]+)"', body.decode("utf-8", "replace")))
         sent.discard("_method")
-    return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields)]
+    return [f"{endpoint}: field {name!r}" for name in sorted(sent - endpoint.fields_on(features))]
 
 
 class RegistryCheck:
@@ -82,12 +89,14 @@ class RegistryCheck:
     handler of a transport built in a test the same way.
     """
 
-    def __init__(self, handler: Callable[[httpx2.Request], Any]) -> None:
+    def __init__(self, handler: Callable[[httpx2.Request], Any], version: str = VERSION) -> None:
         self.handler = handler
+        self.features = Features.from_version(version)
+        """What the BookStack version under test has; `make_server` sets it from `version`."""
         self.outside: list[str] = []
 
     def __call__(self, request: httpx2.Request) -> Any:
-        self.outside += unregistered(request)
+        self.outside += unregistered(request, self.features)
         return self.handler(request)
 
     def verify(self) -> None:
@@ -146,15 +155,17 @@ MakeServer = Callable[..., FastMCP[Any]]
 
 
 @pytest.fixture
-def make_server(bookstack_client: BookStackClient) -> MakeServer:
+def make_server(bookstack_client: BookStackClient, registry_check: RegistryCheck) -> MakeServer:
     """`make_server(tools=[...], version="v26.05.5", read_only=True, ...)`.
 
-    Keyword arguments other than `tools` and `version` are settings fields.
+    Keyword arguments other than `tools` and `version` are settings fields. `version` also
+    sets what `registry_check` allows.
     """
 
     def factory(
-        *, tools: Sequence[ToolSpec], version: str = "v26.09.2", **settings: Any
+        *, tools: Sequence[ToolSpec], version: str = VERSION, **settings: Any
     ) -> FastMCP[Any]:
+        registry_check.features = Features.from_version(version)
         return build_server(
             make_settings(**settings), bookstack_client, system_info(version), tools=tools
         )
