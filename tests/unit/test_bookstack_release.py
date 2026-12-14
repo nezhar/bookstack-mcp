@@ -1,5 +1,6 @@
 """scripts/bookstack_release.py: is there a BookStack release newer than the nightly matrix?"""
 
+import http.client
 import importlib.util
 import json
 import urllib.error
@@ -184,10 +185,14 @@ UNAVAILABLE = urllib.error.HTTPError(release.HUB_URL, 503, "Service\nUnavailable
         (_raise(urllib.error.URLError("[Errno -3] Temporary failure")), "Temporary failure"),
         (_raise(TimeoutError("The read operation timed out")), "timed out"),
         (_raise(UNAVAILABLE), "HTTP Error 503: Service Unavailable"),
+        (
+            _raise(http.client.IncompleteRead(b'{"results": [', 4096)),
+            "IncompleteRead(13 bytes read, 4096 more expected)",
+        ),
         (lambda: b"<html>busy</html>", "Expecting value"),
         (lambda: b'{"detail": "rate limited"}', "no list of results"),
     ],
-    ids=["dns", "timeout", "http-503", "not-json", "no-results"],
+    ids=["dns", "timeout", "http-503", "truncated", "not-json", "no-results"],
 )
 def test_a_docker_hub_failure_is_a_one_line_error(
     monkeypatch: pytest.MonkeyPatch,

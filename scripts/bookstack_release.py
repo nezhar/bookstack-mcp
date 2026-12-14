@@ -17,6 +17,7 @@ dependencies.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import sys
@@ -113,7 +114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     newest = max(tested, key=lambda tag: release_version(tag) or (0, 0, 0))
     try:
         published = hub_tags(fetch())
-    except (OSError, ValueError) as error:  # URLError, HTTPError and timeouts are OSErrors
+    # URLError, HTTPError and timeouts are OSErrors; a truncated answer is an IncompleteRead.
+    except (OSError, ValueError, http.client.HTTPException) as error:
         return _fail(f"cannot read the BookStack tags on Docker Hub ({HUB_URL}): {error}")
     tag = newer_tag(tested, published)
     print(
