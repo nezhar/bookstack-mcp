@@ -1256,6 +1256,40 @@ def test_overlapping_copies_are_each_counted() -> None:
             assert _overlapping(haystack, needle) == expected, (haystack, needle)
 
 
+def test_overlapping_copies_along_periodic_runs_are_each_counted() -> None:
+    for unit in _strings(4)[1:]:
+        for count in range(1, 13):
+            haystack = unit * count + "b" + unit * (count // 2) + "a" + unit * 3
+            for needle in {unit * n + unit[:k] for n in range(4) for k in range(len(unit))} - {""}:
+                expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
+                assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+def test_copies_along_a_periodic_run_are_counted_at_once() -> None:
+    searches = 0
+
+    class Searched(str):
+        """A text that counts the searches in it."""
+
+        def find(self, *args: object) -> int:
+            nonlocal searches
+            searches += 1
+            return super().find(*args)  # type: ignore[arg-type]
+
+        def startswith(self, *args: object) -> bool:
+            nonlocal searches
+            searches += 1
+            return super().startswith(*args)  # type: ignore[arg-type]
+
+    for unit in ["a", "ab", "aab"]:
+        searches = 0
+        # Copies a period apart all along a run: one step for the run, not one each.
+        haystack = Searched(unit * 50_000 + "c" + unit * 50_000)
+        needle = unit * 1_000
+        assert _overlapping(haystack, needle) == 2 * 49_001
+        assert searches < 20
+
+
 def test_many_fragments_are_each_counted_in_one_pass() -> None:
     needles = _strings(5)  # more than are counted one by one, the empty one too
     haystacks = _strings(10)

@@ -834,12 +834,13 @@ def _has_tag(fragment: str) -> bool:
 def _overlapping(haystack: str, needle: str) -> int:
     """Count ``needle`` in ``haystack``, overlaps included, in time linear in their lengths.
 
-    Copies that overlap are a period of ``needle`` apart, so once two do, each further copy
-    along the run is found by the period's characters after the last; where the run ends,
-    no copy starts until the next one could overlap the last by less than a period."""
+    Copies that overlap are a period of ``needle`` apart, so once two do, the copies along
+    the run from one are those a period apart as far as the text keeps the period, counted
+    at once; where the run ends, no copy starts until the next one could overlap the last by
+    less than a period."""
     if not needle:
         return 0
-    size, period, tail = len(needle), 0, ""
+    size, period = len(needle), 0
     count, at = 0, haystack.find(needle)
     while at != -1:
         count += 1
@@ -849,12 +850,37 @@ def _overlapping(haystack: str, needle: str) -> int:
                 at = following
                 continue
             period = _period(needle)
-            tail = needle[size - period :]
-        if haystack.startswith(tail, at + size):
-            at += period
-        else:
-            at = haystack.find(needle, at + max(period, size - period) + 1)
+        further = _common_prefix(haystack, at + size, at + size - period) // period
+        count += further
+        at = haystack.find(needle, at + further * period + max(period, size - period) + 1)
     return count
+
+
+def _common_prefix(text: str, start: int, other: int) -> int:
+    """How many characters of ``text`` from ``start`` on are those from ``other`` on: found
+    by comparing pieces that double in length, then halving the one that differs, so in
+    time linear in that count, but for a number of steps its logarithm bounds."""
+    limit = len(text) - start
+    matched, step = 0, 64
+    while matched < limit:
+        step = min(step, limit - matched)
+        if (
+            text[start + matched : start + matched + step]
+            != text[other + matched : other + matched + step]
+        ):
+            break
+        matched += step
+        step *= 2
+    else:
+        return matched
+    low, high = matched, matched + step  # equal up to low, not up to high
+    while high - low > 1:
+        middle = (low + high) // 2
+        if text[start + low : start + middle] == text[other + low : other + middle]:
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 @functools.lru_cache(maxsize=64)
