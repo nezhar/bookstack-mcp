@@ -769,6 +769,10 @@ def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
         ('## <span title="`">y</span> `z`', "y z"),
         ("## `<b>` <b>x</b>", "<b> x"),
         ("Title `a\nb` c\n---", "Title a b c"),
+        # A backslash at the end of a line is a hard break; before spaces, it is text.
+        ("Step 1\\\nInstall\n===", "Step 1 Install"),
+        ("Step 1 \\ \nInstall\n===", "Step 1 \\ Install"),
+        ("Step 1 \\\t\nInstall\n===", "Step 1 \\ Install"),
     ],
 )
 def test_heading_text_reads_code_spans_escapes_and_entities_as_bookstack_shows_them(

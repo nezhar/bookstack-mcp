@@ -480,8 +480,13 @@ class _Paragraph:
             self.offset = offset  # the content starts here, unless this line is a definition
         if "|" in line:
             self.last_pipe = len(self.lines)
-        self.lines.append(line.strip(" \t"))
-        self.references.read(line.lstrip(" \t"))
+        text = line.lstrip(" \t")
+        stripped = text.rstrip(" \t")
+        # A backslash before spaces at the end is text: without them it would escape the
+        # line ending, a hard break.
+        kept = stripped.endswith("\\") and stripped != text
+        self.lines.append(stripped + " " if kept else stripped)
+        self.references.read(text)
 
     @property
     def has_pipe(self) -> bool:
