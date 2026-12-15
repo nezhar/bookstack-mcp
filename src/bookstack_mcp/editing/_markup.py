@@ -212,25 +212,27 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
     """Whether BookStack stores ``tag``, written as ``raw``, as ``start_tags`` counts it: it
-    is plain (a name, then attributes with a value in quotes, one without or none) and no
-    tag of the page's structure."""
-    return _PLAIN_TAG.fullmatch(raw) is not None and tag.name not in ("html", "head", "body")
+    is plain (a name, then attributes with a value in quotes, one without or none), no tag
+    of the page's structure and no embedded image, whose source BookStack replaces with the
+    upload's URL or empties."""
+    if _PLAIN_TAG.fullmatch(raw) is None or tag.name in ("html", "head", "body"):
+        return False
+    return not _embedded_image(tag)
 
 
 @functools.lru_cache(maxsize=4)
 def start_tags(text: str) -> collections.Counter[str]:
     """How often ``text`` has each start tag, as ``markup`` writes it, without what BookStack
-    may change: its id, an in-page link's target and an embedded image's source."""
+    may change: its id and an in-page link's target."""
     return collections.Counter(_tag_key(t) for t in _tokens(text) if isinstance(t, _Start))
 
 
 def _tag_key(tag: _Start) -> str:
     in_page = (tag.href or "").lstrip().startswith("#")
-    embedded = _embedded_image(tag)
     attributes = tuple(
         (name, "#" if name == "href" and in_page else value)
         for name, value in tag.attributes
-        if name != "id" and not (name == "src" and embedded)
+        if name != "id"
     )
     return _serialise(_Start(tag.name, attributes))
 

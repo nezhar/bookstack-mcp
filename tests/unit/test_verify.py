@@ -861,13 +861,26 @@ def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took
         '<a href="#bkmrk-x" title="t">',
         '<a id="mine" href="/x" title="t">',
         '<a href=/x title="t">',
-        '<img src="data:image/png;base64,AA" title="t"/>',
+        '<img src="/i.png" title="t"/>',
     ],
 )
 def test_chained_html_edits_in_a_tag_bookstack_changes_are_checked(tag: str) -> None:
     before = f'<p id="bkmrk-x">{tag}Link</p>'
     edits = [Edit('title="t"', 'title="QxR"'), Edit('R"', 'QxR"')]
     assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize("another", [False, True])
+def test_chained_html_edits_of_an_embedded_image_verify_with_its_upload(another: bool) -> None:
+    image = '<img src="data:image/png;base64,iVBORw0KGgo=" alt="d">'
+    before = '<p id="bkmrk-alpha">alpha</p><p id="bkmrk-beta">beta</p>'
+    edits = [Edit("alpha</p>", f"alpha{image}</p>"), Edit('alt="d"', 'alt="e"')]
+    edits += [Edit("beta</p>", "gamma</p>")] * another
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # BookStack stores the image at the URL it uploaded it to.
+    stored = after.replace("data:image/png;base64,iVBORw0KGgo=", UPLOAD)
+    assert verify(stored, "html", checks).verified
 
 
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:

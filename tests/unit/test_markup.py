@@ -336,8 +336,7 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ("<p>a</p><p>b</p>", 8, 8, [("<p>", False)]),
         ('<p id="bkmrk-x" class="c">a</p>', 0, 30, [('<p class="c">', False), ("a", True)]),
         ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
-        # Start tags without what BookStack may change: ids, in-page links' targets and
-        # embedded images' sources.
+        # Start tags without what BookStack may change: ids and in-page links' targets.
         ("<p class=c>a<br/></p>", 0, 17, [('<p class="c">', False), ("a", True), ("<br>", False)]),
         (
             '<p id="mine">a</p><a href="#top">b</a>',
@@ -345,8 +344,9 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
             38,
             [("<p>", False), ("a", True), ('<a href="#">', False), ("b", True)],
         ),
-        ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, [('<img alt="x">', False)]),
-        # Not tags libxml2 may read otherwise, nor text it may read otherwise.
+        # Not embedded images, whose source BookStack replaces, nor tags or text libxml2 may
+        # read otherwise.
+        ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, []),
         ("<p title=it's>a</p>", 0, 19, [("a", True)]),
         ('<p a="b"c>a</p>', 0, 15, [("a", True)]),
         ("<p>a &#x</p>", 3, 8, []),
@@ -363,6 +363,11 @@ def test_pieces_around_a_change(
 def test_start_tags_are_counted_without_what_bookstack_may_change() -> None:
     tags = start_tags(
         '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z</p>'
-        '<a href=" #top" title=t>a</a><img src="data:image/png;base64,AA" alt="x"/>'
+        '<a href=" #top" title=t>a</a><img src="/i.png" alt="x"/>'
     )
-    assert tags == {"<p>": 2, '<p class="c">': 1, '<a href="#" title="t">': 1, '<img alt="x">': 1}
+    assert tags == {
+        "<p>": 2,
+        '<p class="c">': 1,
+        '<a href="#" title="t">': 1,
+        '<img src="/i.png" alt="x">': 1,
+    }
