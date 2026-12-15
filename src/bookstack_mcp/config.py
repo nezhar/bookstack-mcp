@@ -204,6 +204,8 @@ class Settings(BaseSettings):
         validation_alias="BOOKSTACK_MCP_MAX_BINARY_BYTES",
     )
     """The largest PDF `export` returns, in bytes."""
+    url_fetch: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_URL_FETCH")
+    """Whether the server may fetch images from public URLs (`fetch.guarded`)."""
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
