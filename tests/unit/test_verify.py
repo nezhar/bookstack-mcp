@@ -855,6 +855,21 @@ def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<a href="#bkmrk-x" title="t">',
+        '<a id="mine" href="/x" title="t">',
+        '<a href=/x title="t">',
+        '<img src="data:image/png;base64,AA" title="t"/>',
+    ],
+)
+def test_chained_html_edits_in_a_tag_bookstack_changes_are_checked(tag: str) -> None:
+    before = f'<p id="bkmrk-x">{tag}Link</p>'
+    edits = [Edit('title="t"', 'title="QxR"'), Edit('R"', 'QxR"')]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:
     before = "Draft: see notes\n\nBody"
     edits = [Edit("Draft: see notes", "notes"), Edit("notes", "Summary")]

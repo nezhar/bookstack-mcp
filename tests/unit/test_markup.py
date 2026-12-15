@@ -336,9 +336,19 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ("<p>a</p><p>b</p>", 8, 8, [("<p>", False)]),
         ('<p id="bkmrk-x" class="c">a</p>', 0, 30, [('<p class="c">', False), ("a", True)]),
         ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
-        # Not tags BookStack or libxml2 may change, nor text libxml2 may read otherwise.
-        ("<p class=c>a</p>", 0, 12, [("a", True)]),
-        ('<p id="mine">a</p><a href="#top">b</a>', 0, 38, [("a", True), ("b", True)]),
+        # Start tags without what BookStack may change: ids, in-page links' targets and
+        # embedded images' sources.
+        ("<p class=c>a<br/></p>", 0, 17, [('<p class="c">', False), ("a", True), ("<br>", False)]),
+        (
+            '<p id="mine">a</p><a href="#top">b</a>',
+            0,
+            38,
+            [("<p>", False), ("a", True), ('<a href="#">', False), ("b", True)],
+        ),
+        ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, [('<img alt="x">', False)]),
+        # Not tags libxml2 may read otherwise, nor text it may read otherwise.
+        ("<p title=it's>a</p>", 0, 19, [("a", True)]),
+        ('<p a="b"c>a</p>', 0, 15, [("a", True)]),
         ("<p>a &#x</p>", 3, 8, []),
         ("<p>b </ c</p>", 3, 9, []),
         ("<p>  </p>", 3, 5, []),
@@ -350,6 +360,9 @@ def test_pieces_around_a_change(
     assert pieces_around(text, start, end) == pieces
 
 
-def test_start_tags_are_counted_without_bookstack_ids() -> None:
-    tags = start_tags('<p id="bkmrk-a">x</p><P ID="bkmrk-b">y</P><p class=\'c\'>z</p>')
-    assert tags == {"<p>": 2, '<p class="c">': 1}
+def test_start_tags_are_counted_without_what_bookstack_may_change() -> None:
+    tags = start_tags(
+        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z</p>'
+        '<a href=" #top" title=t>a</a><img src="data:image/png;base64,AA" alt="x"/>'
+    )
+    assert tags == {"<p>": 2, '<p class="c">': 1, '<a href="#" title="t">': 1, '<img alt="x">': 1}

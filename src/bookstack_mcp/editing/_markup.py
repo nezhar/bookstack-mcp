@@ -94,9 +94,11 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 _ESCAPED = re.compile(r"&(?:amp|lt);")
 # A `&#` that starts no numeric character reference.
 _BAD_NUMERIC = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
-# A start tag written plainly: a name, then attributes with or without a quoted value.
+# A start tag written plainly: a name, then attributes with a value in quotes, one without
+# or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
-    r"<[A-Za-z][A-Za-z0-9]*(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'))?)*\s*>"
+    r"<[A-Za-z][A-Za-z0-9]*"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*\s*/?>"
 )
 
 
@@ -209,24 +211,28 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
 
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
-    """Whether BookStack stores ``tag``, written as ``raw``, as written: it is plain (a name,
-    then attributes with or without a quoted value) and has no id BookStack may replace,
-    in-page link it may point elsewhere, or embedded image it uploads."""
-    if _PLAIN_TAG.fullmatch(raw) is None or tag.name in ("html", "head", "body"):
-        return False
-    if any(name == "id" and not value.startswith("bkmrk") for name, value in tag.attributes):
-        return False
-    return not (tag.href or "").lstrip().startswith("#") and not _embedded_image(tag)
+    """Whether BookStack stores ``tag``, written as ``raw``, as ``start_tags`` counts it: it
+    is plain (a name, then attributes with a value in quotes, one without or none) and no
+    tag of the page's structure."""
+    return _PLAIN_TAG.fullmatch(raw) is not None and tag.name not in ("html", "head", "body")
 
 
 @functools.lru_cache(maxsize=4)
 def start_tags(text: str) -> collections.Counter[str]:
-    """How often ``text`` has each start tag, as ``markup`` writes it, ``bkmrk`` ids left out."""
+    """How often ``text`` has each start tag, as ``markup`` writes it, without what BookStack
+    may change: its id, an in-page link's target and an embedded image's source."""
     return collections.Counter(_tag_key(t) for t in _tokens(text) if isinstance(t, _Start))
 
 
 def _tag_key(tag: _Start) -> str:
-    return _serialise(_Start(tag.name, tuple(a for a in tag.attributes if not _bookstack_id(*a))))
+    in_page = (tag.href or "").lstrip().startswith("#")
+    embedded = _embedded_image(tag)
+    attributes = tuple(
+        (name, "#" if name == "href" and in_page else value)
+        for name, value in tag.attributes
+        if name != "id" and not (name == "src" and embedded)
+    )
+    return _serialise(_Start(tag.name, attributes))
 
 
 def given_ids(text: str) -> frozenset[str]:
