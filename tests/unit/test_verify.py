@@ -920,6 +920,116 @@ def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+@pytest.mark.parametrize(
+    ("before", "edit", "stored"),
+    [
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">b</p>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-z"'),
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-b">b</p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">b</p>',
+            Edit("bkmrk-a", "bkmrk-z"),
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-b">b</p>',
+        ),
+        (
+            '<p id="bkmrk-a-s">a <span id="bkmrk-t">s</span></p>',
+            Edit('bkmrk-t"', 'bkmrk-u"'),
+            '<p id="bkmrk-a-s">a <span id="bkmrk-u">s</span></p>',
+        ),
+        # An id an earlier element has: BookStack gives the element an id from its text.
+        (
+            '<h2 id="bkmrk-x">Y</h2><h3 id="bkmrk-a">B</h3>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-x"'),
+            '<h2 id="bkmrk-x">Y</h2><h3 id="bkmrk-b">B</h3>',
+        ),
+        # An id a later element has: that one gets an id from its text.
+        (
+            '<h3 id="bkmrk-a">B</h3><h2 id="bkmrk-x">Y</h2>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-x"'),
+            '<h3 id="bkmrk-x">B</h3><h2 id="bkmrk-y">Y</h2>',
+        ),
+    ],
+)
+def test_html_edit_that_renames_a_bkmrk_id_as_text_is_verified(
+    before: str, edit: Edit, stored: str
+) -> None:
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    assert verify(stored, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edits", "stored"),
+    [
+        (
+            '<p>a <span id="bkmrk-t">s</span></p>',
+            [Edit('bkmrk-t"', 'bkmrk-QxR"'), Edit('R"', 'QxR"')],
+            '<p id="bkmrk-a-s">a <span id="bkmrk-QxQxR">s</span></p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><p>b</p>',
+            [Edit('id="bkmrk-a"', 'id="bkmrk-z"'), Edit(">b</p>", ">c</p>")],
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-c">c</p>',
+        ),
+        # The heading takes its span's id: BookStack gives the span the heading's old one,
+        # so only where each id is tells the rename from a lost one.
+        (
+            '<h2 id="bkmrk-x-x"><span id="bkmrk-x">x x</span></h2><p id="bkmrk-b">b</p>',
+            [Edit('id="bkmrk-x-x"', 'id="bkmrk-x"'), Edit("b</p>", "c</p>")],
+            '<h2 id="bkmrk-x"><span id="bkmrk-x-x">x x</span></h2><p id="bkmrk-b">c</p>',
+        ),
+        # The id the span loses is the one the div gets: kept, BookStack would give the span
+        # an id from its text.
+        (
+            '<div id="bkmrk-d"><p>a <span id="bkmrk-x">gamma</span></p></div>',
+            [Edit(' id="bkmrk-x"', ""), Edit('id="bkmrk-d"', 'id="bkmrk-x"')],
+            '<div id="bkmrk-x"><p>a <span>gamma</span></p></div>',
+        ),
+    ],
+)
+def test_chained_html_edits_that_rename_a_bkmrk_id_as_text_are_verified(
+    before: str, edits: list[Edit], stored: str
+) -> None:
+    after = apply_edits(before, edits).text
+    assert verify(stored, "html", checks_for_edits(before, after, edits, "html")).verified
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+def test_chained_html_edits_that_set_an_id_bookstack_makes_from_the_text_prove_nothing() -> None:
+    before = '<div id="bkmrk-intro"><h3 id="bkmrk-intro-1"><a href="#top">Intro</a></h3></div>'
+    edits = [
+        Edit('id="bkmrk-intro"', 'id="top" class="c"'),
+        Edit('id="top"', 'id="bkmrk-intro" class="c"'),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The second edit lost: BookStack gives the div the same id from its text, and points
+    # the link at it.
+    stored = (
+        '<div id="bkmrk-intro" class="c"><h3 id="bkmrk-intro-1">'
+        '<a href="#bkmrk-intro">Intro</a></h3></div>'
+    )
+    assert not verify(stored, "html", checks).verified
+
+
+def test_chained_html_edits_in_ids_next_to_a_tag_libxml2_may_read_otherwise_prove_nothing() -> None:
+    link = '<p><a href="#mine" title="x">beta Intro</a></p>'
+    before = link + '<h2 id="bkmrk-one-two"><span id="bkmrk-intro">one two</span></h2>'
+    edits = [
+        Edit('id="bkmrk-intro"', 'id="bkmrk-x" class="c"'),
+        Edit('id="bkmrk-one-two"', 'id="bkmrk-intro" class="c"'),
+        Edit('kmrk-intro" c', "x"),  # leaves <h2 id="bxlass="c">
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # Only the first edit stored: the heading as it was, without the stray attribute.
+    stored = link + '<h2 id="bkmrk-one-two"><span id="bkmrk-x" class="c">one two</span></h2>'
+    assert not verify(stored, "html", checks).verified
+
+
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'

@@ -90,6 +90,8 @@ _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
 _PCRE_SPACE = " \t\n\x0b\x0c\r"
 _PCRE_SPACES = re.compile(r"[ \t\n\x0b\x0c\r]+")
+# The number BookStack puts after an id made from text when that is taken.
+_NUMBER = re.compile(r"[1-9][0-9]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _ESCAPED = re.compile(r"&(?:amp|lt);")
 # A `&#` that starts no numeric character reference.
@@ -129,13 +131,14 @@ _Token = _Text | _Verbatim | _Start | _End
 
 
 @functools.lru_cache(maxsize=8)
-def markup(text: str) -> str:
-    """``text`` as BookStack stores it, ``bkmrk`` ids left out and whitespace collapsed.
+def markup(text: str, ids: frozenset[str] = frozenset()) -> str:
+    """``text`` as BookStack stores it, ``bkmrk`` ids left out and whitespace collapsed; with
+    ``ids``, those kept where they first occur.
 
     For comparing fragments: a fragment may start or end inside a tag, so what is not a
     whole tag is kept as text, and attribute quoting is evened out there too.
     """
-    return _SPACE.sub(" ", _markup(text, frozenset())).strip()
+    return _SPACE.sub(" ", _markup(text, ids)).strip()
 
 
 @functools.lru_cache(maxsize=8)
@@ -201,11 +204,7 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
         place += isinstance(token, _Start)
         raw = text[start:end]
         form: tuple[str, bool] | None = None
-        # libxml2 reads the text after markup left open otherwise, and drops a `</` that
-        # starts no end tag and a `&#` that starts no character reference.
-        if isinstance(token, _Text) and not (
-            _MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw)
-        ):
+        if isinstance(token, _Text) and not _unsure_text(raw):
             shown = _SPACE.sub(" ", token.text).strip()
             if shown:
                 form = (shown, True)
@@ -213,6 +212,27 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
             form = (_tag_key(token, hrefs.get(place)), False)
         forms.append(form)
     return forms, [a for a, _ in spans], [b for _, b in spans]
+
+
+@functools.lru_cache(maxsize=2)
+def well_formed(text: str) -> bool:
+    """Whether libxml2 surely reads ``text`` as it is split here: its start tags are plain,
+    and no text holds markup left open, a `</` that starts no end tag or a `&#` that starts
+    no character reference."""
+    spans: list[tuple[int, int]] = []
+    for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        raw = text[start:end]
+        if isinstance(token, _Start) and _PLAIN_TAG.fullmatch(raw) is None:
+            return False
+        if isinstance(token, _Text) and _unsure_text(raw):
+            return False
+    return True
+
+
+def _unsure_text(raw: str) -> bool:
+    """Whether libxml2 may read text written as ``raw`` otherwise: after markup left open,
+    and dropping a `</` that starts no end tag and a `&#` that starts no reference."""
+    return bool(_MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw))
 
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
@@ -248,6 +268,19 @@ def _tag_key(tag: _Start, href: str | None) -> str:
 def given_ids(text: str) -> frozenset[str]:
     """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
     return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
+
+
+def element_ids(text: str) -> tuple[str | None, ...]:
+    """The id each element of ``text`` has once BookStack has stored it, in page order
+    (``None`` for none)."""
+    return _page(text).new_ids
+
+
+def kept_ids(text: str) -> frozenset[str]:
+    """The ``bkmrk`` ids of ``text``'s elements that BookStack keeps when it stores ``text``
+    and could not have made from the element's text itself: on a stored page, ids that
+    were sent so."""
+    return _page(text).kept
 
 
 def _markup(text: str, ids: frozenset[str]) -> str:
@@ -325,6 +358,7 @@ class _Page:
     new_ids: tuple[str | None, ...]
     links: dict[int, int]
     hrefs: dict[int, str]
+    kept: frozenset[str]  # ``kept_ids``
 
 
 @functools.lru_cache(maxsize=4)
@@ -401,10 +435,10 @@ def _page(text: str) -> _Page:
     followed = [
         (i, place, replaced[h.lstrip("#")]) for i, place, h in linked if h.lstrip("#") in replaced
     ]
-    new_ids = _new_ids(ids, named, ends, "".join(texts))
+    new_ids, own = _new_ids(ids, named, ends, "".join(texts))
     links = {index: target for index, _, target in followed}
     hrefs = {place: _escape_uri("#" + (new_ids[target] or "")) for _, place, target in followed}
-    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs)
+    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs, own)
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,8 +470,9 @@ def _runs(pattern: re.Pattern[str], text: str) -> _Runs:
 
 def _new_ids(
     ids: list[str | None], named: list[tuple[int, str, int]], ends: list[int], content: str
-) -> tuple[str | None, ...]:
-    """``ids`` with the ones ``PageContent::setUniqueId`` gives the named elements.
+) -> tuple[tuple[str | None, ...], frozenset[str]]:
+    """``ids`` with the ones ``PageContent::setUniqueId`` gives the named elements, and the
+    ``bkmrk`` ids it keeps that it could not have made from the element's text.
 
     A ``bkmrk`` id no earlier element has stays. Any other becomes ``bkmrk-`` and the first
     20 characters of the element's text, trimmed, with each run of whitespace a ``-`` and
@@ -447,13 +482,17 @@ def _new_ids(
     trimmed = _runs(_TRIMMED, content)
     spaces = _runs(_PCRE_SPACES, content)
     new_ids = list(ids)
+    kept: set[str] = set()
     taken: set[str] = set()
     numbered: dict[str, int] = {}  # the last number given after each id made from text
     for (place, old, start), end in zip(named, ends, strict=True):
+        base = _urlencode("bkmrk-" + _id_text(content, start, end, trimmed, spaces))
         if old.startswith("bkmrk") and old not in taken:
             new = old
+            if not _made_from(old, base):
+                kept.add(old)
         else:
-            new = base = _urlencode("bkmrk-" + _id_text(content, start, end, trimmed, spaces))
+            new = base
             if new in taken:
                 # Taken ids stay taken, so the search goes on from the last number given.
                 number = numbered.get(base, 0)
@@ -463,7 +502,16 @@ def _new_ids(
                 numbered[base] = number
         taken.add(new)
         new_ids[place] = new
-    return tuple(new_ids)
+    return tuple(new_ids), frozenset(kept)
+
+
+def _made_from(id_: str, base: str) -> bool:
+    """Whether BookStack may give ``id_`` to an element whose text makes the id ``base``."""
+    if not id_.startswith(base):
+        return False
+    return id_ == base or (
+        id_[len(base)] == "-" and _NUMBER.fullmatch(id_, len(base) + 1) is not None
+    )
 
 
 def _id_text(content: str, start: int, end: int, trimmed: _Runs, spaces: _Runs) -> str:

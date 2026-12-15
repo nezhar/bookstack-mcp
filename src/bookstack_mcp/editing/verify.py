@@ -38,14 +38,17 @@ from dataclasses import dataclass
 from bookstack_mcp.editing._markup import (
     bookstack_ids,
     compare_pages,
+    element_ids,
     exact_markup,
     given_ids,
+    kept_ids,
     markup,
     pieces_around,
     same_page,
     shown_text,
     start_tags,
     uploaded_image,
+    well_formed,
 )
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
@@ -96,7 +99,8 @@ class Added:
     """A fragment that must occur at least ``at_least`` times in the stored text.
 
     With ``exact`` the text is searched as it is, as ``Removed`` counts it. On HTML, with
-    ``shown`` it is counted in the text the page shows, with ``raw`` in its markup, and
+    ``shown`` it is counted in the text the page shows, with ``raw`` in its markup (there
+    with those of the ``bkmrk`` ids in ``ids`` that ``kept_ids`` gives for the page), and
     with ``tag``, a whole start tag, among the page's start tags. On markdown, with
     ``lines`` it is whole lines, counted where the page has them as whole lines.
     """
@@ -130,6 +134,11 @@ class Checks:
 
     ``ids_gone`` is for HTML: the ``bkmrk`` ids that edits took off the page and BookStack
     does not give again. No element of the stored text may have one.
+
+    ``ids_given`` is for HTML too: the id BookStack gives each element of the page edits
+    wrote, in page order (``element_ids``). When set, the stored text's elements must have
+    just these, so an id on another element, or an element that keeps an id it should have
+    lost, shows.
     """
 
     must_contain: list[str]
@@ -139,6 +148,7 @@ class Checks:
     must_equal: str | None = None
     must_show: list[str] = dataclasses.field(default_factory=list)
     ids_gone: frozenset[str] = frozenset()
+    ids_given: tuple[str | None, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +285,14 @@ def checks_for_edits(
         wanted = _grown(after, added, field)
         if wanted > 1:
             must_grow.append(dataclasses.replace(added, at_least=wanted))
+    in_ids = _in_kept_ids(after, must_contain) if field == "html" else {}
+    ids_given = None
+    if in_ids:
+        must_contain = [f for f in must_contain if f not in in_ids]
+        must_grow += in_ids.values()
+        # Text in ids is no proof of where they are: each element of the stored page must
+        # have the id BookStack gives it.
+        ids_given = element_ids(after)
     if len(edits) > 1:
         grown, taken = _around(before, after, places, field)
         must_grow += grown
@@ -287,7 +305,25 @@ def checks_for_edits(
         must_change=before if changed else None,
         must_show=must_show,
         ids_gone=ids_gone,
+        ids_given=ids_given,
     )
+
+
+def _in_kept_ids(after: str, fragments: list[str]) -> dict[str, Added]:
+    """The HTML ``fragments`` that ``after``'s markup holds only with the ids ``kept_ids``
+    gives for it, such as an id an edit renamed: each to be stored as often, counted so.
+    Markup without ``bkmrk`` ids, as ``contains`` reads it, never holds them."""
+    found: dict[str, Added] = {}
+    # Where libxml2 may read a tag otherwise, its ids may not be where they seem.
+    if not (kept := kept_ids(after)) or not well_formed(after):
+        return found
+    for fragment in fragments:
+        if contains(after, fragment, "html"):
+            continue
+        added = Added(fragment, 0, raw=True, ids=kept)
+        if wanted := _grown(after, added, "html"):
+            found[fragment] = dataclasses.replace(added, at_least=wanted)
+    return found
 
 
 def _replay(
@@ -518,6 +554,8 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     present = sum(1 for r, n in zip(checks.must_not_contain, taken, strict=True) if n > r.remaining)
     if checks.ids_gone:
         present += len(checks.ids_gone & bookstack_ids(stored))
+    if checks.ids_given is not None:
+        present += element_ids(stored) != checks.ids_given
     short = sum(1 for a, n in zip(checks.must_grow, grown, strict=True) if n < a.at_least)
     equal, dropped = (
         (True, 0) if checks.must_equal is None else _equal(stored, checks.must_equal, field)
@@ -662,7 +700,8 @@ def _grown(text: str, added: Added, field: SourceField) -> int:
         # Many fragments, each read once: they would push the page out of the cache.
         return _overlapping(shown_text(text), shown_text.__wrapped__(added.fragment))
     if field == "html" and added.raw:
-        return _overlapping(markup(text), markup(added.fragment))
+        ids = added.ids & kept_ids(text) if added.ids else added.ids
+        return _overlapping(markup(text, ids), markup(added.fragment, added.ids))
     if field == "html" and added.tag:
         return start_tags(text)[added.fragment]
     if added.lines:
