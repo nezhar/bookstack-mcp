@@ -148,6 +148,12 @@ async def rename_page(
     A write to a `read` book, or to a book id the caller named outside the scope, raises
     `ScopeError`, which says so; check before the first write request. So does a delete in a
     book or of a shelf whose mode is not `delete`.
+  - No write may widen what the scope allows on an item. A book joining a shelf entry gets
+    that entry's mode, so check it with `await deps.scope.require_join(book_id, shelf_id)`
+    (leaving needs only `require(book_id, write=True)`). A page or chapter moving to another
+    book gets that book's mode: after `write` on both books, check
+    `await deps.scope.require_move(kind, item_id, from_book, to_book)`. Creating content
+    needs `write` only.
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.

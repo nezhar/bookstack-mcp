@@ -11,6 +11,8 @@ import pytest
 from fastmcp import Client
 
 from bookstack_mcp.tools.delete_item import LISTED, delete_item
+from bookstack_mcp.tools.update_item import update_item
+from bookstack_mcp.tools.update_page import update_page
 
 from .conftest import FakeBookStack, MakeServer
 
@@ -374,6 +376,59 @@ async def test_deleting_a_shelf_entry_takes_its_books_out_of_the_scope(
     error = await _error(server, kind="book", id=4)
     assert error.startswith("BookStack error (HTTP 404): The requested resource could not be")
     assert _requests(library).count("GET /api/shelves/7") == reads
+
+
+# -- no write makes an item deletable --------------------------------------------------
+
+
+async def test_a_write_book_cannot_be_put_on_a_delete_shelf_to_delete_it(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/books/6", {"id": 6, "name": "Book 6", "slug": "b6", "contents": []})
+    library.add("PUT", "/api/shelves/7", _shelf(7, [4, 5, 6]))
+    library.add("DELETE", "/api/books/6", None, status=204)
+    server = make_server(tools=[delete_item, update_item], toolsets=STRUCTURE, scope=SCOPE)
+    async with Client(server) as mcp:
+        join = await mcp.call_tool(
+            "update_item", {"kind": "shelf", "id": 7, "add_books": [6]}, raise_on_error=False
+        )
+        delete = await mcp.call_tool(
+            "delete_item",
+            {"kind": "book", "id": 6, "dry_run": False, "confirm": True},
+            raise_on_error=False,
+        )
+    assert join.is_error
+    assert join.content[0].text.startswith("Book 6 cannot join shelf 7: on it,")
+    assert delete.is_error
+    assert delete.content[0].text.startswith("Book 6 allows no deletes on this server")
+    assert [r for r in _requests(library) if not r.startswith("GET")] == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("update_item", {"kind": "chapter", "id": 21, "book_id": 3}),
+        ("update_page", {"page_id": 20, "book_id": 3}),
+        ("update_page", {"page_id": 20, "chapter_id": 31}),
+    ],
+)
+async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
+    make_server: MakeServer, library: FakeBookStack, tool: str, args: dict[str, Any]
+) -> None:
+    library.add("PUT", "/api/chapters/21", {"id": 21, "book_id": 3})
+    library.add("PUT", "/api/pages/20", _page(20, 3))
+    server = make_server(
+        tools=[delete_item, update_item, update_page], toolsets="core,structure", scope=SCOPE
+    )
+    async with Client(server) as mcp:
+        move = await mcp.call_tool(tool, args, raise_on_error=False)
+    assert move.is_error
+    item = "Chapter 21" if tool == "update_item" else "Page 20"
+    assert move.content[0].text.startswith(
+        f"{item} cannot move from book 2 to book 3: BOOKSTACK_MCP_SCOPE allows deletes in book 3 "
+        "but not in book 2."
+    )
+    assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
 
 async def test_bookstack_errors_are_mapped(make_server: MakeServer, library: FakeBookStack) -> None:

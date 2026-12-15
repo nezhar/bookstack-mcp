@@ -379,6 +379,45 @@ class Scope:
                 "writable, or ask the server's operator to allow writing here."
             )
 
+    async def require_join(self, book_id: int, shelf_id: int) -> None:
+        """Pass when book `book_id` may join shelf `shelf_id`: it needs `write`, and the shelf
+        entry's mode unless a book entry decides for the book, because on the shelf the book
+        gets that mode. No write may widen what the scope allows on a book, so a `write` book
+        cannot join a `delete` shelf. Leaving a shelf needs `write` only (`require`)."""
+        await self.require(book_id, write=True)
+        shelf_mode = self._shelves.get(shelf_id)
+        if not self._active or shelf_mode is None or book_id in self._books:
+            return
+        mode = await self.mode(book_id)
+        if mode is not None and _RANK[shelf_mode] > _RANK[mode]:
+            raise ScopeError(
+                f"Book {book_id} cannot join shelf {shelf_id}: on it, BOOKSTACK_MCP_SCOPE would "
+                f"allow {shelf_mode} in the book, where it allows only {mode} now. Nothing was "
+                "written; leave the book off this shelf, or ask the server's operator for an "
+                f"entry such as book:{book_id}={shelf_mode} if that should be allowed."
+            )
+
+    async def require_move(
+        self, kind: Literal["page", "chapter"], item_id: int, from_book: object, to_book: object
+    ) -> None:
+        """Pass when moving page or chapter `item_id` from book `from_book` to book `to_book`
+        widens nothing: in the new book the scope may not allow more on it than in its own,
+        so moving into a `delete` book needs `delete` on the current one. Check `write` on
+        both books first (`require`); copying or creating content needs no more than that."""
+        if not self._active:
+            return
+        old, new = await self.mode(from_book), await self.mode(to_book)
+        if old is None or new is None or _RANK[new] <= _RANK[old]:
+            return
+        what = "deletes" if new == "delete" else "writes"
+        raise ScopeError(
+            f"{kind.capitalize()} {item_id} cannot move from book {from_book} to book {to_book}: "
+            f"BOOKSTACK_MCP_SCOPE allows {what} in book {to_book} but not in book {from_book}. "
+            "Nothing was written; copy the content into the new book instead, or ask the "
+            f"server's operator for an entry such as book:{from_book}={new} if moving should "
+            "be allowed."
+        )
+
     def require_shelf(self, shelf_id: int, *, write: bool = False, delete: bool = False) -> None:
         """Pass for a shelf listed in the scope (any shelf without one), with `write` only for a
         `write` or `delete` entry, with `delete` only for a `delete` entry (without a scope, only

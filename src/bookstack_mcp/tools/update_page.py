@@ -185,13 +185,15 @@ async def update_page(
             "Nothing to update: give at least one of name, markdown, html, tags, book_id, "
             "chapter_id or priority."
         )
+    move_to: Any = None
     if deps.scope.active:
         # A move needs write on the target's book here, and on the page's own book, which
-        # both write paths below check after reading the page.
+        # both write paths below check after reading the page, together with `require_move`.
         if book_id is not None:
             await deps.scope.require(book_id, write=True)
+            move_to = book_id
         if chapter_id is not None:
-            await deps.scope.chapter(chapter_id, write=True)
+            move_to = (await deps.scope.chapter(chapter_id, write=True)).get("book_id")
 
     changed = [k for k in ("name",) if k in meta]
     if content_field is not None:
@@ -229,6 +231,7 @@ async def update_page(
             extra_body=meta,
             on_reread=reread.append,
             changelog_given=changelog_given,
+            move_to=move_to,
         )
         notes += content.notes
         content = content.model_copy(update={"notes": []})
@@ -264,6 +267,8 @@ async def update_page(
         if expected_updated_at is not None or dry_run or deps.scope.active:
             page = await deps.client.get_json(PAGES_READ.path(page_id))
             await deps.scope.require(page.get("book_id"), write=True, via="page")
+            if move_to is not None:
+                await deps.scope.require_move("page", page_id, page.get("book_id"), move_to)
             try:
                 check_stale(str(page.get("updated_at")), expected_updated_at)
             except PageStale as exc:

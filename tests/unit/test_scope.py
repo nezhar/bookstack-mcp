@@ -465,6 +465,43 @@ async def test_require_delete(make_scope: Any) -> None:
         assert found.value.message == message
 
 
+async def test_require_join_keeps_a_book_from_getting_a_wider_mode(make_scope: Any) -> None:
+    shelves = Shelves(s6=[1], s7=[2], s8=[3])
+    scope = make_scope("shelf:6=write,shelf:7=delete,shelf:8=read,book:4=write", shelves)
+    await scope.require_join(2, 6)  # delete stays delete on a write shelf
+    await scope.require_join(4, 7)  # a book entry decides whatever the shelf
+    with pytest.raises(ScopeError) as info:
+        await scope.require_join(1, 7)
+    assert str(info.value).startswith(
+        "Book 1 cannot join shelf 7: on it, BOOKSTACK_MCP_SCOPE would allow delete in the book, "
+        "where it allows only write now. Nothing was written"
+    )
+    assert "book:1=delete" in str(info.value)
+    with pytest.raises(ScopeError, match=r"^Book 3 is read-only"):
+        await scope.require_join(3, 6)
+    with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's scope"):
+        await scope.require_join(9, 6)
+    unscoped = make_scope(None, allow_delete=True)
+    await unscoped.require_join(1, 7)
+
+
+async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: Any) -> None:
+    scope = make_scope("book:1=write,book:2=delete,book:3=delete,book:4=read")
+    await scope.require_move("page", 10, 2, 3)
+    await scope.require_move("page", 10, 2, 1)
+    await scope.require_move("chapter", 11, 1, 1)
+    with pytest.raises(ScopeError) as info:
+        await scope.require_move("chapter", 11, 1, 2)
+    assert str(info.value).startswith(
+        "Chapter 11 cannot move from book 1 to book 2: BOOKSTACK_MCP_SCOPE allows deletes in "
+        "book 2 but not in book 1. Nothing was written; copy the content into the new book"
+    )
+    with pytest.raises(ScopeError, match=r"^Page 10 cannot move .* allows writes in book 1 "):
+        await scope.require_move("page", 10, 4, 1)
+    unscoped = make_scope(None, allow_delete=True)
+    await unscoped.require_move("page", 10, 1, 2)
+
+
 async def test_require_write_on_a_read_book(make_scope: Any) -> None:
     scope = make_scope("book:1=read,book:2=write")
     await scope.require(1)

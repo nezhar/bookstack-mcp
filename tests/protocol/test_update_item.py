@@ -559,3 +559,77 @@ async def test_stored_tags_are_reported_as_stored(
     )
     assert out["tags"] == stored
     assert out["verified"] is False
+
+
+# -- no change may widen what the scope allows on a book -------------------------------
+
+# Shelf 7 is delete and holds book 3, shelf 6 is write and holds book 5, shelf 5 is delete and
+# holds book 9; book 2 is write and book 8 delete through their own entries.
+WIDEN_SCOPE = "shelf:7=delete,shelf:6=write,shelf:5=delete,book:2=write,book:8=delete"
+
+
+def _widen_library(fake: FakeBookStack) -> ShelfStore:
+    fake.add("GET", "/api/shelves/6", _shelf([5], id=6))
+    fake.add("GET", "/api/shelves/5", _shelf([9], id=5))
+    return ShelfStore(fake, [3])
+
+
+@pytest.mark.parametrize("args", [{"add_books": [5]}, {"books": [3, 5]}, {"books": [5, 2]}])
+async def test_scope_a_book_cannot_join_a_shelf_that_would_widen_its_mode(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, args: dict[str, Any]
+) -> None:
+    store = _widen_library(fake_bookstack)
+    server = _server(make_server, scope=WIDEN_SCOPE)
+    message = await _error(server, kind="shelf", id=7, **args)
+    assert message.startswith(
+        "Book 5 cannot join shelf 7: on it, BOOKSTACK_MCP_SCOPE would allow delete in the book, "
+        "where it allows only write now. Nothing was written"
+    )
+    assert _paths(fake_bookstack, "PUT") == []
+    assert store.books == [3]
+
+
+async def test_scope_books_join_a_shelf_when_their_mode_stays(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    store = _widen_library(fake_bookstack)
+    server = _server(make_server, scope=WIDEN_SCOPE)
+    # Book 2's own entry decides its mode; books 8 and 9 may be deleted in already.
+    await _ok(server, kind="shelf", id=7, add_books=[2, 8, 9])
+    assert store.books == [3, 2, 8, 9]
+    # Leaving a shelf needs write only.
+    await _ok(server, kind="shelf", id=7, remove_books=[3, 9])
+    assert store.books == [2, 8]
+
+
+# Book 2 is write, books 3 and 4 delete (book entries), book 5 is delete through shelf 7.
+MOVE_SCOPE = "book:2=write,book:3=delete,book:4=delete,shelf:7=delete"
+
+
+@pytest.mark.parametrize(("source", "target"), [(2, 3), (2, 5)])
+async def test_scope_a_chapter_cannot_move_into_a_book_where_it_could_be_deleted(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, source: int, target: int
+) -> None:
+    ShelfStore(fake_bookstack, [5])
+    fake_bookstack.add("GET", "/api/chapters/21", _chapter(id=21, book_id=source))
+    fake_bookstack.add("GET", "/api/books", {"data": [{"id": target}], "total": 1})
+    server = _server(make_server, scope=MOVE_SCOPE)
+    message = await _error(server, kind="chapter", id=21, book_id=target)
+    assert message.startswith(
+        f"Chapter 21 cannot move from book {source} to book {target}: BOOKSTACK_MCP_SCOPE "
+        f"allows deletes in book {target} but not in book {source}. Nothing was written"
+    )
+    assert _paths(fake_bookstack, "PUT") == []
+
+
+@pytest.mark.parametrize(("source", "target"), [(3, 4), (3, 5), (3, 2)])
+async def test_scope_a_chapter_moves_when_it_could_be_deleted_already_or_no_longer(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, source: int, target: int
+) -> None:
+    ShelfStore(fake_bookstack, [5])
+    fake_bookstack.add("GET", "/api/chapters/31", _chapter(id=31, book_id=source))
+    fake_bookstack.add("GET", "/api/books", {"data": [{"id": target}], "total": 1})
+    fake_bookstack.add("PUT", "/api/chapters/31", _chapter(id=31, book_id=target))
+    server = _server(make_server, scope=MOVE_SCOPE)
+    assert (await _ok(server, kind="chapter", id=31, book_id=target))["book_id"] == target
+    assert _paths(fake_bookstack, "PUT") == ["/api/chapters/31"]

@@ -138,6 +138,7 @@ async def write_page(
     rebuild: str = "change",
     on_reread: Callable[[Mapping[str, Any]], None] | None = None,
     changelog_given: bool = True,
+    move_to: Any = None,
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
@@ -157,6 +158,9 @@ async def write_page(
     elsewhere between the read and the write cannot be prevented (the API has no
     conditional update); when the revision count shows one, the result says so.
 
+    `move_to` is the book `extra_body` moves the page to, when it does (`update_page` under a
+    scope): the move must not widen what the scope allows on the page (`Scope.require_move`).
+
     `changelog_given=False` when `changelog` is the caller's default rather than a note the
     model gave: then no note says it was not sent to a BookStack before 26.09.
 
@@ -168,6 +172,8 @@ async def write_page(
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(PAGES_READ.path(page_id))
         await deps.scope.require(page.get("book_id"), write=True, via="page")
+        if move_to is not None:
+            await deps.scope.require_move("page", page_id, page.get("book_id"), move_to)
         try:
             check_stale(str(page.get("updated_at")), expected_updated_at)
         except PageStale as exc:
