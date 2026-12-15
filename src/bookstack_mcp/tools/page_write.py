@@ -232,7 +232,10 @@ async def write_page(
         if stored.field != write_field:
             verified, failures = (
                 False,
-                max(1, len(checks.must_contain) + len(checks.must_not_contain)),
+                max(
+                    1,
+                    len(checks.must_contain) + len(checks.must_show) + len(checks.must_not_contain),
+                ),
             )
             notes.append(
                 f"The page was written as {write_field} but BookStack stored it as {stored.field}."

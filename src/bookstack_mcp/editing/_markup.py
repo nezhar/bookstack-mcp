@@ -144,6 +144,11 @@ def bookstack_ids(text: str) -> frozenset[str]:
     )
 
 
+def given_ids(text: str) -> frozenset[str]:
+    """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
+    return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
+
+
 def _markup(text: str, ids: frozenset[str]) -> str:
     """``text`` as BookStack stores it, with only the ``bkmrk`` ids in ``ids`` kept, each
     where it first occurs: BookStack gives any later element with it a new one."""

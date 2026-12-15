@@ -29,6 +29,7 @@ the markup itself, with BookStack's rewrites undone on both sides.
 """
 
 import dataclasses
+import functools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from bookstack_mcp.editing._markup import (
     bookstack_ids,
     compare_pages,
     exact_markup,
+    given_ids,
     markup,
     same_page,
     uploaded_image,
@@ -55,6 +57,8 @@ _MD_DATA_URI = re.compile(r"data:image/.{1,6};base64,")
 _MD_DATA_URI_END = re.compile(r'[) \n"]')
 _MD_URL = re.compile(r'[^\s)"]*')
 _MARKER = "\x00"
+# A ``bkmrk`` id, or the start of one, in an edit's text.
+_BOOKMARK = re.compile(r"bkmrk[^\s\"'<>]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +104,12 @@ class Checks:
     ``must_equal`` is for a full replacement: the stored text must be that text, allowing
     for BookStack's rewrites (trimmed ends and uploaded embedded images, and for HTML ids,
     in-page links, quoting and character references).
+
+    ``must_show`` is for HTML text that edits left in the page's text: it must be in the
+    stored text's text, not just somewhere in its markup, such as in an attribute.
+
+    ``ids_gone`` is for HTML: the ``bkmrk`` ids that edits took off the page and BookStack
+    does not give again. No element of the stored text may have one.
     """
 
     must_contain: list[str]
@@ -107,6 +117,8 @@ class Checks:
     must_grow: list[Added] = dataclasses.field(default_factory=list)
     must_change: str | None = None
     must_equal: str | None = None
+    must_show: list[str] = dataclasses.field(default_factory=list)
+    ids_gone: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,25 +172,43 @@ def checks_for_edits(
     Occurrences are counted on normalised text, except when the old text's
     normalised form is empty, contained in the new one's (a markup-only change such as
     a link's ``href`` or ``<b>`` to ``<em>``) or not visible in ``before``'s normalised
-    text (an attribute): those are counted on the raw text, which still shows whether
-    the write stuck. An edit whose change shows only in whitespace (nesting a markdown list
-    item, re-indenting a ``<pre>``, a no-break space) or in the ``bkmrk`` ids it sets is
-    counted exactly, old and new text alike, so each edit of a chain is checked on its own.
+    text (an attribute; on HTML an earlier edit's, when ``after`` does not show it either):
+    those are counted on the raw text, which still shows whether the write stuck. An edit
+    whose change shows only in whitespace (nesting a markdown list item, re-indenting a
+    ``<pre>``, a no-break space) or in the ``bkmrk`` ids it sets is counted exactly, old and
+    new text alike, so each edit of a chain is checked on its own.
 
     When the edits change the page, the stored text must also differ from ``before``,
     so a write that was ignored never passes, even when every fragment check would. For
     HTML only BookStack's own rewrites do not count as a change: whitespace, character
     references that stand for other characters, and escaped versus real tags do.
+
+    On HTML, new text without tags that is in ``after``'s text must be in the stored text's
+    text, so text that another edit of the chain put in an attribute does not stand in for
+    it. And each ``bkmrk`` id that ``before`` or an edit holds, and BookStack does not give
+    ``after``, must be off the stored page: an edit that takes an id away, or sets one that a
+    later edit takes away, may show nowhere else.
     """
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
+    must_show: list[str] = []
+    ids_gone: frozenset[str] = frozenset()
+    if field == "html":
+        text = normalise(after, field)
+        must_show = [f for f in must_contain if _in_text(f, text)]
+        must_contain = [f for f in must_contain if not _in_text(f, text)]
+        named = {i for e in edits for i in _BOOKMARK.findall(f"{e.old_string} {e.new_string}")}
+        ids_gone = (bookstack_ids(before) | named) - given_ids(after)
     must_not_contain: list[Removed] = []
     must_grow: list[Added] = []
     for e in edits:
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
         old_text = normalise(e.old_string, field)
+        made = e.old_string not in before  # by an earlier edit
         hidden = (
-            bool(old_text) and e.old_string in before and old_text not in normalise(before, field)
+            bool(old_text)
+            and old_text not in normalise(before, field)
+            and (not made or (field == "html" and old_text not in normalise(after, field)))
         )
         exact, ids = _counted_exactly(e.old_string, e.new_string, field)
         removed = Removed(
@@ -198,8 +228,33 @@ def checks_for_edits(
                 must_grow.append(dataclasses.replace(added, at_least=wanted))
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
-        must_contain, must_not_contain, must_grow, must_change=before if changed else None
+        must_contain,
+        must_not_contain,
+        must_grow,
+        must_change=before if changed else None,
+        must_show=must_show,
+        ids_gone=ids_gone,
     )
+
+
+def _in_text(fragment: str, text: str) -> bool:
+    """Whether HTML ``fragment`` is text without tags, found in ``text``, a page's text."""
+    needle = normalise(fragment, "html")
+    return bool(needle) and not _has_tag(fragment) and needle in text
+
+
+def _shows(haystack: str, fragment: str) -> bool:
+    """Whether HTML ``fragment``, text without tags, is in ``haystack``'s text: as
+    ``normalise`` reads them, or with every character reference read as BookStack stores
+    it (``&eacute;`` as ``é``)."""
+    return normalise(fragment, "html") in normalise(haystack, "html") or _stored_text(
+        fragment
+    ) in _stored_text(haystack)
+
+
+@functools.lru_cache(maxsize=8)
+def _stored_text(text: str) -> str:
+    return plain_text(markup(text))
 
 
 def _counted_exactly(old: str, new: str, field: SourceField) -> tuple[bool, frozenset[str]]:
@@ -238,7 +293,10 @@ def checks_for_insert(content: str, field: SourceField, before: str | None = Non
 def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     """Run ``checks`` against the source read back after the write. Never raises."""
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
+    missing += sum(1 for f in checks.must_show if not _shows(stored, f))
     present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
+    if checks.ids_gone:
+        present += len(checks.ids_gone & bookstack_ids(stored))
     short = sum(1 for a in checks.must_grow if _grown(stored, a, field) < a.at_least)
     equal, dropped = (
         (True, 0) if checks.must_equal is None else _equal(stored, checks.must_equal, field)

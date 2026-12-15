@@ -633,7 +633,63 @@ def test_lost_html_edit_that_changes_only_ids_is_unverified(
     assert not verify(before, "html", checks).verified
 
 
-@pytest.mark.parametrize("unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b "])
+@pytest.mark.parametrize(
+    ("edits", "left"),
+    [
+        ([Edit('<h2 id="bkmrk-start">', "<h2>")], "bkmrk-start"),
+        ([Edit(' id="bkmrk-start"', "")], "bkmrk-start"),
+        # An id one edit sets and a later one takes away again.
+        (
+            [
+                Edit('<h2 id="bkmrk-start">', '<h2 id="bkmrk-setup">'),
+                Edit('<h2 id="bkmrk-setup">', "<h2>"),
+            ],
+            "bkmrk-setup",
+        ),
+    ],
+)
+def test_chained_html_edit_that_takes_an_id_away_is_checked_on_its_own(
+    edits: list[Edit], left: str
+) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><h2 id="bkmrk-start">Install</h2>'
+    edits = [Edit("Intro", "Overview"), *edits]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # Without its id the heading gets one made from its text.
+    landed = '<p id="bkmrk-intro">Overview</p><h2 id="bkmrk-install">Install</h2>'
+    assert verify(landed, "html", checks).verified
+    # The last edit was not stored: the id it takes away is still there.
+    assert not verify(landed.replace("bkmrk-install", left), "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("new", "shown"), [("alpha", "alpha"), ("caf&eacute; &mdash; alpha", "café — alpha")]
+)
+def test_chained_html_text_edit_is_not_found_in_an_attribute(new: str, shown: str) -> None:
+    before = '<p id="bkmrk-see"><a href="#bkmrk-x">see</a></p><p id="bkmrk-b">beta</p>'
+    edits = [Edit('href="#bkmrk-x"', 'href="#alpha"'), Edit("beta", new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    link = '<p id="bkmrk-see"><a href="#alpha">see</a></p>'
+    # BookStack stores character references as the characters they stand for.
+    assert verify(f'{link}<p id="bkmrk-b">{shown}</p>', "html", checks).verified
+    # Only the link was stored: "alpha" is in its href, not in the text.
+    assert not verify(f'{link}<p id="bkmrk-b">beta</p>', "html", checks).verified
+
+
+def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_the_markup() -> None:
+    before = '<p id="bkmrk-a"><a href="#one">a</a></p><p id="bkmrk-b"><a href="#three">b</a></p>'
+    edits = [Edit('href="#one"', 'href="#two"'), Edit('href="#two"', 'href="#three"')]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    # Only the first edit was stored.
+    assert not verify(apply_edits(before, edits[:1]).text, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b ", '<p id="bkmrk-a"><a href="#a">EUR</a></p>']
+)
 def test_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_in_linear_time(
     unit: str,
 ) -> None:
