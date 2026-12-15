@@ -1,0 +1,532 @@
+"""The streamable HTTP transport over HTTP: OAuth tokens, the resource metadata, Host and Origin
+checks, `/health` and what a request cannot change.
+
+The server is the real HTTP app (FastMCP's `asgi_server`, in-process), built from the same
+pieces `bookstack-mcp` runs with: `build_auth`, `http_options` and the health route. Tokens are
+signed with a local RSA key, and the realm's JWKS comes from a mock transport instead of
+Keycloak; `tests/keycloak` checks the same against a real Keycloak.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import httpx2
+import pytest
+from fastmcp.utilities.http import find_available_port
+from fastmcp.utilities.tests import ASGIServer, asgi_server
+from joserfc import jwt
+from joserfc.jwk import RSAKey
+
+from bookstack_mcp.client import BookStackClient, RetryPolicy
+from bookstack_mcp.config import Settings
+from bookstack_mcp.http_transport import (
+    MCP_PATH,
+    Health,
+    add_health_route,
+    build_auth,
+    http_options,
+    run_http,
+)
+from bookstack_mcp.server import build_server
+from bookstack_mcp.tools.list_tags import list_tags
+from bookstack_mcp.tools.update_page import update_page
+
+from .conftest import BASE_URL, FakeBookStack, RegistryCheck, make_settings, system_info
+
+PUBLIC_URL = "https://mcp.example.com"
+ISSUER = "https://keycloak.example.com/realms/team"
+JWKS_URL = f"{ISSUER}/protocol/openid-connect/certs"
+METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
+KID = "realm-key"
+
+INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"},
+    },
+}
+MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+TAGS = {"data": [{"name": "Status", "values": 1, "usages": 1}], "total": 1}
+SYSTEM = {
+    "version": "v26.09.2",
+    "instance_id": "abc",
+    "app_name": "BookStack",
+    "app_logo": None,
+    "base_url": BASE_URL,
+}
+
+
+@pytest.fixture(scope="module")
+def realm_key() -> RSAKey:
+    return RSAKey.generate_key(2048, parameters={"kid": KID})
+
+
+@pytest.fixture(scope="module")
+def other_key() -> RSAKey:
+    """A key the realm does not publish, with the realm key's id."""
+    return RSAKey.generate_key(2048, parameters={"kid": KID})
+
+
+@pytest.fixture
+def jwks_requests() -> list[httpx2.Request]:
+    return []
+
+
+@pytest.fixture
+async def jwks_client(
+    realm_key: RSAKey, jwks_requests: list[httpx2.Request]
+) -> AsyncIterator[httpx2.AsyncClient]:
+    """Serves the realm's JWKS at its Keycloak URL, and nothing else."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        jwks_requests.append(request)
+        if str(request.url) != JWKS_URL:
+            return httpx2.Response(404)
+        return httpx2.Response(200, json={"keys": [realm_key.as_dict(private=False)]})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        yield client
+
+
+MakeToken = Callable[..., str]
+
+
+@pytest.fixture
+def make_token(realm_key: RSAKey) -> MakeToken:
+    """`make_token(aud=..., exp=None, ...)`: a token as Keycloak issues them for this server,
+    with claims replaced (`None` drops one) and signed with `key` (the realm's by default)."""
+
+    def factory(*, key: RSAKey | None = None, kid: str = KID, **claims: Any) -> str:
+        now = int(time.time())
+        values: dict[str, Any] = {
+            "iss": ISSUER,
+            "aud": PUBLIC_URL,
+            "sub": "4f1c2a9e-user",
+            "azp": "desktop-client",
+            "scope": "openid profile email",
+            "iat": now,
+            "exp": now + 300,
+        }
+        values.update(claims)
+        values = {name: value for name, value in values.items() if value is not None}
+        return jwt.encode({"alg": "RS256", "kid": kid}, values, key or realm_key)
+
+    return factory
+
+
+def http_settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "transport": "http",
+        "public_url": PUBLIC_URL,
+        "oauth_issuer": ISSUER,
+    }
+    values.update(overrides)
+    return make_settings(**values)
+
+
+@pytest.fixture
+async def health_client(registry_check: RegistryCheck) -> AsyncIterator[BookStackClient]:
+    """The health check's own client on the fake BookStack: one attempt per check, as
+    `bookstack-mcp` makes it."""
+    async with BookStackClient(
+        BASE_URL,
+        "id",
+        "secret",
+        transport=httpx2.MockTransport(registry_check),
+        retry=RetryPolicy(max_attempts=1),
+    ) as client:
+        yield client
+
+
+ServeHttp = Callable[..., Any]
+
+
+@pytest.fixture
+def serve_http(
+    bookstack_client: BookStackClient,
+    health_client: BookStackClient,
+    jwks_client: httpx2.AsyncClient,
+) -> ServeHttp:
+    """`async with serve_http(**settings) as server:` the HTTP app with `list_tags` and
+    `update_page`, as `bookstack-mcp` builds it for those settings."""
+
+    def factory(**overrides: Any) -> Any:
+        settings = http_settings(**overrides)
+        mcp = build_server(
+            settings,
+            bookstack_client,
+            system_info(),
+            tools=[list_tags, update_page],
+            auth=build_auth(settings, jwks_client=jwks_client),
+        )
+        add_health_route(mcp, Health(health_client))
+        return asgi_server(mcp, path=MCP_PATH, **http_options(settings))
+
+    return factory
+
+
+@pytest.fixture
+async def server(serve_http: ServeHttp) -> AsyncIterator[ASGIServer]:
+    async with serve_http() as running:
+        yield running
+
+
+async def initialize(server: ASGIServer, **headers: str) -> httpx2.Response:
+    async with server.http_client() as http:
+        return await http.post(MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS | headers)
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+# -- tokens ----------------------------------------------------------------------------
+
+
+async def test_no_token_gets_401_pointing_at_the_resource_metadata(server: ASGIServer) -> None:
+    response = await initialize(server)
+
+    assert response.status_code == 401
+    challenge = response.headers["www-authenticate"]
+    assert challenge.startswith("Bearer ")
+    assert f'resource_metadata="{PUBLIC_URL}{METADATA_PATH}"' in challenge
+    assert 'scope="openid"' in challenge
+
+
+async def test_resource_metadata_names_the_realm(server: ASGIServer) -> None:
+    async with server.http_client() as http:
+        response = await http.get(METADATA_PATH)
+
+    assert response.status_code == 200
+    metadata = response.json()
+    assert metadata["resource"] == f"{PUBLIC_URL}{MCP_PATH}"
+    assert metadata["authorization_servers"] == [ISSUER]
+    assert metadata["scopes_supported"] == ["openid"]
+
+
+async def test_valid_token_is_accepted_and_the_session_is_stateless(
+    server: ASGIServer, make_token: MakeToken, jwks_requests: list[httpx2.Request]
+) -> None:
+    response = await initialize(server, **bearer(make_token()))
+
+    assert response.status_code == 200
+    assert "mcp-session-id" not in response.headers
+    assert [str(r.url) for r in jwks_requests] == [JWKS_URL]
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param({"exp": int(time.time()) - 5}, id="expired"),
+        pytest.param({"aud": "https://other.example.com"}, id="wrong-audience"),
+        pytest.param({"aud": ["account", "https://other.example.com"]}, id="wrong-audiences"),
+        pytest.param({"aud": None}, id="no-audience"),
+        pytest.param({"iss": "https://keycloak.example.com/realms/other"}, id="wrong-issuer"),
+        pytest.param({"iss": None}, id="no-issuer"),
+        pytest.param({"scope": "profile email"}, id="without-openid"),
+    ],
+)
+async def test_tokens_that_do_not_fit_get_401(
+    server: ASGIServer, make_token: MakeToken, claims: dict[str, Any]
+) -> None:
+    response = await initialize(server, **bearer(make_token(**claims)))
+
+    assert response.status_code == 401
+    assert 'error="invalid_token"' in response.headers["www-authenticate"]
+    assert (
+        f'resource_metadata="{PUBLIC_URL}{METADATA_PATH}"' in response.headers["www-authenticate"]
+    )
+
+
+async def test_token_signed_by_another_key_gets_401(
+    server: ASGIServer, make_token: MakeToken, other_key: RSAKey
+) -> None:
+    response = await initialize(server, **bearer(make_token(key=other_key)))
+
+    assert response.status_code == 401
+
+
+async def test_token_with_a_key_id_the_realm_does_not_publish_gets_401(
+    server: ASGIServer, make_token: MakeToken, other_key: RSAKey
+) -> None:
+    response = await initialize(server, **bearer(make_token(key=other_key, kid="other")))
+
+    assert response.status_code == 401
+
+
+async def test_unsigned_and_malformed_tokens_get_401(
+    server: ASGIServer, make_token: MakeToken
+) -> None:
+    header, payload, _ = make_token().split(".")
+    unsigned = f"{header}.{payload}."
+    for token in (unsigned, "not-a-jwt", make_token() + "x"):
+        response = await initialize(server, **bearer(token))
+        assert response.status_code == 401
+
+
+async def test_required_scopes_are_checked(serve_http: ServeHttp, make_token: MakeToken) -> None:
+    async with serve_http(oauth_required_scopes=("bookstack",)) as server:
+        refused = await initialize(server, **bearer(make_token()))
+        accepted = await initialize(server, **bearer(make_token(scope="openid bookstack")))
+        async with server.http_client() as http:
+            metadata = (await http.get(METADATA_PATH)).json()
+
+    assert refused.status_code == 401
+    assert accepted.status_code == 200
+    assert metadata["scopes_supported"] == ["openid", "bookstack"]
+
+
+async def test_audience_can_be_set(serve_http: ServeHttp, make_token: MakeToken) -> None:
+    async with serve_http(oauth_audience="bookstack-mcp") as server:
+        refused = await initialize(server, **bearer(make_token()))
+        accepted = await initialize(server, **bearer(make_token(aud=["bookstack-mcp", "x"])))
+
+    assert refused.status_code == 401
+    assert accepted.status_code == 200
+
+
+# -- tools over HTTP -------------------------------------------------------------------
+
+
+async def test_valid_token_lists_and_calls_tools_logging_who_called(
+    server: ASGIServer,
+    make_token: MakeToken,
+    fake_bookstack: FakeBookStack,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    fake_bookstack.add("GET", "/api/tags/names", TAGS)
+    token = make_token()
+
+    async with server.client(auth=token) as mcp:
+        tools = {tool.name for tool in await mcp.list_tools()}
+        result = await mcp.call_tool("list_tags", {})
+
+    assert tools == {"list_tags", "update_page"}
+    assert result.structured_content is not None
+    assert result.structured_content["names"][0]["name"] == "Status"
+    logs = json_logs()
+    [call] = [line for line in logs if line["msg"] == "tool call"]
+    assert call["tool"] == "list_tags"
+    assert call["sub"] == "4f1c2a9e-user"
+    assert call["azp"] == "desktop-client"
+    assert token not in json.dumps(logs)
+    assert token.split(".")[2] not in json.dumps(logs)
+
+
+async def test_resource_reads_log_who_read(
+    server: ASGIServer, make_token: MakeToken, json_logs: Callable[[], list[dict[str, Any]]]
+) -> None:
+    async with server.client(auth=make_token(sub="reader", azp="other-client")) as mcp:
+        await mcp.read_resource("bookstack://instance")
+
+    [read] = [line for line in json_logs() if line["msg"] == "resource read"]
+    assert (read["sub"], read["azp"]) == ("reader", "other-client")
+
+
+async def test_request_headers_cannot_change_the_bookstack_url_or_token(
+    server: ASGIServer, make_token: MakeToken, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/tags/names", TAGS)
+    overrides = {
+        "x-bookstack-url": "https://evil.example",
+        "x-bookstack-token": "evil-id:evil-secret",
+        "x-bookstack-token-id": "evil-id",
+        "x-bookstack-token-secret": "evil-secret",
+    }
+
+    async with server.client(auth=make_token(), headers=overrides) as mcp:
+        result = await mcp.call_tool("list_tags", {})
+
+    assert not result.is_error
+    [request] = fake_bookstack.requests
+    assert str(request.url).startswith(f"{BASE_URL}/api/tags/names")
+    assert request.headers["authorization"] == "Token id:secret"
+    assert not any(name.startswith("x-bookstack") for name in request.headers)
+
+
+async def test_read_only_and_scope_apply_over_http(
+    serve_http: ServeHttp, make_token: MakeToken
+) -> None:
+    async with serve_http(read_only=True) as server, server.client(auth=make_token()) as mcp:
+        read_only = {tool.name for tool in await mcp.list_tools()}
+    scoped = {"scope": "book:1=write"}
+    async with serve_http(**scoped) as server, server.client(auth=make_token()) as mcp:
+        in_scope = {tool.name for tool in await mcp.list_tools()}
+
+    assert read_only == {"list_tags"}
+    assert in_scope == {"update_page"}
+
+
+# -- Host and Origin -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", [MCP_PATH, "/health", METADATA_PATH])
+async def test_foreign_host_is_refused(
+    server: ASGIServer, make_token: MakeToken, path: str
+) -> None:
+    async with server.http_client() as http:
+        response = await http.post(
+            path,
+            json=INITIALIZE,
+            headers=MCP_HEADERS | bearer(make_token()) | {"Host": "evil.example"},
+        )
+
+    assert response.status_code == 421
+
+
+async def test_public_and_allowed_hosts_pass(
+    serve_http: ServeHttp, make_token: MakeToken, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/system", SYSTEM)
+    async with serve_http(allowed_hosts=("bookstack-mcp",)) as server:
+        statuses = [
+            (await initialize(server, **bearer(make_token()), Host=host)).status_code
+            for host in ("mcp.example.com", "MCP.example.com:443", "bookstack-mcp:8000")
+        ]
+        async with server.http_client() as http:
+            other = await http.get("/health", headers={"Host": "other.example.com"})
+
+    assert statuses == [200, 200, 200]
+    assert other.status_code == 421
+
+
+async def test_foreign_origin_is_refused(server: ASGIServer, make_token: MakeToken) -> None:
+    refused = await initialize(server, **bearer(make_token()), Origin="https://evil.example")
+    allowed = await initialize(server, **bearer(make_token()), Origin=PUBLIC_URL)
+
+    assert refused.status_code == 403
+    assert allowed.status_code == 200
+
+
+# -- /health ---------------------------------------------------------------------------
+
+
+async def test_health_answers_without_a_token(
+    server: ASGIServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/system", SYSTEM)
+
+    async with server.http_client() as http:
+        response = await http.get("/health")
+
+    assert response.status_code == 200
+    assert response.content == b'{"status":"ok"}'
+    assert response.headers["cache-control"] == "no-store"
+    assert "www-authenticate" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(500, {"error": {"code": 500, "message": "Server Error"}}), (403, {"error": "denied"})],
+)
+async def test_health_is_503_when_bookstack_does_not_answer(
+    server: ASGIServer, fake_bookstack: FakeBookStack, status: int, body: Any
+) -> None:
+    fake_bookstack.add("GET", "/api/system", body, status=status)
+
+    async with server.http_client() as http:
+        response = await http.get("/health")
+
+    assert response.status_code == 503
+    assert response.content == b'{"status":"unavailable"}'
+
+
+async def test_health_ignores_tokens(
+    server: ASGIServer, fake_bookstack: FakeBookStack, make_token: MakeToken
+) -> None:
+    fake_bookstack.add("GET", "/api/system", SYSTEM)
+
+    async with server.http_client() as http:
+        broken = await http.get("/health", headers=bearer("not-a-jwt"))
+        valid = await http.get("/health", headers=bearer(make_token()))
+
+    assert broken.content == valid.content == b'{"status":"ok"}'
+
+
+async def test_health_asks_bookstack_at_most_every_ten_seconds(
+    health_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    now = [0.0]
+    fake_bookstack.add("GET", "/api/system", SYSTEM)
+    health = Health(health_client, clock=lambda: now[0])
+
+    answers = [await health.available() for _ in range(3)]
+    now[0] = 9.9
+    answers.append(await health.available())
+    asked_before = len(fake_bookstack.requests)
+    fake_bookstack.add("GET", "/api/system", {"error": "down"}, status=500)
+    now[0] = 10.0
+    answers.append(await health.available())
+    now[0] = 15.0
+    answers.append(await health.available())
+
+    assert answers == [True, True, True, True, False, False]
+    assert asked_before == 1
+    assert len(fake_bookstack.requests) == 2
+
+
+async def test_health_gives_up_on_a_bookstack_that_does_not_answer() -> None:
+    async def hang(_request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(60)
+        return httpx2.Response(200, json=SYSTEM)
+
+    async with BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(hang)
+    ) as client:
+        started = time.monotonic()
+        assert await Health(client, timeout_s=0.2).available() is False
+
+    assert time.monotonic() - started < 5
+
+
+# -- the server itself -----------------------------------------------------------------
+
+
+async def test_run_http_serves_on_the_configured_port(
+    bookstack_client: BookStackClient,
+    health_client: BookStackClient,
+    jwks_client: httpx2.AsyncClient,
+    fake_bookstack: FakeBookStack,
+    make_token: MakeToken,
+) -> None:
+    fake_bookstack.add("GET", "/api/system", SYSTEM)
+    settings = http_settings(port=find_available_port())
+    mcp = build_server(
+        settings,
+        bookstack_client,
+        system_info(),
+        tools=[list_tags],
+        auth=build_auth(settings, jwks_client=jwks_client),
+    )
+    base = f"http://127.0.0.1:{settings.port}"
+    serving = asyncio.create_task(run_http(mcp, settings, Health(health_client)))
+    try:
+        async with httpx2.AsyncClient(trust_env=False, timeout=10) as http:
+            async with asyncio.timeout(20):
+                while True:
+                    try:
+                        health = await http.get(f"{base}/health")
+                        break
+                    except httpx2.ConnectError:
+                        await asyncio.sleep(0.05)
+            refused = await http.post(f"{base}{MCP_PATH}", json=INITIALIZE, headers=MCP_HEADERS)
+            accepted = await http.post(
+                f"{base}{MCP_PATH}", json=INITIALIZE, headers=MCP_HEADERS | bearer(make_token())
+            )
+    finally:
+        serving.cancel()
+        await asyncio.wait([serving], timeout=10)
+
+    assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
+    assert "server" not in health.headers
+    assert refused.status_code == 401
+    assert accepted.status_code == 200

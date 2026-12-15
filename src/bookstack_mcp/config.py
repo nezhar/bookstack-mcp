@@ -31,6 +31,7 @@ __all__ = [
     "ScopeEntry",
     "Settings",
     "Toolset",
+    "Transport",
     "parse_scope",
 ]
 
@@ -153,6 +154,15 @@ class _BlankScope(PydanticBaseSettingsSource):
         return {}
 
 
+Transport = Literal["stdio", "http"]
+"""How the server speaks MCP (`BOOKSTACK_MCP_TRANSPORT`): over stdio, or over streamable HTTP."""
+
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+"""An OAuth scope name (RFC 6749, section 3.3)."""
+_HOST_NAME = re.compile(r"[a-z0-9*](?:[a-z0-9.*-]*[a-z0-9*])?|\[[0-9a-f:.]+\]")
+"""A host name for `BOOKSTACK_MCP_ALLOWED_HOSTS`: letters, digits, dots, dashes and `*`
+wildcards, or an IPv6 address in brackets."""
+
 # Secrets that also accept a `<NAME>_FILE` variable holding a path (Docker secrets).
 _SECRET_VARS = ("BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET")
 
@@ -216,6 +226,26 @@ class Settings(BaseSettings):
     )
     """The shelves and books the server may reach, or `None` for no limit."""
 
+    transport: Transport = Field(default="stdio", validation_alias="BOOKSTACK_MCP_TRANSPORT")
+    host: str = Field(default="127.0.0.1", min_length=1, validation_alias="BOOKSTACK_MCP_HOST")
+    """The address the HTTP transport listens on."""
+    port: int = Field(default=8000, ge=1, le=65535, validation_alias="BOOKSTACK_MCP_PORT")
+    public_url: str | None = Field(default=None, validation_alias="BOOKSTACK_MCP_PUBLIC_URL")
+    """The HTTP transport's public base URL, such as `https://mcp.example.com`."""
+    oauth_issuer: str | None = Field(default=None, validation_alias="BOOKSTACK_MCP_OAUTH_ISSUER")
+    """The Keycloak realm URL whose access tokens the HTTP transport accepts."""
+    oauth_audience: str | None = Field(
+        default=None, min_length=1, validation_alias="BOOKSTACK_MCP_OAUTH_AUDIENCE"
+    )
+    """The audience a token must carry; `None` for the public URL."""
+    oauth_required_scopes: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(), validation_alias="BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES"
+    )
+    allowed_hosts: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(), validation_alias="BOOKSTACK_MCP_ALLOWED_HOSTS"
+    )
+    """Host names besides the public URL's that requests may name in their `Host` header."""
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -276,9 +306,11 @@ class Settings(BaseSettings):
             data[var] = content
         return data
 
-    @field_validator("url")
+    @field_validator("url", "public_url", "oauth_issuer")
     @classmethod
-    def _check_url(cls, value: str) -> str:
+    def _check_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         value = value.strip()
         if not value:
             raise ValueError("must not be empty")
@@ -341,6 +373,70 @@ class Settings(BaseSettings):
                 "must be the path of an existing PEM file, or of a directory of certificates"
             )
         return value
+
+    @field_validator("public_url")
+    @classmethod
+    def _check_public_url(cls, value: str | None) -> str | None:
+        if value is not None and urlsplit(value).path:
+            raise ValueError(
+                "must be the server's base URL without a path, such as https://mcp.example.com"
+            )
+        return value
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def _lower_transport(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("host", "oauth_audience")
+    @classmethod
+    def _strip(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be empty")
+        return None if value is None else value.strip()
+
+    @field_validator("oauth_required_scopes", mode="before")
+    @classmethod
+    def _split_scopes(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = tuple(dict.fromkeys(name for name in value.replace(",", " ").split()))
+            for name in value:
+                if not _SCOPE_TOKEN.fullmatch(name):
+                    raise ValueError("must be OAuth scope names, separated by commas")
+        return value
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def _split_hosts(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            names = [name.strip().lower() for name in value.split(",")]
+            value = tuple(dict.fromkeys(name for name in names if name))
+            for name in value:
+                if name == "*" or not _HOST_NAME.fullmatch(name):
+                    raise ValueError(
+                        "must be host names without scheme, port or path, separated by commas "
+                        "(* is not allowed: it would turn the Host check off)"
+                    )
+        return value
+
+    @model_validator(mode="after")
+    def _check_http_transport(self) -> Self:
+        if self.transport == "http":
+            missing = [
+                var
+                for var, value in (
+                    ("BOOKSTACK_MCP_OAUTH_ISSUER", self.oauth_issuer),
+                    ("BOOKSTACK_MCP_PUBLIC_URL", self.public_url),
+                )
+                if value is None
+            ]
+            if missing:
+                raise ValueError(
+                    f"BOOKSTACK_MCP_TRANSPORT=http needs {' and '.join(missing)}: the HTTP "
+                    "transport only serves clients with an access token from the identity "
+                    "provider"
+                )
+        return self
 
     @model_validator(mode="after")
     def _strip_api_suffix(self) -> Self:

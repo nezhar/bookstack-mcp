@@ -54,6 +54,11 @@ ALLOWED_FIELDS: frozenset[str] = frozenset(
         "allow_delete",
         "attempts",
         "scope",
+        "sub",
+        "azp",
+        "listen",
+        "public_url",
+        "issuer",
     }
 )
 
@@ -65,7 +70,7 @@ _RECORD_ATTRS: frozenset[str] = frozenset(
 ) | {"message", "asctime", "taskName"}
 
 # Loggers of HTTP libraries that log full request URLs, query strings included.
-_QUIET_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2")
+_QUIET_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2", "uvicorn")
 
 # FastMCP installs its own (rich) handler on this logger; we route it through ours instead.
 _FASTMCP_LOGGER = "fastmcp"

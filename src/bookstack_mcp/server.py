@@ -36,6 +36,7 @@ from typing import Any
 
 import mcp_types as mt
 from fastmcp import Context, FastMCP
+from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms import Visibility
 from fastmcp.tools import Tool, ToolResult
@@ -103,9 +104,11 @@ def build_server(
     tools: Sequence[ToolSpec] | None = None,
     scope: Scope | None = None,
     late_system: LateSystem | None = None,
+    auth: AuthProvider | None = None,
 ) -> FastMCP[dict[str, Any]]:
     """Build the server. `tools` defaults to every tool in `bookstack_mcp.tools`, `scope` to
     the one `settings` configure (pass one to read its shelves first, or to set its clock).
+    `auth` checks the tokens of HTTP requests (`http_transport.build_auth`); stdio has none.
 
     While `system_info` is only assumed (`version_assumed`), the running server awaits
     `late_system` in the background and switches to the version it returns.
@@ -141,6 +144,7 @@ def build_server(
         instructions=INSTRUCTIONS,
         version=__version__,
         lifespan=lifespan,
+        auth=auth,
         middleware=[LenientArguments(), *([announcer] if announcer is not None else [])],
         on_duplicate="error",
         # Unexpected exceptions reach the model as a generic error; expected ones are
