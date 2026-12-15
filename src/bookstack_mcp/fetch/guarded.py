@@ -7,9 +7,14 @@
 - The host is resolved with `getaddrinfo`, in a thread, and every address it resolves to must be
   public (`public_address_problem`): `is_global`, and none of loopback, private, link-local
   (which covers `169.254.169.254`), multicast, reserved, unspecified, `100.64.0.0/10`,
-  `fc00::/7` or `fec0::/10`. An IPv6 address that carries an IPv4 address (IPv4-mapped,
-  IPv4-compatible, 6to4, Teredo, NAT64) is refused whatever the IPv4 address, the same on
-  every Python version.
+  `192.0.0.0/24`, `fc00::/7`, `fec0::/10` or `3fff::/20`, nor an IPv6 address with a zone ID.
+  The explicit ranges give the same answer on every Python version.
+- An address under the well-known NAT64 prefix `64:ff9b::/96`, which DNS64 gives IPv4-only hosts
+  on IPv6-only networks, is judged by the IPv4 address it carries. Any other IPv6 address that
+  carries an IPv4 address (IPv4-mapped, IPv4-compatible, 6to4, Teredo, the local-use NAT64
+  prefix `64:ff9b:1::/48`) is refused whatever the IPv4 address. A network-specific NAT64
+  prefix cannot be told from any other IPv6 address, so the IPv4 address behind one is not
+  checked.
 - The request goes to a checked address, never to the name, so the name cannot resolve to
   another address between the check and the connection. The `Host` header and, for `https`,
   the TLS server name and certificate check (httpcore2's `sni_hostname` request extension)
@@ -80,15 +85,19 @@ _IPV4_IN_IPV6 = (
     (ipaddress.IPv6Network("::/96"), "an IPv4-compatible IPv6 address"),
     (ipaddress.IPv6Network("2002::/16"), "a 6to4 address"),
     (ipaddress.IPv6Network("2001::/32"), "a Teredo address"),
-    (ipaddress.IPv6Network("64:ff9b::/96"), "a NAT64 address"),
-    (ipaddress.IPv6Network("64:ff9b:1::/48"), "a NAT64 address"),
+    (ipaddress.IPv6Network("64:ff9b:1::/48"), "a local-use NAT64 address"),
 )
 """IPv6 ranges whose addresses carry an IPv4 address that traffic may be passed on to."""
 
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+"""The well-known NAT64 prefix: the address stands for the IPv4 address in its last 32 bits."""
+
 _NOT_PUBLIC: tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str], ...] = (
     (ipaddress.IPv4Network("100.64.0.0/10"), "a shared (carrier-grade NAT) address"),
+    (ipaddress.IPv4Network("192.0.0.0/24"), "an IETF protocol assignment address"),
     (ipaddress.IPv6Network("fc00::/7"), "a unique local address"),
     (ipaddress.IPv6Network("fec0::/10"), "a site-local address"),
+    (ipaddress.IPv6Network("3fff::/20"), "a documentation address"),
 )
 """Ranges the `ipaddress` flags miss or, on some Python versions, call global."""
 
@@ -144,10 +153,16 @@ def public_address_problem(address: IPAddress) -> str | None:
     The IPv6 forms that carry an IPv4 address are named as such first (`::` and `::1` aside),
     since Python versions differ on whether, say, `::ffff:127.0.0.1` is a loopback address.
     """
-    if isinstance(address, ipaddress.IPv6Address) and int(address) > 1:
-        for network, problem in _IPV4_IN_IPV6:
-            if address in network:
-                return problem
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id:
+            return "an IPv6 address with a zone ID"
+        if address in _NAT64:
+            problem = public_address_problem(ipaddress.IPv4Address(int(address) & 0xFFFF_FFFF))
+            return None if problem is None else f"a NAT64 address of {problem}"
+        if int(address) > 1:
+            for network, problem in _IPV4_IN_IPV6:
+                if address in network:
+                    return problem
     if address.is_unspecified:
         return "an unspecified address"
     if address.is_loopback:

@@ -231,9 +231,19 @@ async def test_unresolvable_host_refused() -> None:
         ("2002:a00:1::1", "a 6to4 address"),
         ("2002:808:808::1", "a 6to4 address"),
         ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "a Teredo address"),
-        ("64:ff9b::a00:1", "a NAT64 address"),
-        ("64:ff9b::808:808", "a NAT64 address"),
-        ("64:ff9b:1::a00:1", "a NAT64 address"),
+        ("64:ff9b::808:808", None),  # the well-known NAT64 prefix, for a public IPv4 address
+        ("64:ff9b::a00:1", "a NAT64 address of a private address"),
+        ("64:ff9b::7f00:1", "a NAT64 address of a loopback address"),
+        ("64:ff9b::a9fe:a9fe", "a NAT64 address of a link-local address"),
+        ("64:ff9b::6440:1", "a NAT64 address of a shared (carrier-grade NAT) address"),
+        ("64:ff9b:1::a00:1", "a local-use NAT64 address"),
+        ("64:ff9b:1::808:808", "a local-use NAT64 address"),
+        ("192.0.0.1", "an IETF protocol assignment address"),
+        ("192.0.0.9", "an IETF protocol assignment address"),  # global on Python 3.12.4+
+        ("192.0.0.10", "an IETF protocol assignment address"),
+        ("3fff::1", "a documentation address"),
+        ("3fff:fff:ffff::1", "a documentation address"),
+        ("2606:4700:4700::1111%eth0", "an IPv6 address with a zone ID"),
         (PUBLIC, None),
         (PUBLIC_2, None),
         (PUBLIC_V6, None),
@@ -241,6 +251,20 @@ async def test_unresolvable_host_refused() -> None:
 )
 def test_public_address_problem(address: str, problem: str | None) -> None:
     assert public_address_problem(ipaddress.ip_address(address)) == problem
+
+
+async def test_ipv6_literal_with_a_zone_id_refused() -> None:
+    transport = FakeTransport(png)
+    message = await refused(
+        "http://[2606:4700:4700::1111%25eth0]/cat.png",
+        resolver=FakeResolver({}),
+        transport_factory=transport,
+    )
+    assert message == (
+        "Refused the URL: 2606:4700:4700::1111%25eth0 is an IPv6 address with a zone ID; "
+        "only public addresses can be fetched."
+    )
+    assert transport.requests == []
 
 
 # -- allowed ---------------------------------------------------------------------------
@@ -274,6 +298,22 @@ async def test_connection_pinned_with_port_and_international_name() -> None:
     assert str(request.url) == f"https://[{PUBLIC_V6}]:8443/cat.png"
     assert request.headers["Host"] == "xn--bcher-kva.example:8443"
     assert request.extensions["sni_hostname"] == "xn--bcher-kva.example"
+
+
+async def test_nat64_address_of_a_public_ipv4_address_allowed() -> None:
+    # On an IPv6-only network, DNS64 gives an IPv4-only host such addresses.
+    resolver = FakeResolver({"img.example": ["64:ff9b::5db8:d70e"]})  # 93.184.215.14
+    transport = FakeTransport(png)
+    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    [request] = transport.requests
+    assert str(request.url) == "https://[64:ff9b::5db8:d70e]/cat.png"
+    assert request.extensions["sni_hostname"] == "img.example"
+
+
+async def test_nat64_address_of_a_private_ipv4_address_refused() -> None:
+    resolver = FakeResolver({"img.example": ["64:ff9b::a9fe:a9fe"]})  # 169.254.169.254
+    message = await refused("https://img.example/cat.png", resolver=resolver)
+    assert "img.example resolves to a NAT64 address of a link-local address" in message
 
 
 async def test_plain_http_sends_no_server_name() -> None:
