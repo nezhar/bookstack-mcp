@@ -213,21 +213,29 @@ model to httpx2 yourself.
   fetching off. Declare the tool with `open_world=True`.
 - `FetchError` says why a URL was refused and reaches the model as a `ToolError` through
   `tool_call`; let it propagate. Never log the URL: its query string may hold a token.
-- What `fetch_image` enforces, so tools need not: `http` or `https`, a host, no user name or
-  password; every address the host resolves to is public (`public_address_problem`:
-  `is_global`, and none of loopback, private, link-local, multicast, reserved, unspecified,
-  `100.64.0.0/10`, `fc00::/7`, `fec0::/10`, nor an IPv6 address carrying an IPv4 one:
-  IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64); the request goes to the checked address
-  with the URL's host in the `Host` header and as the TLS server name (httpcore2's
-  `sni_hostname` request extension), so a second lookup cannot redirect it; at most 3
-  redirects, each checked the same way; no proxy from the environment, no `.netrc`, no
-  cookies; the body uncompressed, streamed and refused past `max_bytes`; only JPEG, PNG, GIF,
-  WebP and AVIF bodies by their magic bytes. `FetchedFile.filename` is the final URL's last
-  path segment, with the type's extension in place of any other (BookStack refuses an image
-  whose name has no image extension).
+- What `fetch_image` enforces, so tools need not: `http` or `https`, a host, port 80 or 443,
+  no user name or password; every address the host resolves to is public
+  (`public_address_problem`: `is_global`, and none of loopback, private, link-local,
+  multicast, reserved, unspecified, `100.64.0.0/10`, `192.0.0.0/24`, `fc00::/7`, `fec0::/10`,
+  `3fff::/20`, an IPv6 zone ID, nor an IPv6 address carrying an IPv4 one: IPv4-mapped,
+  IPv4-compatible, 6to4, Teredo, local-use NAT64; the well-known NAT64 prefix `64:ff9b::/96`
+  passes when its IPv4 address does, and a network-specific NAT64 prefix cannot be detected);
+  the request goes to the checked address with the URL's host in the `Host` header and as the
+  TLS server name (httpcore2's `sni_hostname` request extension), so a second lookup cannot
+  redirect it; a new transport for every request, so no connection is reused; an address
+  that does not connect within a bounded share of the time gives way to the next one; at most
+  3 redirects, each checked the same way, none from `https` to `http`; no proxy from the
+  environment, no `.netrc`, no cookies; the body uncompressed, streamed into one buffer and
+  refused past `max_bytes`; only JPEG, PNG, GIF, WebP and AVIF bodies by their magic bytes.
+  `FetchedFile.filename` is the final URL's last path segment, with the type's extension in
+  place of any other (BookStack refuses an image whose name has no image extension).
+- The filename's stem is cut to 100 characters, but that does not bound the name BookStack
+  stores: `ImageStorage::cleanImageFileName` runs it through `Str::slug`, which transliterates
+  Cyrillic, CJK and other scripts into longer Latin text. A tool that uploads the file checks
+  the length BookStack will store, or shortens the name itself.
 - Never loosen a rule for one tool. Another kind of file needs its own magic-byte check in
   `fetch/`, behind the same address checks.
-- Tests pass a fake `resolver` and `transport` and never reach the network
+- Tests pass a fake `resolver` and `transport_factory` and never reach the network
   (`tests/unit/test_fetch_guarded.py`); `tests/unit/test_fetch_tls.py` checks the TLS
   pinning through httpx2's real transport against a local server.
 
