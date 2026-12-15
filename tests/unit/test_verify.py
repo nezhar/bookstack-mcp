@@ -430,6 +430,7 @@ def test_full_html_replacement_detects_a_link_to_another_element() -> None:
 
 
 UPLOAD = "http://bs.test/uploads/images/gallery/2026-12/embedded-image-abcdefgh.png"
+DOT = "data:image/png;base64,iVBORw0KGgo="
 
 
 @pytest.mark.parametrize(
@@ -881,6 +882,22 @@ def test_chained_html_edits_of_an_embedded_image_verify_with_its_upload(another:
     # BookStack stores the image at the URL it uploaded it to.
     stored = after.replace("data:image/png;base64,iVBORw0KGgo=", UPLOAD)
     assert verify(stored, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edits"),
+    [
+        ("Intro\n\nIMAGE\n\nEnd", [Edit("IMAGE", f"![dot]({DOT})"), Edit("dot", "logo")]),
+        (f"Intro\n\n![dot]({DOT}) a b\n\nEnd", [Edit("a b", "c d"), Edit("End", "Fin")]),
+    ],
+)
+def test_chained_markdown_edits_by_an_embedded_image_verify_with_its_upload(
+    before: str, edits: list[Edit]
+) -> None:
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    # BookStack stores the image at the URL it uploaded it to.
+    assert verify(after.replace(DOT, UPLOAD), "markdown", checks).verified
 
 
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:

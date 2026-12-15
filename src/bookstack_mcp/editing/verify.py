@@ -436,7 +436,8 @@ def _around(
     stored as often, and the whole pieces of ``before`` around the text replaced there that
     ``after`` holds less often, each to be stored no more often.
 
-    For markdown, the lines the change touches. For HTML, the text pieces and start tags
+    For markdown, the lines the change touches, unless they hold an embedded image, whose
+    data URI BookStack replaces with the upload's URL. For HTML, the text pieces and start tags
     ``pieces_around`` gives, though not the start tags replaced: the changed text itself may
     cut through tags and character references, and BookStack's parser may drop, close or
     mend the tags it leaves. At most ``_MAX_AROUND`` pieces are counted, as each takes a
@@ -469,7 +470,7 @@ def _pieces_around(text: str, start: int, end: int, field: SourceField) -> list[
     if field == "html":
         return pieces_around(text, start, end)
     lines = text[text.rfind("\n", 0, start) + 1 : _line_end(text, end)]
-    return [(lines, False)] if lines.strip() else []
+    return [(lines, False)] if lines.strip() and not _embedded_image_uris(lines) else []
 
 
 def _kept[T](found: dict[tuple[str, bool], T | None]) -> list[T]:
