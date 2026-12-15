@@ -538,7 +538,7 @@ def _page(text: str) -> _Page:
     length = 0
     nested = True
     as_text: str | None = None  # the open element libxml2 2.14 reads the content of as text
-    holding = False  # whether libxml2 before 2.15 holds what follows in a void element
+    holding = ""  # the void element libxml2 before 2.15 holds what follows in, if any
 
     def close() -> None:
         closed, entry = open_elements.pop()
@@ -554,7 +554,7 @@ def _page(text: str) -> _Page:
                 nested = False
         if holding:
             if isinstance(token, _End):
-                holding = token.name not in _VOID_FROM_2_15 and not open_names.get(token.name)
+                holding = "" if token.name == holding or open_names.get(token.name) else holding
             elif not isinstance(token, _Verbatim):
                 nested = False
         if isinstance(token, _End):
@@ -604,7 +604,8 @@ def _page(text: str) -> _Page:
         kept = sorted((name, value) for name, value in token.attributes if name != "id")
         page.append(_Start(token.name, tuple(kept)))
         if token.name in _VOID:
-            holding = holding or (token.name in _VOID_FROM_2_15 and not token.closed)
+            if not holding and token.name in _VOID_FROM_2_15 and not token.closed:
+                holding = token.name
             continue
         if token.closed:
             page.append(_End(token.name))

@@ -416,6 +416,8 @@ def test_pieces_around_a_change(
         # What follows a void element libxml2 before 2.15 does not know as such is in it.
         ("<p>a<wbr>b</p>", False),
         ("<video><source src='/a'></video><p>a<wbr></p>", True),
+        ("<p>a<embed src='/x'></embed>b</p>", True),
+        ("<p>a<embed src='/x'></track>b</p>", False),  # only its own end tag closes it
     ],
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
