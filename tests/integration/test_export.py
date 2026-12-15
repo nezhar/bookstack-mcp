@@ -3,8 +3,8 @@
 The scope tests also prove what the check in tools/export.py is built for: BookStack resolves page
 includes in rendered exports, the markdown export of a page or chapter keeps them as written, a
 book's markdown export renders the HTML pages at its top level and shows the markdown of the
-others, the page id is PHP's intval of the tag's text, and text around tags can join into a new
-tag.
+others, the page id is PHP's intval of the tag's text, text around tags can join into a new tag,
+and the HTML export of a chapter or book shows the id of each page and chapter in it.
 """
 
 from __future__ import annotations
@@ -285,7 +285,7 @@ async def test_items_outside_fail_like_missing_ones(
     outside = {"page": books.outside_page, "chapter": books.outside_chapter, "book": books.outside}
     async with _mcp(bookstack, scope=books.scope) as mcp:
         for kind, item_id in outside.items():
-            for fmt in ("markdown", "pdf"):
+            for fmt in ("markdown", "pdf") if kind == "page" else ("html",):
                 message = await error(mcp, kind=kind, id=item_id, format=fmt)
                 assert message == missing[kind]
                 assert SECRET not in message
@@ -299,12 +299,42 @@ async def test_rendered_exports_inside_the_scope_without_includes(
     create(admin_client, "/pages", chapter_id=chapter["id"], name="Deeper", html="<p>Deep.</p>")
     async with _mcp(bookstack, scope=books.scope) as mcp:
         html = await out(mcp, kind="page", id=page["id"], format="html")
-        text = await out(mcp, kind="book", id=books.inside, format="plaintext")
-        pdf = await call(mcp, kind="chapter", id=chapter["id"], format="pdf")
+        text = await out(mcp, kind="page", id=page["id"], format="plaintext")
+        book = await out(mcp, kind="book", id=books.inside, format="html")
+        pdf = await call(mcp, kind="page", id=page["id"], format="pdf")
     # The pages are listed again after each export and must not have changed.
-    assert "Clean." in html["content"]
-    assert "Clean." in text["content"] and "Deep." in text["content"]
+    assert "Clean." in html["content"] and "Clean." in text["content"]
+    assert "Clean." in book["content"] and "Deep." in book["content"]
     assert pdf.structured_content["mime_type"] == "application/pdf"
+
+
+async def test_chapter_and_book_exports_without_page_ids_are_refused(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, books: Books
+) -> None:
+    # Under a scope a chapter or book is exported only as HTML, which shows the id of each page
+    # in it (test_html_exports_show_the_id_of_each_page_and_chapter); the other formats do not.
+    chapter = create(admin_client, "/chapters", book_id=books.inside, name="Plain chapter")
+    create(admin_client, "/pages", chapter_id=chapter["id"], name="Plain", markdown="Plain.")
+    items = {"chapter": chapter["id"], "book": books.inside}
+    async with _mcp(bookstack, scope=books.scope) as mcp:
+        refusals = {
+            (kind, fmt): await error(mcp, kind=kind, id=item_id, format=fmt)
+            for kind, item_id in items.items()
+            for fmt in ("markdown", "plaintext", "pdf")
+        }
+        html = [
+            await out(mcp, kind=kind, id=item_id, format="html") for kind, item_id in items.items()
+        ]
+    async with _mcp(bookstack) as plain:
+        text = await out(plain, kind="chapter", id=chapter["id"], format="plaintext")
+
+    for (kind, fmt), message in refusals.items():
+        assert message.startswith(
+            f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in "
+            f'format "html". Its "{fmt}" export does not show which pages it holds'
+        )
+    assert all("Plain." in result["content"] for result in html)
+    assert "Plain." in text["content"]
 
 
 async def test_html_exports_show_the_id_of_each_page_and_chapter(
@@ -404,14 +434,7 @@ async def test_book_markdown_renders_html_pages_at_the_top_level(
     # Only the page at the top level is rendered; the chapter's page keeps its tag.
     assert book_md.count(SECRET) == 1
     assert SECRET not in chapter_md
-
-    async with _mcp(bookstack, scope=books.scope) as mcp:
-        message = await error(mcp, kind="book", id=books.inside, format="markdown")
-        allowed = await out(mcp, kind="chapter", id=chapter["id"], format="markdown")
-    assert message.startswith("Export refused: page ")
-    assert "BookStack's markdown export of a book renders its pages" in message
-    assert SECRET not in message
-    assert "# Deep" in allowed["content"]
+    assert "# Deep" in chapter_md
 
 
 async def test_book_markdown_keeps_the_include_tags_of_markdown_pages(
@@ -423,17 +446,9 @@ async def test_book_markdown_keeps_the_include_tags_of_markdown_pages(
     )  # fmt: skip
     # A book's markdown export shows a markdown page's stored markdown, not its rendered HTML.
     book_md = bookstack_export(admin_client, f"/books/{books.inside}/export/markdown")
+    assert "Our notes." in book_md
     assert books.tag in book_md
     assert SECRET not in book_md
-
-    async with _mcp(bookstack, scope=books.scope) as mcp:
-        allowed = await out(mcp, kind="book", id=books.inside, format="markdown")
-        refused = await error(mcp, kind="book", id=books.inside, format="plaintext")
-    assert "Our notes." in allowed["content"]
-    assert books.tag in allowed["content"]
-    assert SECRET not in allowed["content"]
-    assert refused.startswith("Export refused: page ")
-    assert SECRET not in refused
 
 
 async def test_text_that_joins_into_an_include_is_refused(

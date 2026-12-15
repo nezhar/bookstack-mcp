@@ -157,6 +157,9 @@ async def rename_page(
     chapter keep include tags as written. A tool that must render refuses pages that may hold an
     include at all, as `export` does with `content/includes.py`: reading tags the way BookStack
     does (PHP `intval` ids, libxml2's parse, `<meta charset>`) is too easy to get wrong.
+  - Content of several pages must show which pages it holds, so that one moved into the item
+    and out again while BookStack makes it is caught: `export` checks the page and chapter ids
+    in a chapter's or book's HTML export, and refuses its other formats while a scope is set.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns
