@@ -200,6 +200,46 @@ async def test_malformed_url_refused(url: str, problem: str) -> None:
     assert transport.requests == []
 
 
+async def test_empty_resolution_refused() -> None:
+    transport = FakeTransport(png)
+    message = await refused(
+        "http://img.example/",
+        resolver=FakeResolver({"img.example": []}),
+        transport_factory=transport,
+    )
+    assert message == "Could not resolve img.example."
+    assert transport.opened == 0
+
+
+def _addrinfo(*addresses: str) -> list[tuple[Any, ...]]:
+    return [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (a, 443, 0, 0))
+        if ":" in a
+        else (socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 443))
+        for a in addresses
+    ]
+
+
+async def test_system_resolver_gives_every_address_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    def getaddrinfo(*args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        calls.append((*args, kwargs))
+        return _addrinfo(PUBLIC_V6, PUBLIC, PUBLIC, PUBLIC_2)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    assert await resolve("img.example", 443) == [PUBLIC_V6, PUBLIC, PUBLIC_2]
+    assert calls == [("img.example", 443, {"type": socket.SOCK_STREAM})]
+
+
+async def test_system_resolver_every_address_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _addrinfo(PUBLIC, "10.0.0.5"))
+    transport = FakeTransport(png)
+    message = await refused("https://img.example/cat.png", transport_factory=transport)
+    assert "img.example resolves to a private address" in message
+    assert transport.requests == []
+
+
 async def test_unresolvable_host_refused() -> None:
     message = await refused("http://nowhere.example/", resolver=FakeResolver({}))
     assert message == "Could not resolve nowhere.example."
@@ -470,6 +510,36 @@ async def test_no_other_address_tried_after_other_errors(
 
 
 # -- redirects -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_redirect_statuses_followed(status: int) -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/old":
+            return httpx2.Response(status, headers={"Location": "/new.png"})
+        return png(request)
+
+    transport = FakeTransport(handler)
+    fetched = await fetch_image(
+        "https://img.example/old", resolver=resolver, transport_factory=transport
+    )
+    assert fetched.filename == "new.png"
+    assert [r.url.path for r in transport.requests] == ["/old", "/new.png"]
+
+
+@pytest.mark.parametrize("status", [300, 304, 305])
+async def test_other_3xx_statuses_not_followed(status: int) -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    transport = FakeTransport(
+        lambda request: httpx2.Response(status, headers={"Location": "/new.png"})
+    )
+    message = await refused(
+        "https://img.example/old", resolver=resolver, transport_factory=transport
+    )
+    assert message == f"img.example answered HTTP {status}; check the URL."
+    assert len(transport.requests) == 1
 
 
 async def test_redirect_to_a_private_address_refused() -> None:
