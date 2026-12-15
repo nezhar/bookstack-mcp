@@ -23,6 +23,16 @@ from .growth import assert_linear
         # libxml2 knows HTML 4's named references: no others, and `&lang;` as U+2329.
         ("&AMP; &check; &lang; &apos;", "&amp;AMP; &amp;check; \u2329 '"),
         ('<p title="&AMP; &lang;">x</p>', '<p title="&amp;AMP; \u2329">x</p>'),
+        # A numeric one as the character it numbers, 128 to 159 too, or nothing where XML
+        # does not allow that character.
+        (
+            "&#128;&#x9F; &#0;&#00;&#x0;&#1;&#12;&#xD800;&#xFFFE;&#x110000;&#99999999;x",
+            "\x80\x9f x",
+        ),
+        (
+            '<p title="&#150;&#x7F;&#xFDD0;&#x10FFFF;">x</p>',
+            '<p title="\x96\x7f\ufdd0\U0010ffff">x</p>',
+        ),
         ('<input type=checkbox checked="checked">', '<input type="checkbox" checked="">'),
         ('<a href=" a b" name="x y">l</a>', '<a href="a%20b" name="x%20y">l</a>'),
         ('<p class="a" class="b">x</p>', '<p class="a">x</p>'),
@@ -36,6 +46,15 @@ from .growth import assert_linear
 )
 def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> None:
     assert markup(text) == expected
+
+
+def test_page_with_a_reference_from_128_to_159_is_the_page_bookstack_stores() -> None:
+    sent = '<h2>X&#128;Y</h2><p><a href="#bkmrk-h" title="t&#128;">to</a></p>'
+    stored = (
+        '<h2 id="bkmrk-x%C2%80y">X\x80Y</h2>'
+        '<p id="bkmrk-to"><a href="#bkmrk-h" title="t\x80">to</a></p>'
+    )
+    assert same_page(stored, sent)
 
 
 @pytest.mark.parametrize(

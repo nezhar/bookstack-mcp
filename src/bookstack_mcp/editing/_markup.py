@@ -584,9 +584,28 @@ def references_decoded(text: str) -> str:
 def _decoded(reference: re.Match[str]) -> str:
     text = reference.group(0)
     if text[1] == "#":
-        return html.unescape(text)
+        # libxml2 up to 2.13 decodes the character the reference numbers, from 128 to 159 too
+        # (HTML5 maps those to others), and drops one XML does not allow, such as NUL, a
+        # surrogate or one past U+10FFFF.
+        digits = text[2:].rstrip(";")
+        hexadecimal = digits[0] in "xX"
+        digits = digits[1:] if hexadecimal else digits
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 7:  # past U+10FFFF
+            return ""
+        number = int(digits, 16 if hexadecimal else 10)
+        return chr(number) if _xml_character(number) else ""
     code = _NAMED_REFERENCES.get(text[1:-1])
     return text if code is None else chr(code)
+
+
+def _xml_character(code: int) -> bool:
+    return (
+        code in (0x9, 0xA, 0xD)
+        or 0x20 <= code <= 0xD7FF
+        or 0xE000 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0x10FFFF
+    )
 
 
 def _bookstack_id(name: str, value: str) -> bool:
