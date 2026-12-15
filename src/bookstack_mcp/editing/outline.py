@@ -199,7 +199,8 @@ class MarkdownRules:
     astral_references: bool = False
     """Whether a numeric character reference may stand for any character up to U+10FFFF,
     and one for a surrogate for U+FFFD (from 2.10.9, BookStack 26.12). Before, one past
-    U+2FFFF stands for U+FFFD, and one for a surrogate shows nothing."""
+    U+2FFFF stands for U+FFFD, one for a surrogate shows nothing, and a decimal one of more
+    than one zero ("&#00;") stands for NUL."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -1212,6 +1213,8 @@ def _entity_text(entity: str, rules: MarkdownRules) -> str:
         # Before 2.10.9 league/commonmark writes a surrogate as bytes that are no UTF-8.
         return "\ufffd" if rules.astral_references else ""
     if not 0 < code <= (0x10FFFF if rules.astral_references else 0x2FFFF):
+        if code == 0 and len(digits) > 1 and digits[0] not in "xX" and not rules.astral_references:
+            return " "  # NUL ("&#00;"), which libxml2 reads as a space
         return "\ufffd"
     if (code < 0x20 and code not in (0x9, 0xA, 0xD)) or code in (0xFFFE, 0xFFFF):
         return ""

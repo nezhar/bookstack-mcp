@@ -870,6 +870,17 @@ def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -
 
 
 @pytest.mark.parametrize(
+    ("version", "text"), [("26.09.3", "a b c d"), ("26.12", "a\ufffdb c\ufffdd")]
+)
+def test_decimal_reference_of_zeros_is_a_space_before_26_12(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.9 (BookStack 26.12) "&#00;" stands for NUL, which libxml2
+    # reads as a space in a run of text. "&#0;" and "&#x00;" stand for U+FFFD.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## a&#00;b c&#000;d\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
     ("version", "text"),
     [("26.09.3", "a \ufffd b c"), ("26.12", "a \U00030000 b \ufffd c")],
 )
