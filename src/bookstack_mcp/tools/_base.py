@@ -32,6 +32,7 @@ from bookstack_mcp.client.errors import BookStackError, BookStackValidationError
 from bookstack_mcp.config import Settings, Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import EditingError
+from bookstack_mcp.fetch.guarded import FetchError
 from bookstack_mcp.logs import request_scope
 from bookstack_mcp.scope import Scope, ScopeError
 
@@ -219,7 +220,7 @@ def to_tool_error(exc: Exception) -> ToolError | None:
     """The `ToolError` for an expected failure, or `None` for an unexpected one.
 
     BookStack errors keep the status, BookStack's message, its field errors and the hint.
-    Editing, chunk and scope errors already say what is wrong and how to fix it.
+    Editing, chunk, scope and URL fetch errors already say what is wrong and how to fix it.
     """
     if isinstance(exc, BookStackError):
         status = f" (HTTP {exc.status})" if exc.status is not None else ""
@@ -229,7 +230,7 @@ def to_tool_error(exc: Exception) -> ToolError | None:
             parts.append(f"Field errors: {fields}.")
         parts.append(f"Hint: {exc.hint}")
         return ToolError(" ".join(parts), log_level=logging.WARNING)
-    if isinstance(exc, EditingError | InvalidChunkRequest | ScopeError):
+    if isinstance(exc, EditingError | InvalidChunkRequest | ScopeError | FetchError):
         return ToolError(str(exc), log_level=logging.WARNING)
     return None
 

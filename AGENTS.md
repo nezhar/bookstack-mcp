@@ -19,7 +19,7 @@ All code lives under `src/bookstack_mcp/`:
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
 - `editing/` holds pure functions for page source, outline, grep, find-and-replace, append and verification.
 - `content/` builds the markdown view (`markdown_view.py`) and chunks (`chunk.py`), tells whether stored page content may hold a page include (`includes.py`), and finds the stored images HTML refers to (`images.py`).
-- `fetch/` is the SSRF-guarded URL fetcher.
+- `fetch/guarded.py` is the SSRF-guarded URL fetcher (`fetch_image`); see "Fetching URLs" below.
 - `resources.py` holds the MCP resources (`bookstack://page/{page_id}`, `bookstack://book/{book_id}`, `bookstack://instance`), `prompts.py` the MCP prompts; `build_server` registers both.
 
 Outside the package: `scripts/gen_tool_docs.py` generates `docs/tools.md`, the tool reference,
@@ -202,6 +202,34 @@ Use `raise_on_error=False` on `call_tool` to inspect an error result. These test
 behaviour and error mapping only; what BookStack does is proven by integration tests.
 Pass `scope="book:1=write"` (any settings field) to `make_server` to test a tool under a
 scope; `tests/protocol/test_scope.py` shows the patterns.
+
+### Fetching URLs
+
+A tool that takes a URL to fetch (such as an image to upload) fetches it with
+`fetch.guarded.fetch_image(url, max_bytes=...)` and nothing else: never hand a URL from the
+model to httpx2 yourself.
+
+- Call `require_url_fetch(deps.settings)` first: `BOOKSTACK_MCP_URL_FETCH=false` turns
+  fetching off. Declare the tool with `open_world=True`.
+- `FetchError` says why a URL was refused and reaches the model as a `ToolError` through
+  `tool_call`; let it propagate. Never log the URL: its query string may hold a token.
+- What `fetch_image` enforces, so tools need not: `http` or `https`, a host, no user name or
+  password; every address the host resolves to is public (`public_address_problem`:
+  `is_global`, and none of loopback, private, link-local, multicast, reserved, unspecified,
+  `100.64.0.0/10`, `fc00::/7`, `fec0::/10`, nor an IPv6 address carrying an IPv4 one:
+  IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64); the request goes to the checked address
+  with the URL's host in the `Host` header and as the TLS server name (httpcore2's
+  `sni_hostname` request extension), so a second lookup cannot redirect it; at most 3
+  redirects, each checked the same way; no proxy from the environment, no `.netrc`, no
+  cookies; the body uncompressed, streamed and refused past `max_bytes`; only JPEG, PNG, GIF,
+  WebP and AVIF bodies by their magic bytes. `FetchedFile.filename` is the final URL's last
+  path segment, with the type's extension in place of any other (BookStack refuses an image
+  whose name has no image extension).
+- Never loosen a rule for one tool. Another kind of file needs its own magic-byte check in
+  `fetch/`, behind the same address checks.
+- Tests pass a fake `resolver` and `transport` and never reach the network
+  (`tests/unit/test_fetch_guarded.py`); `tests/unit/test_fetch_tls.py` checks the TLS
+  pinning through httpx2's real transport against a local server.
 
 ### Commits
 
