@@ -1076,6 +1076,14 @@ def test_html_edit_of_an_id_beside_an_empty_list_item_is_checked_by_ids() -> Non
     assert not verify(after.replace("bkmrk-z", "bkmrk-a"), "html", checks).verified
 
 
+@pytest.mark.parametrize("tag", ["<span>", "<!-- note -->", "</b>"])
+def test_chained_html_edit_that_writes_text_against_a_tag_is_checked(tag: str) -> None:
+    # Read on across the tag, the page shows the written text without the edit too.
+    before = f'<p id="bkmrk-x"><b>Alpha {tag}Beta</b></p><h2 id="bkmrk-beta">Beta</h2>'
+    edits = [Edit("Alpha ", "Alpha Beta"), Edit("Beta</h2>", "Gamma</h2>")]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'

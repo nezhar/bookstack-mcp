@@ -176,6 +176,8 @@ _PCRE_SPACES = re.compile(r"[ \t\n\x0b\x0c\r]+")
 _NUMBER = re.compile(r"[1-9][0-9]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _ESCAPED = re.compile(r"&(?:amp|lt);")
+# Between the pieces of text ``shown_text`` reads apart.
+_APART = "\x00"
 # A `&#` that starts no numeric character reference.
 _BAD_NUMERIC = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
 # A start tag written plainly: a name, then attributes with a value in quotes, one without
@@ -245,10 +247,14 @@ def bookstack_ids(text: str) -> frozenset[str]:
 @functools.lru_cache(maxsize=8)
 def shown_text(text: str) -> str:
     """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
-    declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    declarations, scripts or styles, character references decoded and whitespace collapsed.
+
+    Each piece of text, from one tag, comment or declaration to the next, stands apart, with
+    a NUL (which libxml2 reads in no text) between two: text that one piece holds is found
+    in it, but not text that only reads on across a tag."""
     if "<" not in text and "&" not in text:  # text only, as it reads
         return _SPACE.sub(" ", text).strip()
-    shown = "".join(
+    shown = _APART.join(
         _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
         for token in _tokens(text)
         if isinstance(token, _Text)
