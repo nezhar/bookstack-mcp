@@ -747,6 +747,69 @@ def test_code_span_in_heading_keeps_its_content() -> None:
     assert find_section(outline, "List<T>") is outline[0]
 
 
+@pytest.mark.parametrize(
+    ("heading", "text"),
+    [
+        # An autolink shows its address; a "<" that starts no raw HTML is text.
+        ("## Go <https://e.x> now", "Go https://e.x now"),
+        ("## Mail <a@b.co> or <mailto:a@b.co>", "Mail a@b.co or mailto:a@b.co"),
+        ("## u <http://a?b&amp;c> v", "u http://a?b&amp;c v"),
+        ("## 1 < 2 > 0", "1 < 2 > 0"),
+        ("## Map<String, Integer>", "Map<String, Integer>"),
+        ("## <1a> <a_b> <a:b>", "<1a> <a_b> <a:b>"),
+        ("## a <!x b <? c <!-- d", "a <!x b <? c <!-- d"),
+        ("## a <!1> b <! c> d <!X>", "a <!1> b <! c> d"),
+        # Raw HTML is not shown: tags, comments, processing instructions, declarations and
+        # CDATA sections, each to its end.
+        ("## a<b>c</b>d <br/> <a href='x' title=\"<b>\">e</a>", "acd e"),
+        ("## c <!-- <b> --> d <?pi?> e <!DOCTYPE x> f <![CDATA[g]]> h", "c d e f h"),
+        ("## <!-->a <!---> b", "a b"),
+        ("Title <span\nclass=x> z\n---", "Title z"),
+        # A browser ends a processing instruction or CDATA section at its first ">".
+        ("## a <? x > b ?> c <![CDATA[ y > z ]]>", "a b ?> c z ]]>"),
+    ],
+)
+def test_heading_text_is_the_text_bookstack_shows(heading: str, text: str) -> None:
+    outline = build_outline(heading + "\n", "markdown")
+    assert [h.text for h in outline] == [text]
+    assert find_section(outline, text) is outline[0]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"), [("26.05.5", "A <B>x</B> <b CLASS=y>z"), ("26.09", "A x z")]
+)
+def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.3 (BookStack 26.09) raw HTML in a line of text names its
+    # tag and attributes in lower case only.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## A <B>x</B> <b CLASS=y>z</b>\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "<",
+        "<!--",
+        "<?",
+        "<![CDATA[",
+        "<!x",
+        "<a b='",
+        '<a b="',
+        "<a b ",
+        "<http://x",
+        "<a@b",
+        "<? > ",
+        "\\<",
+    ],
+)
+def test_heading_text_with_many_openers_of_raw_html_is_read_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        return f"## {unit * count}x\n{unit * count}\n---\n## {unit * count}?>-->]]>\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
 API = (
     "# API\n## GET /books\n### Example\nget\n### Notes\n"
     "## POST /books\n### Example\npost\n### Notes\n"

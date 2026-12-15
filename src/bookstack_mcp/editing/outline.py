@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from bookstack_mcp.editing._text import plain_text
+from bookstack_mcp.editing._text import plain_text, untagged_text, without_tags
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.source import SourceField
 
@@ -42,6 +42,28 @@ _MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|(\d{1,9})[.)])(?=[ \t]|$)")
 _MD_QUOTE = re.compile(r" {0,3}> ?")
 _MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 _MD_MASKED = re.compile("\x00(\\d+)\x00")
+# In a line of text a "<" starts an autolink, shown as its address, or raw HTML, not shown
+# (league/commonmark's AutolinkParser, then HtmlInlineParser); else it is text, as it is after
+# a backslash. Comments, processing instructions, declarations and CDATA run to their end.
+_MD_ESCAPE_OR_LT = re.compile(r"\\[\s\S]|<")
+_MD_AUTOLINK = re.compile(
+    r"<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]++@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*+"
+    r"|[A-Za-z][A-Za-z0-9.+-]{1,31}:[^<>\x00-\x20]*+)>"
+)
+
+
+def _inline_tag(letters: str) -> re.Pattern[str]:
+    """An open or closing tag, its tag and attribute names made of ``letters``, digits and
+    some punctuation (RegexHelper::PARTIAL_OPENTAG, PARTIAL_CLOSETAG)."""
+    space = r"[ \t\n\x0b\x0c\r]"
+    name = rf"[{letters}][{letters}0-9-]*+"
+    value = r"""(?:[^"'=<>`\x00-\x20]++|'[^']*+'|"[^"]*+")"""
+    attribute = rf"{space}++[{letters}_:][{letters}0-9:._-]*+(?:{space}*+={space}*+{value})?+"
+    return re.compile(rf"<(?:{name}(?:{attribute})*+{space}*+/?>|/{name}{space}*+>)")
+
+
+_MD_INLINE_TAGS = {False: _inline_tag("a-z"), True: _inline_tag("A-Za-z")}
 # A fence: a backtick fence's info string may not hold a backtick ("```a`b" is a code span).
 _MD_FENCE = re.compile(r" {0,3}(?:(`{3,})(?=[^`]*$)|(~{3,}))")
 _MD_FENCE_CLOSE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
@@ -159,6 +181,10 @@ class MarkdownRules:
     of any length (from 2.10.9, BookStack 26.12). Before, a title of 6,144 bytes or more on
     a line, or such a destination of 8,192 or more, ends the definition: PHP's regex engine
     gives up on it."""
+    any_case_tags: bool = False
+    """Whether raw HTML in a line of text, such as a heading's, may name its tag and its
+    attributes in upper case ("<B>"), as CommonMark has it (from 2.10.3, BookStack 26.09).
+    Before, only lower case names make a tag: "<B>" is text."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -814,7 +840,7 @@ def _scan_blocks(
         if content and (underline := _MD_SETEXT.match(rest)):
             if blocks.found is not None:
                 level = 1 if underline.group(1)[0] == "=" else 2
-                title = _heading_text("\n".join(para.content()))
+                title = _heading_text("\n".join(para.content()), rules)
                 items = list(zip(blocks.lists, blocks.item_ends, strict=True))
                 blocks.found.append((level, title, None, para.offset, here + len(line), items))
             blocks.para = None
@@ -886,7 +912,7 @@ def _scan_blocks(
             blocks.html = (closes, column)
     elif kind == "atx":
         if (heading := _MD_HEADING.match(rest)) and blocks.found is not None:
-            title = _heading_text(heading.group(2))
+            title = _heading_text(heading.group(2), rules)
             items = list(zip(blocks.lists, blocks.item_ends, strict=True))
             blocks.found.append((len(heading.group(1)), title, None, here, here + len(line), items))
     elif kind is None and rest.strip(" \t"):
@@ -1070,16 +1096,75 @@ def strip_html_comments(fragment: str) -> str:
     return _HTML_COMMENT.sub("", fragment)
 
 
-def _heading_text(source: str) -> str:
-    """Markdown heading text: tags stripped and entities decoded, except inside code spans."""
-    spans: list[str] = []
+def _heading_text(source: str, rules: MarkdownRules) -> str:
+    """Markdown heading text as it shows: raw HTML left out, an autolink as its address, and
+    entities decoded, except inside code spans and autolinks."""
+    kept: list[str] = []
 
-    def mask(match: re.Match[str]) -> str:
-        spans.append(match.group(0))
-        return f"\x00{len(spans) - 1}\x00"
+    def keep(text: str) -> str:
+        kept.append(text)
+        return f"\x00{len(kept) - 1}\x00"
 
-    text = plain_text(_MD_CODE_SPAN.sub(mask, source))
-    return _MD_MASKED.sub(lambda m: spans[int(m.group(1))], text)
+    text = _MD_CODE_SPAN.sub(lambda m: keep(m.group(0)), source)
+    tag = _MD_INLINE_TAGS[rules.any_case_tags]
+    last: dict[str, int] = {}  # where each terminator of raw HTML last occurs
+    pieces: list[str] = []
+    copied = at = 0
+    while (found := _MD_ESCAPE_OR_LT.search(text, at)) is not None:
+        at = found.end()
+        if found.group() != "<":
+            continue  # an escaped character is text, a "<" too
+        start = found.start()
+        if link := _MD_AUTOLINK.match(text, start):
+            pieces += [text[copied:start], keep(link.group(1))]
+            copied = at = link.end()
+        elif (raw := _raw_html(text, start, tag, last)) is not None:
+            end, shown = raw
+            pieces += [text[copied:start], shown]
+            copied = at = end
+    pieces.append(text[copied:])
+    shown = untagged_text("".join(pieces))
+    return _MD_MASKED.sub(lambda m: kept[int(m.group(1))], shown)
+
+
+def _raw_html(
+    text: str, start: int, tag: re.Pattern[str], last: dict[str, int]
+) -> tuple[int, str] | None:
+    """Where raw HTML starting at the "<" at ``text[start]`` ends, and the text of it a
+    browser shows; ``None`` when no raw HTML starts there.
+
+    A comment, processing instruction, declaration or CDATA section runs to its terminator.
+    ``last`` keeps where each terminator last occurs, so an opener with none after it is
+    turned down at once; one with a terminator after it ends there, and is passed.
+    """
+    if text.startswith("<!-->", start):
+        return start + 5, ""
+    if text.startswith("<!--->", start):
+        return start + 6, ""
+    if text.startswith("<!--", start):
+        after, terminator = start + 4, "-->"
+    elif text.startswith("<?", start):
+        after, terminator = start + 2, "?>"
+    elif text.startswith("<![CDATA[", start):
+        after, terminator = start + 9, "]]>"
+    elif text.startswith("<!", start):
+        letter = text[start + 2 : start + 3]
+        if not (letter.isascii() and letter.isalpha()):
+            return None
+        after, terminator = start + 3, ">"  # a declaration
+    else:
+        found = tag.match(text, start)
+        return None if found is None else (found.end(), "")
+    if terminator not in last:
+        last[terminator] = text.rfind(terminator)
+    if last[terminator] < after:
+        return None
+    end = text.find(terminator, after) + len(terminator)
+    if terminator in ("-->", ">"):
+        return end, ""
+    # In HTML a browser ends a processing instruction or CDATA section at its first ">",
+    # and reads the rest as HTML: its tags are not shown, its text is.
+    return end, without_tags(text[text.find(">", start) + 1 : end])
 
 
 def _html_headings(text: str) -> list[_RawHeading]:

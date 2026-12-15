@@ -74,5 +74,6 @@ class Features:
                 strict_destinations=v >= (26, 12, 0),
                 definitions_interrupt=v >= (26, 12, 0),
                 long_definitions=v >= (26, 12, 0),
+                any_case_tags=v >= (26, 9, 0),
             ),
         )
