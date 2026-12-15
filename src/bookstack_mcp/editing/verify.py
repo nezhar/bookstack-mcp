@@ -296,7 +296,8 @@ def _replay(
 
     Returns, for each edit, whether the text holds more of its new text after it than
     before it, and less of its old text; and where ``after`` differs from ``before``: the
-    start and end of the text written at each change, or the place of a deletion.
+    start and end of the text written at each change (or the place of a deletion), and of
+    the text of ``before`` it replaced (or the place of an insertion).
     """
     text = before
     # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
