@@ -1135,6 +1135,22 @@ def test_chained_html_edit_that_writes_text_against_a_tag_is_checked(tag: str) -
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+def test_chained_html_edit_lost_where_text_reads_on_across_a_written_tag_is_unverified() -> None:
+    before = '<h2 id="bkmrk-gammax-y">gamma<b>x y</b></h2><h2 id="bkmrk-beta">beta</h2>'
+    edits = [
+        Edit("kmrk-gammax-y", "<b>alpha"),
+        Edit('>alpha"', ""),
+        Edit("a<b>x y</b>", "<b>alpha</b>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The second edit was not stored: the text the third took reads on across the tag it
+    # wrote. (Stored as sent, the heading's id holds what the edits wrote, and BookStack
+    # gives it a new one: that page cannot be told from others either.)
+    lost = '<h2 id="bkmrk-gammalpha">gamm<b>alpha</b></h2><h2 id="bkmrk-beta">beta</h2>'
+    assert not verify(lost, "html", checks).verified
+
+
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'

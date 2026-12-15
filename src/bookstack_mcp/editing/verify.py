@@ -47,6 +47,7 @@ from bookstack_mcp.editing._markup import (
     kept_ids_around,
     markup,
     pieces_around,
+    read_on,
     same_page,
     shown_text,
     start_tags,
@@ -89,7 +90,8 @@ class Removed:
     whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
     or with ``exact`` as the text is (for changes only whitespace or ``bkmrk`` ids show):
     markdown raw, HTML on its markup with whitespace and the ``bkmrk`` ids in ``ids`` kept.
-    With ``shown`` or ``lines`` it is counted as ``Added`` counts it.
+    With ``shown`` or ``lines`` it is counted as ``Added`` counts it, and with ``across`` in
+    the text an HTML page shows read on across tags (``read_on``).
     """
 
     fragment: str
@@ -99,6 +101,7 @@ class Removed:
     ids: frozenset[str] = frozenset()
     shown: bool = False
     lines: bool = False
+    across: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +313,8 @@ def checks_for_edits(
         ids_given = element_ids(after)
     ids_kept: frozenset[str] = frozenset()
     if len(edits) > 1:
-        grown, taken = _around(before, after, places, field)
+        tags = field == "html" and any(_has_tag(e.new_string) for e in edits)
+        grown, taken = _around(before, after, places, field, tags=tags)
         must_grow += grown
         must_not_contain += taken
         # Where libxml2 may build the elements otherwise, its ids may not be where they seem.
@@ -462,7 +466,12 @@ def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int, i
 
 
 def _around(
-    before: str, after: str, places: list[tuple[int, int, int, int]], field: SourceField
+    before: str,
+    after: str,
+    places: list[tuple[int, int, int, int]],
+    field: SourceField,
+    *,
+    tags: bool = False,
 ) -> tuple[list[Added], list[Removed]]:
     """For each place where ``after`` differs from ``before``, the whole pieces of ``after``
     around the text written there that it holds more often than ``before``, each to be
@@ -474,7 +483,8 @@ def _around(
     start tags ``pieces_around`` gives, though not the start tags replaced: the changed text
     itself may cut through tags and character references, and BookStack's parser may drop,
     close or mend the tags it leaves. All pieces are counted together, in one pass over each
-    page.
+    page. With ``tags``, for HTML edits that wrote tags, the text pieces replaced are
+    counted read on across tags too.
     """
     html = field == "html"
     # Where libxml2 may build the elements otherwise, which links BookStack points elsewhere
@@ -499,6 +509,12 @@ def _around(
             grown.append(dataclasses.replace(piece, at_least=have))
         elif index >= len(written) and have < had:
             taken.append(Removed(piece.fragment, have, shown=piece.shown, lines=piece.lines))
+    if html and tags:
+        # Text a lost edit left may read on across a tag another edit wrote: the pieces taken
+        # are counted so too, each to be stored no more often than ``after`` holds it so.
+        across = [dataclasses.replace(r, across=True) for r in taken if r.shown]
+        (left,) = _counts([after], across, field)
+        taken += [dataclasses.replace(r, remaining=n) for r, n in zip(across, left, strict=True)]
     return grown, taken
 
 
@@ -620,9 +636,12 @@ def _counts(
     counted in the text an HTML page shows or in a page's lines all in one pass over it."""
     counts = [[0] * len(fragments) for _ in texts]
     shown: list[int] = []
+    across: list[int] = []
     lines: list[int] = []
     for index, fragment in enumerate(fragments):
-        if field == "html" and fragment.shown:
+        if field == "html" and isinstance(fragment, Removed) and fragment.across:
+            across.append(index)
+        elif field == "html" and fragment.shown:
             shown.append(index)
         elif fragment.lines:
             lines.append(index)
@@ -635,6 +654,9 @@ def _counts(
     if shown:
         needles = [shown_text.__wrapped__(fragments[i].fragment) for i in shown]
         _count_all(counts, shown, [shown_text(text) for text in texts], needles)
+    if across:
+        needles = [read_on(shown_text.__wrapped__(fragments[i].fragment)) for i in across]
+        _count_all(counts, across, [read_on(shown_text(text)) for text in texts], needles)
     if lines:
         needles = [_lines(fragments[i].fragment) for i in lines]
         _count_all(counts, lines, [_page_lines(text) for text in texts], needles, by_line=True)
@@ -775,6 +797,9 @@ def _counted(
 def _count(text: str, removed: Removed, field: SourceField) -> int:
     """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact text,
     or as ``Added`` counts it."""
+    if removed.across and field == "html":
+        fragment = read_on(shown_text.__wrapped__(removed.fragment))
+        return _overlapping(read_on(shown_text(text)), fragment)
     if removed.shown or removed.lines:
         piece = Added(removed.fragment, 0, shown=removed.shown, lines=removed.lines)
         return _grown(text, piece, field)

@@ -181,6 +181,7 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 _ESCAPED = re.compile(r"&(?:amp|lt);")
 # Between the pieces of text ``shown_text`` reads apart.
 _APART = "\x00"
+_SPACES = re.compile(" {2,}")
 # A start tag written plainly: a name, then attributes with a value in quotes, one without
 # or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
@@ -261,6 +262,12 @@ def shown_text(text: str) -> str:
         if isinstance(token, _Text)
     )
     return _SPACE.sub(" ", shown).strip()
+
+
+def read_on(shown: str) -> str:
+    """Text ``shown_text`` gives, read on across the tags between its pieces."""
+    # Its whitespace is collapsed already: only where two pieces meet may spaces run on.
+    return _SPACES.sub(" ", shown.replace(_APART, "")).strip()
 
 
 def pieces_around(
