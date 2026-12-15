@@ -268,7 +268,8 @@ def find_section(outline: Sequence[Heading], name: str) -> Heading:
 
     A heading text used more than once is told apart by a path: the texts of the headings
     above it and its own, joined with " > " ("POST /books > Example"), from any level
-    down. Each of these is tried as written, then with each run of spaces read as one.
+    down. Each of these is tried as written (but for the spaces no heading text starts or
+    ends with), then with each run of spaces read as one.
     Raises ``InvalidArgument`` for a blank name, ``SectionNotFound`` when nothing matches
     and ``SectionAmbiguous`` when several headings match equally well, listing their paths.
     """
@@ -319,10 +320,10 @@ def _matches(
     """The headings ``name`` matches by whole text, by path and by part of the text, in
     that order, compared case-insensitively, and with runs of spaces as one if ``spaced``."""
     read: Callable[[str], str] = _spaced if spaced else str
-    wanted = read(name.strip().casefold())
+    wanted = read(_trimmed(name).casefold())
     texts = [read(h.text.casefold()) for h in outline]
     yield [i for i, text in enumerate(texts) if text == wanted]
-    yield _on_path(paths, name, _spaced if spaced else str.strip) if ">" in name else []
+    yield _on_path(paths, name, _spaced if spaced else _trimmed) if ">" in name else []
     yield [i for i, text in enumerate(texts) if wanted in text]
 
 
@@ -339,6 +340,13 @@ def _on_path(paths: list[list[str]], name: str, spaced: Callable[[str], str]) ->
 
 def _path_key(path: str, spaced: Callable[[str], str]) -> str:
     return _PATH_SEP.join(spaced(part) for part in path.split(">")).casefold()
+
+
+def _trimmed(text: str) -> str:
+    """``text`` without the spaces no heading text starts or ends with: those of PHP's
+    ``trim`` and the no-break space, which shows as a space. Others, such as U+2003, a
+    markdown heading's text may start or end with."""
+    return text.strip(_MD_TRIMMED + "\xa0")
 
 
 def _spaced(text: str) -> str:

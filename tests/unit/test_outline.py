@@ -367,6 +367,20 @@ def test_find_section_matches_as_written_before_reading_runs_of_spaces_as_one(
     assert find_section(build_outline(markdown, "markdown"), name).text == found
 
 
+def test_find_section_tells_headings_apart_by_their_spaces_at_the_ends() -> None:
+    outline = build_outline("# Setup\n## \u2003Deploy\n## Deploy\n# Deploy\u3000\n", "markdown")
+    assert [h.text for h in outline] == ["Setup", "\u2003Deploy", "Deploy", "Deploy\u3000"]
+    # Each heading's text, as the outline lists it, finds that heading.
+    assert [find_section(outline, h.text) for h in outline] == outline
+    assert find_section(outline, " \u2003Deploy ") == outline[1]
+    assert find_section(outline, "  deploy ") == outline[2]
+    assert find_section(outline, "Setup > \u2003Deploy") == outline[1]
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "Deplo")
+    # Each listed path finds its heading.
+    assert [find_section(outline, path) for path in err.value.candidates] == outline[1:]
+
+
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")
