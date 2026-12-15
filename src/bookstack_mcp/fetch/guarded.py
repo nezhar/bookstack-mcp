@@ -40,6 +40,7 @@ from bookstack_mcp import __version__
 from bookstack_mcp.config import Settings
 
 __all__ = [
+    "CONNECT_TRY_S",
     "DEFAULT_MAX_BYTES",
     "MAX_REDIRECTS",
     "FetchError",
@@ -57,6 +58,10 @@ DEFAULT_MAX_BYTES = 50_000 * 1024
 as 50,000 KiB."""
 
 MAX_REDIRECTS = 3
+
+CONNECT_TRY_S = 5.0
+"""The longest one address may take to connect (TCP and TLS) while another is left to try; at
+most half of the time left, so that the later addresses get a share."""
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -182,10 +187,11 @@ async def fetch_image(
         raise ValueError("max_bytes must be at least 1")
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
+    deadline = asyncio.get_running_loop().time() + timeout_s
     try:
-        async with asyncio.timeout(timeout_s):
+        async with asyncio.timeout_at(deadline):
             return await _fetch(
-                url, max_bytes, timeout_s, resolver, transport_factory or httpx2.AsyncHTTPTransport
+                url, max_bytes, deadline, resolver, transport_factory or httpx2.AsyncHTTPTransport
             )
     except TimeoutError:
         raise FetchError(f"Fetching the image took longer than {timeout_s:g} seconds.") from None
@@ -194,7 +200,7 @@ async def fetch_image(
 async def _fetch(
     text: str,
     max_bytes: int,
-    timeout_s: float,
+    deadline: float,
     resolver: Resolver,
     transport_factory: TransportFactory,
 ) -> FetchedFile:
@@ -202,7 +208,7 @@ async def _fetch(
     redirects = 0
     while True:
         addresses = await _public_addresses(url, resolver, redirects)
-        async with _open(url, addresses, transport_factory, timeout_s) as response:
+        async with _open(url, addresses, transport_factory, deadline) as response:
             if response.status_code in _REDIRECTS:
                 if redirects == MAX_REDIRECTS:
                     raise FetchError(
@@ -287,12 +293,12 @@ async def _open(
     url: httpx2.URL,
     addresses: Sequence[IPAddress],
     transport_factory: TransportFactory,
-    timeout_s: float,
+    deadline: float,
 ) -> AsyncIterator[httpx2.Response]:
     """Send a GET for `url` to the first of `addresses` that takes the connection."""
     transport = transport_factory()
     try:
-        response = await _send(transport, url, addresses, timeout_s)
+        response = await _send(transport, url, addresses, deadline)
         try:
             yield response
         finally:
@@ -313,8 +319,10 @@ async def _send(
     transport: httpx2.AsyncBaseTransport,
     url: httpx2.URL,
     addresses: Sequence[IPAddress],
-    timeout_s: float,
+    deadline: float,
 ) -> httpx2.Response:
+    """Try the addresses in turn until one connects. Only a failed or timed-out connection moves
+    on to the next; any other error ends the request."""
     host = _host(url)
     headers = {
         "Host": url.netloc.decode("ascii"),
@@ -322,12 +330,16 @@ async def _send(
         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif",
         "Accept-Encoding": "identity",
     }
-    extensions: dict[str, object] = {
-        "timeout": dict.fromkeys(("connect", "read", "write", "pool"), timeout_s)
-    }
-    if url.scheme == "https":
-        extensions["sni_hostname"] = host
+    loop = asyncio.get_running_loop()
     for index, address in enumerate(addresses):
+        left = max(deadline - loop.time(), 0.001)
+        last = index == len(addresses) - 1
+        timeouts = dict.fromkeys(("connect", "read", "write", "pool"), left)
+        if not last:
+            timeouts["connect"] = min(CONNECT_TRY_S, left / 2)
+        extensions: dict[str, object] = {"timeout": timeouts}
+        if url.scheme == "https":
+            extensions["sni_hostname"] = host
         request = httpx2.Request(
             "GET",
             url.copy_with(host=str(address), fragment=None),
@@ -336,13 +348,13 @@ async def _send(
         )
         try:
             response = await transport.handle_async_request(request)
-        except httpx2.ConnectError:
-            if index == len(addresses) - 1:
+        except (httpx2.ConnectError, httpx2.ConnectTimeout):
+            if last:
                 raise
             continue  # try the next checked address, as for a host with IPv4 and IPv6
         response.request = request
         return response
-    raise AssertionError("no address to connect to")  # pragma: no cover - never empty
+    raise FetchError(f"Could not resolve {host}.")  # no address: refused before this
 
 
 def _tls_verify_failed(exc: BaseException) -> bool:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import itertools
 import socket
 import tracemalloc
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
 import httpx2
@@ -64,7 +65,7 @@ class Body(httpx2.AsyncByteStream):
         self.closed = True
 
 
-Handler = Callable[[httpx2.Request], httpx2.Response]
+Handler = Callable[[httpx2.Request], httpx2.Response | Awaitable[httpx2.Response]]
 
 
 class FakeTransport(httpx2.AsyncBaseTransport):
@@ -86,7 +87,8 @@ class FakeTransport(httpx2.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
-        return self.handler(request)
+        response = self.handler(request)
+        return await response if inspect.isawaitable(response) else response
 
     async def aclose(self) -> None:
         self.closed += 1
@@ -337,6 +339,79 @@ async def test_connect_failure_on_every_address() -> None:
     )
     assert message == "Could not fetch from img.example (ConnectError)."
     assert len(transport.requests) == 2
+
+
+async def test_first_address_stalling_on_connect_falls_back_in_time() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == PUBLIC_V6:  # blackholed, as IPv6 often is
+            await asyncio.sleep(request.extensions["timeout"]["connect"])
+            raise httpx2.ConnectTimeout("timed out")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    fetched = await fetch_image(
+        "https://img.example/cat.png", timeout_s=0.5, resolver=resolver, transport_factory=transport
+    )
+    assert fetched.content == PNG
+    first, second = transport.requests
+    assert first.url.host == PUBLIC_V6
+    assert first.extensions["timeout"]["connect"] <= 0.25  # half of the time left at most
+    assert second.url.host == PUBLIC
+
+
+async def test_connect_time_kept_for_later_addresses() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host != PUBLIC:
+            raise httpx2.ConnectError("Network is unreachable")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC_2, PUBLIC]})
+    transport = FakeTransport(handler)
+    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    timeouts = [r.extensions["timeout"] for r in transport.requests]
+    assert [t["connect"] for t in timeouts[:2]] == [5, 5]  # a few seconds each to connect
+    assert all(t["read"] > 29 for t in timeouts)
+    assert timeouts[2]["connect"] > 29  # the last address may take all that is left
+
+
+async def test_connect_timeout_on_every_address() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectTimeout("timed out")
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
+    assert message == "img.example did not answer in time."
+    assert len(transport.requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpx2.ReadError, "Could not fetch from img.example (ReadError)."),
+        (httpx2.WriteError, "Could not fetch from img.example (WriteError)."),
+        (httpx2.RemoteProtocolError, "Could not fetch from img.example (RemoteProtocolError)."),
+        (httpx2.ReadTimeout, "img.example did not answer in time."),
+        (httpx2.WriteTimeout, "img.example did not answer in time."),
+        (httpx2.PoolTimeout, "img.example did not answer in time."),
+    ],
+)
+async def test_no_other_address_tried_after_other_errors(
+    error: type[httpx2.HTTPError], message: str
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise error("failed")
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    assert (
+        await refused("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+        == message
+    )
+    assert len(transport.requests) == 1
 
 
 # -- redirects -------------------------------------------------------------------------
@@ -706,12 +781,9 @@ async def test_timeout_reaches_the_transport() -> None:
     await fetch_image(
         "https://img.example/cat.png", timeout_s=7, resolver=resolver, transport_factory=transport
     )
-    assert transport.requests[0].extensions["timeout"] == {
-        "connect": 7,
-        "read": 7,
-        "write": 7,
-        "pool": 7,
-    }
+    timeouts = transport.requests[0].extensions["timeout"]
+    assert set(timeouts) == {"connect", "read", "write", "pool"}
+    assert all(6.5 < value <= 7 for value in timeouts.values())  # what is left of 7 s
 
 
 def test_bad_limits() -> None:
