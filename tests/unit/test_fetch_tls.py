@@ -217,8 +217,15 @@ async def test_redirect_to_another_name_on_the_same_address_checks_its_certifica
     assert server.hosts == ["img.example"]
 
 
-async def test_no_connection_reused_even_from_a_shared_transport(server: Server) -> None:
-    shared = ToLoopback(server, [])  # a factory handing out one transport for every request
+class KeptOpen(ToLoopback):
+    """A transport whose `aclose` leaves its connections open, as a careless factory's might."""
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_no_connection_reused_even_from_a_transport_left_open(server: Server) -> None:
+    shared = KeptOpen(server, [])  # handed out for every request, and never closed
     try:
         fetched = await fetch_image(
             "https://img.example/a.png", resolver=public, transport_factory=lambda: shared
@@ -229,7 +236,7 @@ async def test_no_connection_reused_even_from_a_shared_transport(server: Server)
                 "https://other.example/b.png", resolver=public, transport_factory=lambda: shared
             )
     finally:
-        await shared.aclose()
+        await shared.inner.aclose()
     assert str(info.value) == "The TLS certificate of other.example could not be verified."
     assert server.server_names == ["img.example", "other.example"]
     assert server.hosts == ["img.example"]

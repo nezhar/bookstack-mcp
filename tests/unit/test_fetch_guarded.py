@@ -328,6 +328,7 @@ async def test_png_from_a_public_address() -> None:
     assert request.headers["Host"] == "img.example"
     assert request.extensions["sni_hostname"] == "img.example"
     assert request.headers["Accept-Encoding"] == "identity"
+    assert request.headers["Connection"] == "close"
 
 
 async def test_connection_pinned_for_an_international_name() -> None:

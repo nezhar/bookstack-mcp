@@ -22,6 +22,8 @@
   stay those of the host in the URL.
 - At most `MAX_REDIRECTS` redirects are followed, each target checked like the first URL; one
   from `https` to plain `http` is refused.
+- Every request gets a new transport and asks for its connection to be closed, so no
+  connection verified for one host name serves another.
 - No proxy, `.netrc` or cookies; the body is asked for uncompressed and refused if it comes
   compressed. It is streamed and refused past `max_bytes`; `Content-Length` only refuses early.
 - The body must be a JPEG, PNG, GIF, WebP or AVIF image by its first bytes, whatever the
@@ -351,6 +353,7 @@ async def _send(
         "User-Agent": f"bookstack-mcp/{__version__}",
         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif",
         "Accept-Encoding": "identity",
+        "Connection": "close",  # never reused, even by a transport that outlives the request
     }
     loop = asyncio.get_running_loop()
     for index, address in enumerate(addresses):
