@@ -920,6 +920,39 @@ def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+@pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
+def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
+    before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'
+    edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize(
+    ("link", "stored"),
+    [
+        ('<a href="#intro" title="a">', '<a href="#bkmrk-intro" title="t">'),
+        ('<a href="intro" title="a">', '<a href="#bkmrk-intro" title="t">'),
+        ('<a href="#" title="a">', '<a href="#bkmrk-read-the-intro-today" title="t">'),
+        ('<a href="" title="a">', '<a href="#bkmrk-read-the-intro-today" title="t">'),
+    ],
+)
+def test_chained_html_edits_by_a_link_bookstack_points_at_a_new_id_verify(
+    link: str, stored: str
+) -> None:
+    before = f'<h2 id="intro">Intro</h2><p>See {link}the intro</a> now</p>'
+    edits = [Edit('title="a"', 'title="t"'), Edit("See", "Read"), Edit("now", "today")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # BookStack points a nested link at the new id of the element it names, or of the last
+    # element it gives an id to without one for a link to "" or "#".
+    page = (
+        '<h2 id="bkmrk-intro">Intro</h2>'
+        '<p id="bkmrk-read-the-intro-today">Read {}the intro</a> today</p>'
+    )
+    assert verify(page.format(stored), "html", checks).verified
+    assert not verify(page.format(stored.replace('"t"', '"a"')), "html", checks).verified
+
+
 @pytest.mark.parametrize(
     "tag",
     [

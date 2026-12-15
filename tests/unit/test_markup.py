@@ -338,11 +338,25 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
         # Start tags without what BookStack may change: ids and in-page links' targets.
         ("<p class=c>a<br/></p>", 0, 17, [('<p class="c">', False), ("a", True), ("<br>", False)]),
+        # A link with the target BookStack stores: the new id of an element it renamed, if
+        # the link is nested and points at one, else as written.
         (
-            '<p id="mine">a</p><a href="#top">b</a>',
+            '<p id="mine">a</p><a href="#mine">b</a>',
             0,
-            38,
-            [("<p>", False), ("a", True), ('<a href="#">', False), ("b", True)],
+            39,
+            [("<p>", False), ("a", True), ('<a href="#mine">', False), ("b", True)],
+        ),
+        (
+            '<p id="mine">a</p><p><a href="#mine">b</a></p>',
+            0,
+            46,
+            [
+                ("<p>", False),
+                ("a", True),
+                ("<p>", False),
+                ('<a href="#bkmrk-a">', False),
+                ("b", True),
+            ],
         ),
         # Not embedded images, whose source BookStack replaces, nor tags or text libxml2 may
         # read otherwise.
@@ -360,14 +374,29 @@ def test_pieces_around_a_change(
     assert pieces_around(text, start, end) == pieces
 
 
-def test_start_tags_are_counted_without_what_bookstack_may_change() -> None:
-    tags = start_tags(
-        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z</p>'
+def test_start_tags_are_counted_as_bookstack_stores_them_without_ids() -> None:
+    sent = (
+        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z <a href="#mine">m</a> '
+        '<a href="mine">n</a> <a href="#bkmrk-a">o</a> <a href="#nowhere">p</a></p>'
         '<a href=" #top" title=t>a</a><img src="/i.png" alt="x"/>'
     )
-    assert tags == {
-        "<p>": 2,
-        '<p class="c">': 1,
-        '<a href="#" title="t">': 1,
-        '<img src="/i.png" alt="x">': 1,
-    }
+    # BookStack points the nested links to "mine" at its new id; it keeps the others.
+    stored = (
+        '<p id="bkmrk-a">x</p><p id="bkmrk-y">y</p><p class="c" id="bkmrk-z-m-n-o-p">z '
+        '<a href="#bkmrk-y">m</a> <a href="#bkmrk-y">n</a> <a href="#bkmrk-a">o</a> '
+        '<a href="#nowhere">p</a></p><a href="#top" title="t" id="bkmrk-a-1">a</a>'
+        '<img src="/i.png" alt="x" id="bkmrk-">'
+    )
+    assert (
+        start_tags(sent)
+        == start_tags(stored)
+        == {
+            "<p>": 2,
+            '<p class="c">': 1,
+            '<a href="#bkmrk-y">': 2,
+            '<a href="#bkmrk-a">': 1,
+            '<a href="#nowhere">': 1,
+            '<a href="#top" title="t">': 1,
+            '<img src="/i.png" alt="x">': 1,
+        }
+    )

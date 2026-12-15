@@ -195,7 +195,10 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
     """``pieces_around``'s form of each token of ``text``, and where each starts and ends."""
     spans: list[tuple[int, int]] = []
     forms: list[tuple[str, bool] | None] = []
+    hrefs = _page(text).hrefs
+    place = -1  # among the start tags
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        place += isinstance(token, _Start)
         raw = text[start:end]
         form: tuple[str, bool] | None = None
         # libxml2 reads the text after markup left open otherwise, and drops a `</` that
@@ -207,7 +210,7 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
             if shown:
                 form = (shown, True)
         elif isinstance(token, _Start) and _kept_tag(token, raw):
-            form = (_tag_key(token), False)
+            form = (_tag_key(token, hrefs.get(place)), False)
         forms.append(form)
     return forms, [a for a, _ in spans], [b for _, b in spans]
 
@@ -224,15 +227,18 @@ def _kept_tag(tag: _Start, raw: str) -> bool:
 
 @functools.lru_cache(maxsize=4)
 def start_tags(text: str) -> collections.Counter[str]:
-    """How often ``text`` has each start tag, as ``markup`` writes it, without what BookStack
-    may change: its id and an in-page link's target."""
-    return collections.Counter(_tag_key(t) for t in _tokens(text) if isinstance(t, _Start))
+    """How often ``text`` has each start tag, as ``markup`` writes it once BookStack has
+    stored ``text``, without its id, which BookStack may change: a link BookStack points at
+    an element's new id with that target, any other as written."""
+    hrefs = _page(text).hrefs
+    tags = (token for token in _tokens(text) if isinstance(token, _Start))
+    return collections.Counter(_tag_key(tag, hrefs.get(place)) for place, tag in enumerate(tags))
 
 
-def _tag_key(tag: _Start) -> str:
-    in_page = (tag.href or "").lstrip().startswith("#")
+def _tag_key(tag: _Start, href: str | None) -> str:
+    """``tag`` as ``start_tags`` counts it, with ``href``, unless ``None``, as its target."""
     attributes = tuple(
-        (name, "#" if name == "href" and in_page else value)
+        (name, href if name == "href" and href is not None else value)
         for name, value in tag.attributes
         if name != "id"
     )
@@ -310,13 +316,15 @@ def uploaded_image(url: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class _Page:
     """A page's tokens without ids; each start tag's id as it is (``None`` for none) and as
-    BookStack sets it; and the links BookStack points at a new id: by token index, the place
-    (among the start tags) of the element whose new id the link gets."""
+    BookStack sets it; the links BookStack points at a new id: by token index, the place
+    (among the start tags) of the element whose new id the link gets; and by the link's
+    place among the start tags, the target BookStack stores for it, as ``markup`` writes it."""
 
     tokens: tuple[_Token, ...]
     ids: tuple[str | None, ...]
     new_ids: tuple[str | None, ...]
     links: dict[int, int]
+    hrefs: dict[int, str]
 
 
 @functools.lru_cache(maxsize=4)
@@ -337,7 +345,8 @@ def _page(text: str) -> _Page:
     named: list[tuple[int, str, int]] = []  # place, id and text start of each element named
     ends: list[int] = []  # where the text of each named element ends
     replaced: dict[str, int] = {}  # old id -> place of the last element that had it
-    linked: list[tuple[int, str]] = []  # token index and href of the links BookStack follows
+    # Token index, place among the start tags and href of the links BookStack follows.
+    linked: list[tuple[int, int, str]] = []
     open_elements: list[tuple[str, int]] = []  # name, and index in `named` or -1
     open_names: dict[str, int] = {}  # how many of each name are open, to look up at once
     texts: list[str] = []  # the text as the DOM reads it
@@ -374,9 +383,9 @@ def _page(text: str) -> _Page:
             entry = len(named)
             named.append((len(ids), element_id, length))
             ends.append(length)
-        ids.append(attribute)
         if token.href is not None and open_elements:
-            linked.append((len(page), token.href))
+            linked.append((len(page), len(ids), token.href))
+        ids.append(attribute)
         kept = sorted((name, value) for name, value in token.attributes if name != "id")
         page.append(_Start(token.name, tuple(kept)))
         if token.name in _VOID:
@@ -389,11 +398,13 @@ def _page(text: str) -> _Page:
     for _, entry in open_elements:
         if entry >= 0:
             ends[entry] = length
-    links = {
-        index: replaced[href.lstrip("#")] for index, href in linked if href.lstrip("#") in replaced
-    }
+    followed = [
+        (i, place, replaced[h.lstrip("#")]) for i, place, h in linked if h.lstrip("#") in replaced
+    ]
     new_ids = _new_ids(ids, named, ends, "".join(texts))
-    return _Page(tuple(page), tuple(ids), new_ids, links)
+    links = {index: target for index, _, target in followed}
+    hrefs = {place: _escape_uri("#" + (new_ids[target] or "")) for _, place, target in followed}
+    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs)
 
 
 @dataclass(frozen=True, slots=True)
