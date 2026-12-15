@@ -1032,6 +1032,39 @@ def test_chained_html_edits_in_ids_next_to_a_tag_libxml2_may_read_otherwise_prov
     assert not verify(stored, "html", checks).verified
 
 
+@pytest.mark.parametrize(
+    "block", ["<ul><li>one</li></ul>", "<table><tr><td>cell</td></tr></table>"]
+)
+def test_chained_html_edits_of_a_paragraph_libxml2_closes_early_verify(block: str) -> None:
+    before = '<p id="bkmrk-x">Check the logs</p><p id="bkmrk-y">Intro</p>'
+    edits = [
+        Edit("Check the logs", f"Check {block}the logs"),
+        Edit("the logs", 'the <a href="#">link</a> logs'),
+        Edit("Intro</p>", "Intro</p><p>New</p>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # libxml2 closes the paragraph where the block starts: the link is right in the body,
+    # where BookStack keeps its target.
+    stored = (
+        f'<p id="bkmrk-x">Check </p>{block}the <a href="#" id="bkmrk-link">link</a> logs'
+        '<p id="bkmrk-y">Intro</p><p id="bkmrk-new">New</p>'
+    )
+    stored = stored.replace("<ul>", '<ul id="bkmrk-one">').replace(
+        "<table>", '<table id="bkmrk-cell">'
+    )
+    assert verify(stored, "html", checks).verified
+
+
+def test_html_edit_of_an_id_on_a_page_libxml2_builds_otherwise_is_not_checked_by_ids() -> None:
+    before = '<p id="bkmrk-a">Some words</p><p id="bkmrk-b">More</p>'
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", "Some <ul><li>one</li></ul>words")]
+    after = apply_edits(before, edits).text
+    # Where libxml2 closes the paragraph, the elements and the ids BookStack gives them are
+    # not those written.
+    assert checks_for_edits(before, after, edits, "html").ids_given is None
+
+
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'

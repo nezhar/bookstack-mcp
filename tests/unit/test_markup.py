@@ -5,7 +5,14 @@ from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import _page, markup, pieces_around, same_page, start_tags
+from bookstack_mcp.editing._markup import (
+    _page,
+    markup,
+    pieces_around,
+    same_page,
+    start_tags,
+    well_nested,
+)
 from bookstack_mcp.editing.verify import Checks, verify
 
 from .growth import assert_linear
@@ -372,6 +379,34 @@ def test_pieces_around_a_change(
     text: str, start: int, end: int, pieces: list[tuple[str, bool]]
 ) -> None:
     assert pieces_around(text, start, end) == pieces
+
+
+@pytest.mark.parametrize(
+    ("text", "nested"),
+    [
+        ("<p>a <b>b</b></p><ul><li>c</li></ul><table><tr><td><p>d</p></td></tr></table>", True),
+        ('<div><h2>a</h2><p>b <a href="#x">c</a></p></div><p>d', True),  # one left open
+        ('<p id="x">a<ul><li>b</li></ul>c</p>', False),  # libxml2 closes the paragraph
+        ("<h2>a<table><tr><td>b</td></tr></table></h2>", False),
+        ('<p><a href="#x">a <a href="#y">b</a></a></p>', False),  # and a link in a link
+        ("<ul><li>a<li>b</li></ul>", False),
+        ("<p><b>a</p>", False),  # an end tag that closes more than the innermost element
+    ],
+)
+def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
+    assert well_nested(text) is nested
+
+
+def test_start_tags_of_pages_libxml2_builds_otherwise_can_count_in_page_links_loosely() -> None:
+    sent = '<p id="bkmrk-x">a <ul><li>b</li></ul>c <a href="#">d</a></p><p>e</p>'
+    # libxml2 closes the paragraph at the list: the link is right in the body, and keeps
+    # its target, though written in the paragraph.
+    stored = (
+        '<p id="bkmrk-x">a </p><ul id="bkmrk-b"><li>b</li></ul>c <a href="#" id="bkmrk-d">d</a>'
+        '<p id="bkmrk-e">e</p>'
+    )
+    assert start_tags(sent) != start_tags(stored)
+    assert start_tags(sent, True) == start_tags(stored, True)
 
 
 def test_start_tags_are_counted_as_bookstack_stores_them_without_ids() -> None:

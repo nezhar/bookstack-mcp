@@ -85,6 +85,61 @@ _BOOLEAN = frozenset(
 _URI = frozenset({"href", "src", "action"})
 _URI_KEPT = "@/:=?;#%&,+<>" + "!~*'()"
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+# The elements libxml2 (2.9 to 2.14, its ``htmlStartClose``) closes when another starts right
+# in them, each with the names of the elements that close it.
+_CLOSED_BY = {
+    name: frozenset(closers.split())
+    for name, closers in {
+        "a": "a fieldset table td th",
+        "address": "dd dl dt form li ul",
+        "b": "center p td th",
+        "big": "p",
+        "caption": "col colgroup tbody tfoot thead tr",
+        "col": "col colgroup tbody tfoot thead tr",
+        "colgroup": "colgroup tbody tfoot thead tr",
+        "dd": "dt",
+        "dir": "dd dl dt form ul",
+        "dl": "form li",
+        "dt": "dd dl",
+        "font": "center td th",
+        "form": "form",
+        **dict.fromkeys(_HEADINGS, "fieldset form li p table"),
+        "head": "a abbr acronym address b bdo big blockquote body br center cite code dd dfn "
+        "dir div dl dt em fieldset font form frameset h1 h2 h3 h4 h5 h6 hr i iframe img kbd li "
+        "listing map menu ol p pre q s samp small span strike strong sub sup table tt u ul var "
+        "xmp",
+        "hr": "form",
+        "i": "center p td th",
+        "legend": "fieldset",
+        "li": "li",
+        "link": "body frameset",
+        "listing": "dd dl dt fieldset form li table ul",
+        "menu": "dd dl dt form ul",
+        "ol": "form ul",
+        "option": "optgroup option",
+        "p": "address blockquote body caption center col colgroup dd dir div dl dt fieldset "
+        "form frameset h1 h2 h3 h4 h5 h6 head hr li listing menu ol p pre table tbody td tfoot "
+        "th title tr ul xmp",
+        "pre": "dd dl dt fieldset form li table ul",
+        "s": "p",
+        "script": "noscript",
+        "small": "p",
+        "span": "td th",
+        "strike": "p",
+        "style": "body frameset",
+        "tbody": "tbody tfoot",
+        "td": "tbody td tfoot th tr",
+        "tfoot": "tbody",
+        "th": "tbody td tfoot th tr",
+        "thead": "tbody tfoot",
+        "title": "body frameset",
+        "tr": "tbody tfoot tr",
+        "tt": "p",
+        "u": "p td th",
+        "ul": "address form menu ol pre",
+        "xmp": "dd dl dt fieldset form li table ul",
+    }.items()
+}
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 # What PHP's trim() takes off, and what PCRE's \s matches (ASCII only, without the u flag).
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
@@ -174,14 +229,16 @@ def shown_text(text: str) -> str:
     return _SPACE.sub(" ", shown).strip()
 
 
-def pieces_around(text: str, start: int, end: int) -> list[tuple[str, bool]]:
+def pieces_around(
+    text: str, start: int, end: int, *, loose: bool = False
+) -> list[tuple[str, bool]]:
     """The whole pieces of ``text`` around ``start`` to ``end`` that read the same once
     BookStack has stored ``text``: each text piece (from one tag, comment or declaration to
     the next) that reaches into or touches that span, as text that shows what it shows
-    (``True``), and each start tag that reaches into it, as ``start_tags`` counts it
-    (``False``). Text libxml2 may read otherwise, text showing only whitespace, and start
-    tags BookStack or libxml2 may change are left out."""
-    forms, starts, ends = _pieces(text)
+    (``True``), and each start tag that reaches into it, as ``start_tags`` counts it, with
+    ``loose`` too (``False``). Text libxml2 may read otherwise, text showing only whitespace,
+    and start tags BookStack or libxml2 may change are left out."""
+    forms, starts, ends = _pieces(text, loose)
     found: list[tuple[str, bool]] = []
     index = bisect.bisect_left(ends, start)  # the first piece ending at `start` or later
     while index < len(forms) and starts[index] <= end:
@@ -194,11 +251,11 @@ def pieces_around(text: str, start: int, end: int) -> list[tuple[str, bool]]:
 
 
 @functools.lru_cache(maxsize=2)
-def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[int]]:
+def _pieces(text: str, loose: bool) -> tuple[list[tuple[str, bool] | None], list[int], list[int]]:
     """``pieces_around``'s form of each token of ``text``, and where each starts and ends."""
     spans: list[tuple[int, int]] = []
     forms: list[tuple[str, bool] | None] = []
-    hrefs = _page(text).hrefs
+    hrefs = {} if loose else _page(text).hrefs
     place = -1  # among the start tags
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
         place += isinstance(token, _Start)
@@ -209,7 +266,7 @@ def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[i
             if shown:
                 form = (shown, True)
         elif isinstance(token, _Start) and _kept_tag(token, raw):
-            form = (_tag_key(token, hrefs.get(place)), False)
+            form = (_tag_key(token, hrefs.get(place), loose=loose), False)
         forms.append(form)
     return forms, [a for a, _ in spans], [b for _, b in spans]
 
@@ -246,17 +303,25 @@ def _kept_tag(tag: _Start, raw: str) -> bool:
 
 
 @functools.lru_cache(maxsize=4)
-def start_tags(text: str) -> collections.Counter[str]:
+def start_tags(text: str, loose: bool = False) -> collections.Counter[str]:
     """How often ``text`` has each start tag, as ``markup`` writes it once BookStack has
     stored ``text``, without its id, which BookStack may change: a link BookStack points at
-    an element's new id with that target, any other as written."""
-    hrefs = _page(text).hrefs
+    an element's new id with that target, any other as written.
+
+    ``loose`` is for pages libxml2 may build otherwise than written (``well_nested``), where
+    which links BookStack points elsewhere is not known: every in-page link has the target
+    ``#``."""
+    hrefs = {} if loose else _page(text).hrefs
     tags = (token for token in _tokens(text) if isinstance(token, _Start))
-    return collections.Counter(_tag_key(tag, hrefs.get(place)) for place, tag in enumerate(tags))
+    return collections.Counter(
+        _tag_key(tag, hrefs.get(place), loose=loose) for place, tag in enumerate(tags)
+    )
 
 
-def _tag_key(tag: _Start, href: str | None) -> str:
+def _tag_key(tag: _Start, href: str | None, *, loose: bool = False) -> str:
     """``tag`` as ``start_tags`` counts it, with ``href``, unless ``None``, as its target."""
+    if loose and (tag.href or "").lstrip().startswith("#"):
+        href = "#"
     attributes = tuple(
         (name, href if name == "href" and href is not None else value)
         for name, value in tag.attributes
@@ -268,6 +333,13 @@ def _tag_key(tag: _Start, href: str | None) -> str:
 def given_ids(text: str) -> frozenset[str]:
     """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
     return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
+
+
+def well_nested(text: str) -> bool:
+    """Whether libxml2 builds the elements of ``text`` as they are written, as ``_page``
+    reads them: no element starts right in one libxml2 closes for it, such as a list in a
+    paragraph or a link in a link, and each end tag closes the innermost element open."""
+    return _page(text).nested
 
 
 def element_ids(text: str) -> tuple[str | None, ...]:
@@ -359,6 +431,7 @@ class _Page:
     links: dict[int, int]
     hrefs: dict[int, str]
     kept: frozenset[str]  # ``kept_ids``
+    nested: bool  # ``well_nested``
 
 
 @functools.lru_cache(maxsize=4)
@@ -385,10 +458,13 @@ def _page(text: str) -> _Page:
     open_names: dict[str, int] = {}  # how many of each name are open, to look up at once
     texts: list[str] = []  # the text as the DOM reads it
     length = 0
+    nested = True
     for token in _tokens(_NEWLINE.sub("\n", text).strip()):
         if isinstance(token, _End):
             if token.name not in _VOID:
                 page.append(token)
+                if open_names.get(token.name) and open_elements[-1][0] != token.name:
+                    nested = False  # libxml2 may close those inside, or leave the end tag
                 while open_names.get(token.name):
                     closed, entry = open_elements.pop()
                     open_names[closed] -= 1
@@ -408,6 +484,8 @@ def _page(text: str) -> _Page:
             texts.append(piece)
             length += len(piece)
             continue
+        if open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+            nested = False
         attribute = dict(token.attributes).get("id")
         element_id = attribute or ""
         entry = -1
@@ -438,7 +516,7 @@ def _page(text: str) -> _Page:
     new_ids, own = _new_ids(ids, named, ends, "".join(texts))
     links = {index: target for index, _, target in followed}
     hrefs = {place: _escape_uri("#" + (new_ids[target] or "")) for _, place, target in followed}
-    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs, own)
+    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs, own, nested)
 
 
 @dataclass(frozen=True, slots=True)

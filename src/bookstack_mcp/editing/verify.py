@@ -51,6 +51,7 @@ from bookstack_mcp.editing._markup import (
     start_tags,
     uploaded_image,
     well_formed,
+    well_nested,
 )
 from bookstack_mcp.editing._text import plain_text
 from bookstack_mcp.editing.append import prepare_content
@@ -106,7 +107,8 @@ class Added:
     With ``exact`` the text is searched as it is, as ``Removed`` counts it. On HTML, with
     ``shown`` it is counted in the text the page shows, with ``raw`` in its markup (there
     with those of the ``bkmrk`` ids in ``ids`` that ``kept_ids`` gives for the page), and
-    with ``tag``, a whole start tag, among the page's start tags. On markdown, with
+    with ``tag``, a whole start tag, among the page's start tags (``start_tags``, with
+    ``loose``). On markdown, with
     ``lines`` it is whole lines, counted where the page has them as whole lines.
     """
 
@@ -117,6 +119,7 @@ class Added:
     shown: bool = False
     raw: bool = False
     tag: bool = False
+    loose: bool = False
     lines: bool = False
 
 
@@ -319,8 +322,9 @@ def _in_kept_ids(after: str, fragments: list[str]) -> dict[str, Added]:
     gives for it, such as an id an edit renamed: each to be stored as often, counted so.
     Markup without ``bkmrk`` ids, as ``contains`` reads it, never holds them."""
     found: dict[str, Added] = {}
-    # Where libxml2 may read a tag otherwise, its ids may not be where they seem.
-    if not (kept := kept_ids(after)) or not well_formed(after):
+    # Where libxml2 may read a tag otherwise, or build the elements otherwise than written,
+    # its ids may not be where they seem.
+    if not (kept := kept_ids(after)) or not (well_formed(after) and well_nested(after)):
         return found
     for fragment in fragments:
         if contains(after, fragment, "html"):
@@ -461,14 +465,19 @@ def _around(
     page.
     """
     html = field == "html"
-    written = dict.fromkeys(_pieces_around(after, [(a, b) for a, b, _, _ in places], field))
+    # Where libxml2 may build the elements otherwise, which links BookStack points elsewhere
+    # is not known: in-page links are counted whatever their target.
+    loose = html and not (well_nested(after) and well_nested(before))
+    written = dict.fromkeys(
+        _pieces_around(after, [(a, b) for a, b, _, _ in places], field, loose=loose)
+    )
     replaced = dict.fromkeys(
         piece
         for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field)
         if piece[1] or not html
     )
     pieces = [
-        Added(fragment, 0, shown=shown, tag=html and not shown, lines=not html)
+        Added(fragment, 0, shown=shown, tag=html and not shown, loose=loose, lines=not html)
         for fragment, shown in [*written, *replaced]
     ]
     now, then = _counts([after, before], pieces, field)
@@ -482,12 +491,14 @@ def _around(
 
 
 def _pieces_around(
-    text: str, spans: list[tuple[int, int]], field: SourceField
+    text: str, spans: list[tuple[int, int]], field: SourceField, *, loose: bool = False
 ) -> list[tuple[str, bool]]:
     """The pieces of ``text`` around each of ``spans``, in page order: ``pieces_around``'s for
     HTML, for markdown each run of lines the spans touch."""
     if field == "html":
-        return [piece for start, end in spans for piece in pieces_around(text, start, end)]
+        return [
+            piece for start, end in spans for piece in pieces_around(text, start, end, loose=loose)
+        ]
     blocks: list[tuple[int, int]] = []
     for start, end in spans:
         # A span on the lines of the last run joins it, without searching them again.
@@ -777,7 +788,7 @@ def _grown(text: str, added: Added, field: SourceField) -> int:
         ids = added.ids & kept_ids(text) if added.ids else added.ids
         return _overlapping(markup(text, ids), markup(added.fragment, added.ids))
     if field == "html" and added.tag:
-        return start_tags(text)[added.fragment]
+        return start_tags(text, added.loose)[added.fragment]
     if added.lines:
         return _overlapping(_page_lines(text), _lines(added.fragment))
     return _occurrences(text, added.fragment, field)
