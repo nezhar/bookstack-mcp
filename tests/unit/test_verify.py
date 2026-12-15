@@ -1135,6 +1135,42 @@ def test_chained_html_edit_lost_that_cuts_an_id_an_edit_left_open_is_unverified(
     assert not verify(lost + rest, "html", checks).verified
 
 
+def test_chained_html_edit_lost_that_cuts_a_start_tag_away_is_unverified() -> None:
+    before = (
+        '<h2 id="bkmrk-beta">beta</h2><ul id="bkmrk-setup"><li>Setup</li></ul>'
+        '<p id="bkmrk-end">end</p>'
+    )
+    # The second edit cuts the list's start tag into the heading's end tag: the list item
+    # is stored without its list, with the id the list had.
+    edits = [Edit("end</p>", "fin</p>"), Edit('2><ul id="', "a")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    end = '<p id="bkmrk-end">fin</p>'
+    assert verify(
+        f'<h2 id="bkmrk-beta">beta</h2><li id="bkmrk-setup">Setup</li>{end}', "html", checks
+    ).verified
+    # The second edit was not stored: the list is all that shows it.
+    lost = f'<h2 id="bkmrk-beta">beta</h2><ul id="bkmrk-setup"><li>Setup</li></ul>{end}'
+    assert not verify(lost, "html", checks).verified
+
+
+# libxml2 up to 2.13 drops what follows a slash in a tag, up to the next space; 2.14 keeps it.
+@pytest.mark.parametrize("kept", ["", ' lass="x"'])
+def test_chained_html_edit_that_takes_a_start_tag_beside_one_libxml2_may_read_otherwise_verifies(
+    kept: str,
+) -> None:
+    before = '<p id="bkmrk-a" class="x">A</p><p id="bkmrk-b">B</p>'
+    edits = [
+        Edit("class", "/class"),
+        Edit("/c", "/"),
+        Edit('<p id="bkmrk-b">B</p>', "<div>B</div>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The page holds no `<p>` as written, but may hold one as stored.
+    assert verify(f'<p id="bkmrk-a"{kept}>A</p><div id="bkmrk-b">B</div>', "html", checks).verified
+
+
 # libxml2 up to 2.13 drops an id after a slash, and BookStack gives the paragraph one; 2.14
 # keeps it.
 @pytest.mark.parametrize("given", ["bkmrk-new", "bkmrk-n1"])

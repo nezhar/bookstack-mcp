@@ -91,8 +91,9 @@ class Removed:
     whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
     or with ``exact`` as the text is (for changes only whitespace or ``bkmrk`` ids show):
     markdown raw, HTML on its markup with whitespace and the ``bkmrk`` ids in ``ids`` kept.
-    With ``shown`` or ``lines`` it is counted as ``Added`` counts it, and with ``across`` in
-    the text an HTML page shows read on across tags (``read_on``).
+    With ``shown``, ``tag`` or ``lines`` it is counted as ``Added`` counts it (``tag`` with
+    ``loose``), and with ``across`` in the text an HTML page shows read on across tags
+    (``read_on``).
     """
 
     fragment: str
@@ -103,6 +104,8 @@ class Removed:
     shown: bool = False
     lines: bool = False
     across: bool = False
+    tag: bool = False
+    loose: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,10 +522,11 @@ def _around(
 
     For markdown, the lines the changes touch, but for those that hold an embedded image,
     whose data URI BookStack replaces with the upload's URL. For HTML, the text pieces and
-    start tags ``pieces_around`` gives, though not the start tags replaced: the changed text
-    itself may cut through tags and character references, and BookStack's parser may drop,
-    close or mend the tags it leaves. All pieces are counted together, in one pass over each
-    page. With ``tags``, for HTML edits that wrote tags, the text pieces replaced are
+    start tags ``pieces_around`` gives, though the start tags replaced only where libxml2
+    surely reads and builds ``after`` as written (``well_formed``, ``well_nested``): else the
+    changed text may cut through tags and character references, and BookStack's parser may
+    drop, close or mend the tags it leaves. All pieces are counted together, in one pass over
+    each page. With ``tags``, for HTML edits that wrote tags, the text pieces replaced are
     counted read on across tags too.
     """
     html = field == "html"
@@ -532,10 +536,11 @@ def _around(
     written = dict.fromkeys(
         _pieces_around(after, [(a, b) for a, b, _, _ in places], field, loose=loose)
     )
+    sure = html and well_formed(after) and well_nested(after)
     replaced = dict.fromkeys(
         piece
-        for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field)
-        if piece[1] or not html
+        for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field, loose=loose)
+        if piece[1] or not html or sure
     )
     pieces = [
         Added(fragment, 0, shown=shown, tag=html and not shown, loose=loose, lines=not html)
@@ -547,7 +552,16 @@ def _around(
         if index < len(written) and have > had:
             grown.append(dataclasses.replace(piece, at_least=have))
         elif index >= len(written) and have < had:
-            taken.append(Removed(piece.fragment, have, shown=piece.shown, lines=piece.lines))
+            taken.append(
+                Removed(
+                    piece.fragment,
+                    have,
+                    shown=piece.shown,
+                    lines=piece.lines,
+                    tag=piece.tag,
+                    loose=piece.loose,
+                )
+            )
     if html and tags:
         # Text a lost edit left may read on across a tag another edit wrote: the pieces taken
         # are counted so too, each to be stored no more often than ``after`` holds it so.
@@ -839,8 +853,15 @@ def _count(text: str, removed: Removed, field: SourceField) -> int:
     if removed.across and field == "html":
         fragment = read_on(shown_text.__wrapped__(removed.fragment))
         return _overlapping(read_on(shown_text(text)), fragment)
-    if removed.shown or removed.lines:
-        piece = Added(removed.fragment, 0, shown=removed.shown, lines=removed.lines)
+    if removed.shown or removed.tag or removed.lines:
+        piece = Added(
+            removed.fragment,
+            0,
+            shown=removed.shown,
+            tag=removed.tag,
+            loose=removed.loose,
+            lines=removed.lines,
+        )
         return _grown(text, piece, field)
     if removed.exact:
         fragment = _exact_form(removed.fragment, field, removed.ids)
