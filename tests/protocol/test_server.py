@@ -203,6 +203,16 @@ async def test_destructive_tools_need_allow_delete(make_server: MakeServer) -> N
     assert "delete_book" in await listed(make_server(tools=ALL, allow_delete=True))
 
 
+async def test_destructive_tools_under_a_scope_need_a_delete_entry(make_server: MakeServer) -> None:
+    for scope in ("book:1=delete", "book:1=read,shelf:2=delete"):
+        assert "delete_book" in await listed(make_server(tools=ALL, scope=scope))
+    # With a scope, BOOKSTACK_MCP_ALLOW_DELETE does not widen it.
+    no_delete = make_server(tools=ALL, scope="book:1=write", allow_delete=True)
+    assert "delete_book" not in await listed(no_delete)
+    read_only = make_server(tools=ALL, scope="book:1=delete", read_only=True)
+    assert "delete_book" not in await listed(read_only)
+
+
 async def test_hidden_tool_cannot_be_called(make_server: MakeServer) -> None:
     async with Client(make_server(tools=ALL, read_only=True)) as mcp:
         with pytest.raises(ToolError, match="rename_book"):
