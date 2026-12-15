@@ -25,6 +25,7 @@ from bookstack_mcp.client import (
 from bookstack_mcp.client.ratelimit import WINDOW_S, TokenBucket
 from bookstack_mcp.client.retry import RetryPolicy
 
+from .growth import assert_linear
 from .virtual_time import on_virtual_time, stall
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
@@ -787,6 +788,30 @@ def test_slots_given_back_one_by_one_cost_few_sleeps() -> None:
     went, sleeps = on_virtual_time(main)
     assert went == pytest.approx([float(second) for second in range(1, 201)])
     assert sleeps <= 2 * 400
+
+
+def test_cancelling_the_front_half_of_a_long_queue_takes_time_in_proportion_to_it() -> None:
+    # 1 request a second; a queue waits for its slots, and its first half is cancelled one
+    # after the other, each in a loop pass of its own. Every cancel moves all the requests
+    # behind it one place forward, yet must not take time for each of them: walking them took
+    # 50 times as long for 2,000 waiting as for 250, some 0.5 s.
+    def cancel_front_half(count: int) -> None:
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            bucket = TokenBucket(60, burst=1, clock=loop.time)
+            await bucket.acquire()  # goes at 0 s
+            waiting = [asyncio.create_task(bucket.acquire()) for _ in range(count)]
+            await asyncio.sleep(0)
+            for task in waiting[: count // 2]:
+                task.cancel()
+                await asyncio.sleep(0)
+            for task in reversed(waiting):  # the rest from the back, which moves none
+                task.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
+
+        on_virtual_time(main)
+
+    assert_linear(lambda count: count, cancel_front_half, size=250, max_size=250)
 
 
 def test_a_request_that_stops_a_sleep_leaves_no_sleep_behind() -> None:
