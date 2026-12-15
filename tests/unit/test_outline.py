@@ -444,6 +444,15 @@ def test_blocks_inside_a_block_quote_decide_what_goes_on_with_it(
         assert [h.text for h in build_outline(text, "markdown", rules=rules)] == expected, version
 
 
+def test_a_delimiter_row_that_starts_a_list_item_is_the_item() -> None:
+    # The item's paragraph takes the next line, and the underline makes a heading of both.
+    text = "a | b\n- |---|\n  Title\n  ---\n"
+    for version in ("26.05", "26.09.3", "26.12"):
+        rules = Features.from_version(version).markdown
+        assert [h.text for h in build_outline(text, "markdown", rules=rules)] == ["|---| Title"]
+        assert continued_block("a | b\n- |---|", "| 5 | 6 |", rules=rules) is None
+
+
 def test_a_section_runs_past_a_block_quote_its_lazy_lines_included() -> None:
     text = "## Setup\n\n> Note\n> <br>\ncontinued\n---\n\n## Next\n"
     setup = find_section(build_outline(text, "markdown"), "Setup")

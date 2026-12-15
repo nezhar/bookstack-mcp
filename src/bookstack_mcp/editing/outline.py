@@ -819,8 +819,10 @@ def _scan_blocks(
                 blocks.found.append((level, title, None, para.offset, here + len(line), items))
             blocks.para = None
             return
+        # league/commonmark tries a table's delimiter row after every other block start, so
+        # one that starts a list item ("- |---|") is that item.
         columns = _table_columns(rest)
-        if content and columns and _table_header(para, columns, rules):
+        if content and columns and kind != "list" and _table_header(para, columns, rules):
             blocks.table, blocks.para = column, None
             return
         if kind is None:
