@@ -158,6 +158,15 @@ _CLOSED_BY = {
 }
 # libxml2 2.9 closes a list where the other kind starts right in it, too.
 _CLOSED_IN_2_9 = {"ol": frozenset({"ul"}), "ul": frozenset({"ol"})}
+# The page's own structure: libxml2 drops these tags in a body, or ends the body at them.
+_STRUCTURE = frozenset({"html", "head", "body"})
+# Elements libxml2 2.14 and later read the content of as text, references kept in all but
+# textarea and title; ``plaintext`` holds the rest of the page.
+_TEXT_FROM_2_14 = frozenset(
+    {"iframe", "noembed", "noframes", "plaintext", "textarea", "title", "xmp"}
+)
+# Void elements libxml2 before 2.15 does not know as such: what follows one is in it.
+_VOID_FROM_2_15 = frozenset({"embed", "source", "track", "wbr"})
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 # What PHP's trim() takes off, and what PCRE's \s matches (ASCII only, without the u flag).
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
@@ -357,7 +366,11 @@ def well_nested(text: str) -> bool:
     """Whether libxml2, from 2.9 on, builds the elements of ``text`` as ``_page`` reads them,
     closing those it closes where another starts, such as a paragraph at a list or a list
     item at the next. Not where an end tag is left out for closing an element that ranks
-    above it, such as a cell's for a ``</div>``, or a version closes other elements."""
+    above it, such as a cell's for a ``</div>``, or a version closes other elements; nor
+    with tags of the page's structure (``<body>``), content later versions read as text
+    (tags in a ``textarea``) or a ``</`` in a script or style, which libxml2 up to 2.13 ends
+    it at; nor where content follows an element only later versions know as void
+    (``<wbr>``)."""
     return _page(text).nested
 
 
@@ -478,6 +491,8 @@ def _page(text: str) -> _Page:
     texts: list[str] = []  # the text as the DOM reads it
     length = 0
     nested = True
+    as_text: str | None = None  # the open element libxml2 2.14 reads the content of as text
+    holding = False  # whether libxml2 before 2.15 holds what follows in a void element
 
     def close() -> None:
         closed, entry = open_elements.pop()
@@ -486,7 +501,18 @@ def _page(text: str) -> _Page:
             ends[entry] = length
 
     for token in _tokens(_NEWLINE.sub("\n", text).strip()):
+        if as_text is not None:
+            if isinstance(token, _End) and token.name == as_text != "plaintext":
+                as_text = None
+            elif not isinstance(token, _Text) or "&" in token.text:
+                nested = False
+        if holding:
+            if isinstance(token, _End):
+                holding = token.name not in _VOID_FROM_2_15 and not open_names.get(token.name)
+            elif not isinstance(token, _Verbatim):
+                nested = False
         if isinstance(token, _End):
+            nested = nested and token.name not in _STRUCTURE
             if token.name not in _VOID:
                 page.append(token)
                 rank = _END_PRIORITY.get(token.name, 100)
@@ -504,11 +530,14 @@ def _page(text: str) -> _Page:
                 piece = _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
             elif open_elements and open_elements[-1][0] in _RAW_TEXT:
                 piece = token.text  # script or style content; comments are not text
+                # libxml2 up to 2.13 ends it at a `</` too, and reads an end tag there.
+                nested = nested and "</" not in piece
             else:
                 continue
             texts.append(piece)
             length += len(piece)
             continue
+        nested = nested and token.name not in _STRUCTURE
         # libxml2 closes the elements the new one cannot be in, innermost first.
         while open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
             close()
@@ -529,12 +558,15 @@ def _page(text: str) -> _Page:
         kept = sorted((name, value) for name, value in token.attributes if name != "id")
         page.append(_Start(token.name, tuple(kept)))
         if token.name in _VOID:
+            holding = holding or (token.name in _VOID_FROM_2_15 and not token.closed)
             continue
         if token.closed:
             page.append(_End(token.name))
         else:
             open_elements.append((token.name, entry))
             open_names[token.name] = open_names.get(token.name, 0) + 1
+            if token.name in _TEXT_FROM_2_14 and as_text is None:
+                as_text = token.name
     for _, entry in open_elements:
         if entry >= 0:
             ends[entry] = length

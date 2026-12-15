@@ -396,6 +396,17 @@ def test_pieces_around_a_change(
         ("<ul><li>a</ul><p><b>b</p>", True),  # end tags that close the elements left open
         ("<div><table><tr><td>a</div>", False),  # libxml2 leaves out the end tag of the div
         ("<ul><ol><li>a</li></ol></ul>", False),  # libxml2 2.9 closes the first list
+        # Tags of the page's structure, which libxml2 drops or ends the body at.
+        ("<p>a</p><body><p>b</p>", False),
+        ("<p>a</p></html><p>b</p>", False),
+        # Content libxml2 2.14 reads as text, or 2.13 ends at a `</`.
+        ("<textarea><b>a</b></textarea>", False),
+        ("<xmp>a &amp; b</xmp>", False),
+        ("<textarea>a b</textarea><iframe src='/x'></iframe>", True),
+        ("<div><style>a</div>b</style></div>", False),
+        # What follows a void element libxml2 before 2.15 does not know as such is in it.
+        ("<p>a<wbr>b</p>", False),
+        ("<video><source src='/a'></video><p>a<wbr></p>", True),
     ],
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
