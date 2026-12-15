@@ -2,6 +2,7 @@ import pytest
 
 from bookstack_mcp.editing._markup import exact_markup, markup
 from bookstack_mcp.editing.append import insert, prepare_content
+from bookstack_mcp.editing.errors import AnchorNotFound
 from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
@@ -86,8 +87,11 @@ def test_restored_anchor_is_not_required_gone() -> None:
     before = "x A y"
     edits = [Edit("A", "B"), Edit("B", "A")]
     after = apply_edits(before, edits).text
-    # Edit 0's anchor was restored by edit 1; edit 1's "A" existed before, so "B" must be gone.
-    assert checks_for_edits(before, after, edits, "markdown") == Checks(["A"], [Removed("B")])
+    # Edit 0's anchor was restored by edit 1, so the page may hold no more of it than
+    # `after`; edit 1's "A" existed before, so "B" must be gone.
+    assert checks_for_edits(before, after, edits, "markdown") == Checks(
+        ["A"], [Removed("A", remaining=1), Removed("B")]
+    )
 
 
 def test_markup_only_fragment_is_checked_on_raw_text() -> None:
@@ -773,6 +777,83 @@ def test_chained_html_edit_of_text_an_earlier_edit_wrote_is_counted_in_the_text_
     # The second edit was not stored: a copy in an attribute or a comment is no excuse.
     lost = apply_edits(before, [edits[0], *edits[2:]]).text
     assert not verify(lost, "html", checks).verified
+
+
+def _lost_edits_verified(before: str, edits: list[Edit], field: SourceField) -> list[list[int]]:
+    """The edits stored, for each way of losing some of ``edits`` that leaves the page
+    otherwise than ``edits`` do, when the page still verifies."""
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, field)
+    assert verify(after.strip(), field, checks).verified
+    found = []
+    for lost in range(1, 2 ** len(edits) - 1):
+        kept = [i for i in range(len(edits)) if not lost >> i & 1]
+        try:
+            stored = apply_edits(before, [edits[i] for i in kept]).text if kept else before
+        except AnchorNotFound:  # an edit of text a lost edit wrote
+            continue
+        if stored != after and verify(stored, field, checks).verified:
+            found.append(kept)
+    return found
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+@pytest.mark.parametrize(
+    ("text", "edits"),
+    [
+        # The second edit writes again, in part, what the first wrote.
+        ("x y  a and b  z", [Edit("a and b", "QxR"), Edit("R", "QxR")]),
+        # Both edits write the same text.
+        ("ALPHA BETA", [Edit("ALPHA", "Foo"), Edit("BETA", "Foo")]),
+        # The first edit writes the second one's text too.
+        ("ALPHA BETA\n\nGAMMA", [Edit("ALPHA", "Foo bar"), Edit("GAMMA", "Foo")]),
+        # A later edit writes again the text the first one deleted.
+        ("A B x", [Edit(" B", ""), Edit("A", "A B"), Edit("x", "y")]),
+    ],
+)
+def test_chained_edit_lost_behind_another_edit_is_unverified(
+    field: SourceField, text: str, edits: list[Edit]
+) -> None:
+    before = "".join(f'<p id="bkmrk-{i}">{p}</p>' for i, p in enumerate(text.split("\n\n")))
+    assert _lost_edits_verified(before if field == "html" else text, edits, field) == []
+
+
+def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:
+    before = "Draft: see notes\n\nBody"
+    edits = [Edit("Draft: see notes", "notes"), Edit("notes", "Summary")]
+    # Losing the first edit leaves "Draft: see Summary", which holds the line "Summary".
+    assert _lost_edits_verified(before, edits, "markdown") == []
+
+
+def test_chained_edits_that_land_verify_as_bookstack_stores_them() -> None:
+    before = '<p id="bkmrk-x">x y  a and b  z</p><p id="bkmrk-y">ALPHA BETA</p>'
+    edits = [Edit("a and b", "QxR"), Edit("R", "QxR"), Edit("ALPHA", "Foo"), Edit("BETA", "Foo")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    stored = '<p id="bkmrk-x">x y QxQxR z</p>\n<p id="bkmrk-y">Foo\xa0Foo</p>'
+    assert verify(stored, "html", checks).verified
+    md_before = "Intro\n\nx y  a and b  z\nALPHA BETA\n"
+    md_after = apply_edits(md_before, edits).text
+    md_checks = checks_for_edits(md_before, md_after, edits, "markdown")
+    assert verify(md_after.strip().replace("  ", " "), "markdown", md_checks).verified
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceField) -> None:
+    edits = [Edit("old", "new", replace_all=True), Edit("new", "newer", replace_all=True)]
+    line = '<p id="bkmrk-{}">old {}</p>' if field == "html" else "old {}\n"
+
+    def page(count: int) -> tuple[str, str]:
+        before = "".join(line.format(n, n) for n in range(count))
+        return before, apply_edits(before, edits).text
+
+    def verified(before_and_after: tuple[str, str]) -> bool:
+        before, after = before_and_after
+        checks = checks_for_edits(before, after, edits, field)
+        return verify(after, field, checks).verified and not verify(before, field, checks).verified
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,9 @@ comparison is on normalised text, not bytes. Fragments carrying markup are compa
 the markup itself, with BookStack's rewrites undone on both sides.
 """
 
+import bisect
 import dataclasses
+import functools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,8 +41,10 @@ from bookstack_mcp.editing._markup import (
     exact_markup,
     given_ids,
     markup,
+    pieces_around,
     same_page,
     shown_text,
+    start_tags,
     uploaded_image,
 )
 from bookstack_mcp.editing._text import plain_text
@@ -60,6 +64,8 @@ _MD_DATA_URI = re.compile(r"data:image/.{1,6};base64,")
 _MD_DATA_URI_END = re.compile(r'[) \n"]')
 _MD_URL = re.compile(r'[^\s)"]*')
 _MARKER = "\x00"
+# How many pieces of a page around the places edits changed are checked; each takes a pass.
+_MAX_AROUND = 100
 # A ``bkmrk`` id, or the start of one, in an edit's text.
 _BOOKMARK = re.compile(r"bkmrk[^\s\"'<>]*")
 
@@ -85,13 +91,20 @@ class Removed:
 class Added:
     """A fragment that must occur at least ``at_least`` times in the stored text.
 
-    With ``exact`` the text is searched as it is, as ``Removed`` counts it.
+    With ``exact`` the text is searched as it is, as ``Removed`` counts it. On HTML, with
+    ``shown`` it is counted in the text the page shows, with ``raw`` in its markup, and
+    with ``tag``, a whole start tag, among the page's start tags. On markdown, with
+    ``lines`` it is whole lines, counted where the page has them as whole lines.
     """
 
     fragment: str
     at_least: int
     exact: bool = False
     ids: frozenset[str] = frozenset()
+    shown: bool = False
+    raw: bool = False
+    tag: bool = False
+    lines: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,10 +180,20 @@ def checks_for_edits(
 
     Each non-empty ``new_string`` still present in ``after`` must be stored. An
     ``old_string`` is checked when the new text cannot prove the edit landed (its
-    ``new_string`` is empty, was overwritten by a later edit, or already existed in
-    ``before``) and ``after`` holds fewer of it than ``before``, or none: the stored
-    text may then hold no more of it than ``after``. Counting, not presence, keeps
-    removed text that also occurs elsewhere checkable.
+    ``new_string`` is empty, was overwritten by a later edit, already existed in
+    ``before``, or was there already where the edit applied, as when it shortens text an
+    earlier edit wrote) and ``after`` holds fewer of it than ``before``, or none, or the
+    edit took some of it where it applied: the stored text may then hold no more of it
+    than ``after``. Counting, not presence, keeps removed text that also occurs elsewhere
+    checkable.
+
+    Edits of a chain can stand in for each other: two edits may write the same text, and
+    a later edit may take, extend or write again text an earlier one wrote, so the text
+    each wrote can be on the page with one of them lost. So new text that proves an edit
+    must be stored as often as ``after`` holds it, and around each place where ``after``
+    differs from ``before`` (whichever edits made the change) the whole pieces of the page
+    that ``after`` holds more often than ``before`` must be stored as often: for markdown
+    the lines the change touches, for HTML the text between tags and the start tags there.
 
     Occurrences are counted on normalised text, except when the old text's
     normalised form is empty, contained in the new one's (a markup-only change such as
@@ -192,6 +215,7 @@ def checks_for_edits(
     ``after``, must be off the stored page: an edit that takes an id away, or sets one that a
     later edit takes away, may show nowhere else.
     """
+    steps, places = _replay(before, after, edits)
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_show: list[str] = []
     ids_gone: frozenset[str] = frozenset()
@@ -203,8 +227,15 @@ def checks_for_edits(
         ids_gone = (bookstack_ids(before) | named) - given_ids(after)
     must_not_contain: list[Removed] = []
     must_grow: list[Added] = []
-    for e in edits:
-        if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
+    proofs: dict[str, None] = {}
+    for e, (wrote, took) in zip(edits, steps, strict=True):
+        if (
+            e.new_string
+            and e.new_string in after
+            and wrote
+            and not contains(before, e.new_string, field)
+        ):
+            proofs[e.new_string] = None
             continue
         old_text = normalise(e.old_string, field)
         markup_only = not old_text or old_text in normalise(e.new_string, field)
@@ -223,7 +254,8 @@ def checks_for_edits(
             counted.append(dataclasses.replace(removed, raw=False))
         for each in counted:
             left = _count(after, each, field)
-            if left == 0 or left < _count(before, each, field):
+            # Other edits may write the old text again, so ``before`` may hold no more of it.
+            if left == 0 or took or left < _count(before, each, field):
                 must_not_contain.append(dataclasses.replace(each, remaining=left))
         if exact:
             added = Added(e.new_string, 0, exact=True, ids=ids)
@@ -231,6 +263,15 @@ def checks_for_edits(
             wanted = _grown(after.strip(), added, field)
             if wanted > _grown(before, added, field):
                 must_grow.append(dataclasses.replace(added, at_least=wanted))
+    for fragment in proofs:
+        # Presence proves one copy, but two edits may write the same text.
+        shown = fragment in must_show
+        added = Added(fragment, 0, shown=shown, raw=field == "html" and not shown)
+        wanted = _grown(after, added, field)
+        if wanted > 1:
+            must_grow.append(dataclasses.replace(added, at_least=wanted))
+    if len(edits) > 1:
+        must_grow += _around(before, after, places, field)
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain,
@@ -240,6 +281,156 @@ def checks_for_edits(
         must_show=must_show,
         ids_gone=ids_gone,
     )
+
+
+def _replay(
+    before: str, after: str, edits: Sequence[EditLike]
+) -> tuple[list[tuple[bool, bool]], list[tuple[int, int]]]:
+    """Apply ``edits`` to ``before`` again, following which text each one wrote.
+
+    Returns, for each edit, whether the text holds more of its new text after it than
+    before it, and less of its old text; and where ``after`` differs from ``before``: the
+    start and end of the text written at each change, or the place of a deletion.
+    """
+    text = before
+    # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
+    runs = [(0, len(before))] if before else []
+    steps: list[tuple[bool, bool]] = []
+    for edit in edits:
+        old, new = edit.old_string, edit.new_string
+        starts = _places(text, old, edit.replace_all)
+        kept = [0, *(start + len(old) for start in starts)]
+        changed = new.join(text[a:b] for a, b in zip(kept, [*starts, len(text)], strict=True))
+        wrote = bool(new) and _gained(text, changed, starts, len(old), len(new), new)
+        steps.append((wrote, _gained(changed, text, starts, len(new), len(old), old)))
+        runs = _rerun(runs, starts, len(old), len(new), len(text))
+        text = changed
+    return steps, _changed(runs, len(before)) if text == after else []
+
+
+def _places(text: str, old: str, every: bool) -> list[int]:
+    """Where an edit replaces ``old`` in ``text``: the first occurrence, or with ``every``
+    each one ``str.replace`` replaces."""
+    first = text.find(old)
+    if first == -1 or not every:
+        return [] if first == -1 else [first]
+    places = [first]
+    while (at := text.find(old, places[-1] + len(old))) != -1:
+        places.append(at)
+    return places
+
+
+def _gained(
+    text: str, changed: str, starts: list[int], length: int, new_length: int, fragment: str
+) -> bool:
+    """Whether ``changed`` holds more of ``fragment`` than ``text``, where ``changed`` has
+    ``new_length`` characters at each of ``starts`` in place of ``length`` ones of ``text``.
+    With one place, only occurrences that reach into it can differ, so only the text around
+    it is searched."""
+    if len(starts) != 1:
+        return _overlapping(changed, fragment) > _overlapping(text, fragment)
+    start, reach = starts[0], len(fragment) - 1
+    lo = max(0, start - reach)
+    return _overlapping(changed[lo : start + new_length + reach], fragment) > _overlapping(
+        text[lo : start + length + reach], fragment
+    )
+
+
+def _rerun(
+    runs: list[tuple[int, int]], starts: list[int], old: int, new: int, length: int
+) -> list[tuple[int, int]]:
+    """``runs`` of a text ``length`` long after ``old`` characters at each of ``starts``
+    became ``new`` written ones."""
+    offsets = [0]
+    for _, size in runs:
+        offsets.append(offsets[-1] + size)
+    out: list[tuple[int, int]] = []
+
+    def keep(lo: int, hi: int) -> None:
+        index = max(0, bisect.bisect_right(offsets, lo) - 1)
+        while index < len(runs) and offsets[index] < hi:
+            start, size = runs[index]
+            a, b = max(lo, offsets[index]), min(hi, offsets[index] + size)
+            if b > a:
+                _add_run(out, (start + a - offsets[index] if start >= 0 else -1, b - a))
+            index += 1
+
+    at = 0
+    for start in starts:
+        keep(at, start)
+        if new:
+            _add_run(out, (-1, new))
+        at = start + old
+    keep(at, length)
+    return out
+
+
+def _add_run(runs: list[tuple[int, int]], run: tuple[int, int]) -> None:
+    """Append ``run``, joined to the last run when it continues it."""
+    if runs:
+        start, size = runs[-1]
+        if (start < 0 and run[0] < 0) or (start >= 0 and start + size == run[0]):
+            runs[-1] = (start, size + run[1])
+            return
+    runs.append(run)
+
+
+def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int]]:
+    """Where the text held as ``runs`` differs from the ``length`` characters it was made
+    from: the start and end of the text written at each change, or the place of a deletion."""
+    places: list[tuple[int, int]] = []
+    in_before = in_text = 0
+    written: int | None = None  # where the text written at the current change starts
+    for start, size in runs:
+        if start < 0:
+            written = in_text if written is None else written
+            in_text += size
+            continue
+        if start != in_before or written is not None:
+            places.append((in_text if written is None else written, in_text))
+            written = None
+        in_before, in_text = start + size, in_text + size
+    if in_before != length or written is not None:
+        places.append((in_text if written is None else written, in_text))
+    return places
+
+
+def _around(
+    before: str, after: str, places: list[tuple[int, int]], field: SourceField
+) -> list[Added]:
+    """For each place where ``after`` differs from ``before``, the whole pieces around it
+    that ``after`` holds more often than ``before``, each to be stored as often.
+
+    For markdown, the lines the change touches. For HTML, the text pieces and start tags
+    ``pieces_around`` gives: the changed text itself may cut through tags and character
+    references, and BookStack's parser may drop or close the tags it leaves. At most
+    ``_MAX_AROUND`` pieces are counted, as each takes a pass over the page.
+    """
+    found: dict[tuple[str, bool], Added | None] = {}
+    for start, end in places:
+        if field == "html":
+            pieces = pieces_around(after, start, end)
+        else:
+            lines = after[after.rfind("\n", 0, start) + 1 : _line_end(after, end)]
+            pieces = [(lines, False)] if lines.strip() else []
+        for piece in pieces:
+            if piece in found:
+                continue
+            if len(found) == _MAX_AROUND:
+                return [a for a in found.values() if a is not None]
+            fragment, shown = piece
+            added = Added(
+                fragment, 0, shown=shown, tag=field == "html" and not shown, lines=field != "html"
+            )
+            wanted = _grown(after, added, field)
+            more = wanted > _grown(before, added, field)
+            found[piece] = dataclasses.replace(added, at_least=wanted) if more else None
+    return [a for a in found.values() if a is not None]
+
+
+def _line_end(text: str, at: int) -> int:
+    end = text.find("\n", at)
+    return len(text) if end == -1 else end
 
 
 def _in_text(fragment: str, text: str) -> bool:
@@ -324,6 +515,15 @@ def _grown(text: str, added: Added, field: SourceField) -> int:
     if added.exact:
         fragment = _exact_form(added.fragment, field, added.ids)
         return _overlapping(_exact_form(text, field, added.ids), fragment)
+    if field == "html" and added.shown:
+        # Many fragments, each read once: they would push the page out of the cache.
+        return _overlapping(shown_text(text), shown_text.__wrapped__(added.fragment))
+    if field == "html" and added.raw:
+        return _overlapping(markup(text), markup(added.fragment))
+    if field == "html" and added.tag:
+        return start_tags(text)[added.fragment]
+    if added.lines:
+        return _overlapping(_page_lines(text), _lines(added.fragment))
     return _occurrences(text, added.fragment, field)
 
 
@@ -336,7 +536,26 @@ def _occurrences(text: str, fragment: str, field: SourceField) -> int:
     """Count ``fragment`` in ``text``, overlaps included, the way ``contains`` compares them."""
     if field == "html" and (_has_tag(fragment) or not normalise(fragment, field)):
         return _overlapping(markup(text), markup(fragment))
-    return _overlapping(normalise(text, field), normalise(fragment, field))
+    return _overlapping(_normalised(text, field), normalise(fragment, field))
+
+
+def _lines(text: str) -> str:
+    """``text`` trimmed, each line with its whitespace collapsed and trimmed, each line
+    feed kept, and one more at either end: whole lines of a text, so read, are found in
+    the text so read."""
+    return "\n" + "\n".join(_collapse(line) for line in text.strip().split("\n")) + "\n"
+
+
+@functools.lru_cache(maxsize=4)
+def _page_lines(text: str) -> str:
+    """``_lines``, kept for the page texts that many fragments are counted in."""
+    return _lines(text)
+
+
+@functools.lru_cache(maxsize=4)
+def _normalised(text: str, field: SourceField) -> str:
+    """``normalise``, kept for the page texts that many fragments are counted in."""
+    return normalise(text, field)
 
 
 def _has_tag(fragment: str) -> bool:

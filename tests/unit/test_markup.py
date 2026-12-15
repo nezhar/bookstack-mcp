@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import _page, markup, same_page
+from bookstack_mcp.editing._markup import _page, markup, pieces_around, same_page, start_tags
 from bookstack_mcp.editing.verify import Checks, verify
 
 from .growth import assert_linear
@@ -306,3 +306,31 @@ def test_pages_are_compared_in_linear_time(page: Callable[[int], str]) -> None:
 )
 def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
     assert markup(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "end", "pieces"),
+    [
+        # The text pieces that reach into the span or touch it, and the start tags in it.
+        ("<p>a</p><p>x &lt;y&gt;  &amp; z</p>", 11, 12, [("x &lt;y> &amp; z", True)]),
+        ("<p>a</p><p>b</p>", 4, 4, [("a", True)]),
+        ("<p>a</p><p>b</p>", 8, 8, [("<p>", False)]),
+        ('<p id="bkmrk-x" class="c">a</p>', 0, 30, [('<p class="c">', False), ("a", True)]),
+        ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
+        # Not tags BookStack or libxml2 may change, nor text libxml2 may read otherwise.
+        ("<p class=c>a</p>", 0, 12, [("a", True)]),
+        ('<p id="mine">a</p><a href="#top">b</a>', 0, 38, [("a", True), ("b", True)]),
+        ("<p>a &#x</p>", 3, 8, []),
+        ("<p>b </ c</p>", 3, 9, []),
+        ("<p>  </p>", 3, 5, []),
+    ],
+)
+def test_pieces_around_a_change(
+    text: str, start: int, end: int, pieces: list[tuple[str, bool]]
+) -> None:
+    assert pieces_around(text, start, end) == pieces
+
+
+def test_start_tags_are_counted_without_bookstack_ids() -> None:
+    tags = start_tags('<p id="bkmrk-a">x</p><P ID="bkmrk-b">y</P><p class=\'c\'>z</p>')
+    assert tags == {"<p>": 2, '<p class="c">': 1}
