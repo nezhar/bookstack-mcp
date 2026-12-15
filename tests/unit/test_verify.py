@@ -1349,6 +1349,34 @@ def test_copies_along_a_periodic_run_are_counted_at_once() -> None:
         assert searches < 20
 
 
+def test_copies_along_short_runs_take_a_few_steps_each() -> None:
+    steps = 0
+
+    class Counted(str):
+        """A text that counts the searches in it and the pieces taken from it."""
+
+        def find(self, *args: object) -> int:
+            nonlocal steps
+            steps += 1
+            return super().find(*args)  # type: ignore[arg-type]
+
+        def startswith(self, *args: object) -> bool:
+            nonlocal steps
+            steps += 1
+            return super().startswith(*args)  # type: ignore[arg-type]
+
+        def __getitem__(self, key: object) -> str:
+            nonlocal steps
+            steps += 1
+            return super().__getitem__(key)  # type: ignore[index]
+
+    # Runs of two and of three overlapping copies, and copies that overlap none.
+    haystack = Counted("aaa b" * 1_000 + "aaaa b" * 1_000 + "aab" * 1_000)
+    copies = 2_000 + 3_000 + 1_000
+    assert _overlapping(haystack, "aa") == copies
+    assert steps <= 4 * copies
+
+
 def test_many_fragments_are_each_counted_in_one_pass() -> None:
     needles = _strings(5)  # more than are counted one by one, the empty one too
     haystacks = _strings(10)

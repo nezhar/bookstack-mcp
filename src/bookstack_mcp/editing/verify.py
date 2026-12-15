@@ -854,7 +854,7 @@ def _overlapping(haystack: str, needle: str) -> int:
     less than a period."""
     if not needle:
         return 0
-    size, period = len(needle), 0
+    size, period, tail = len(needle), 0, ""
     count, at = 0, haystack.find(needle)
     while at != -1:
         count += 1
@@ -864,33 +864,38 @@ def _overlapping(haystack: str, needle: str) -> int:
                 at = following
                 continue
             period = _period(needle)
-        further = _common_prefix(haystack, at + size, at + size - period) // period
+            tail = needle[size - period :]
+        further = 0
+        # Most runs are short: the first two periods are followed one by one.
+        if haystack.startswith(tail, at + size):
+            further = 1
+            if haystack.startswith(tail, at + size + period):
+                further = 2 + _repeats(haystack, at + size + 2 * period, period)
         count += further
         at = haystack.find(needle, at + further * period + max(period, size - period) + 1)
     return count
 
 
-def _common_prefix(text: str, start: int, other: int) -> int:
-    """How many characters of ``text`` from ``start`` on are those from ``other`` on: found
-    by comparing pieces that double in length, then halving the one that differs, so in
-    time linear in that count, but for a number of steps its logarithm bounds."""
-    limit = len(text) - start
-    matched, step = 0, 64
+def _repeats(text: str, start: int, period: int) -> int:
+    """How many times over ``text`` from ``start`` on repeats the ``period`` characters
+    before it: found by comparing pieces that double in length, then halving the one that
+    differs, so in time linear in their length, in a number of steps its logarithm bounds."""
+    limit = (len(text) - start) // period
+    matched, step = 0, 1
     while matched < limit:
         step = min(step, limit - matched)
-        if (
-            text[start + matched : start + matched + step]
-            != text[other + matched : other + matched + step]
-        ):
+        at = start + matched * period
+        if text[at : at + step * period] != text[at - period : at + (step - 1) * period]:
             break
         matched += step
         step *= 2
     else:
         return matched
-    low, high = matched, matched + step  # equal up to low, not up to high
+    low, high = matched, matched + step  # repeats `low` times over, not `high` times
     while high - low > 1:
         middle = (low + high) // 2
-        if text[start + low : start + middle] == text[other + low : other + middle]:
+        at = start + low * period
+        if text[at : start + middle * period] == text[at - period : start + (middle - 1) * period]:
             low = middle
         else:
             high = middle
