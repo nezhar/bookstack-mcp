@@ -350,6 +350,23 @@ def test_find_section_reads_a_heading_s_other_spaces_as_spaces() -> None:
     assert [h.offset for h in found] == [outline[1].offset, outline[2].offset]
 
 
+@pytest.mark.parametrize(
+    ("markdown", "name", "found"),
+    [
+        ("# x `a  b` y\n# x a b y\n", "a  b", "x a  b y"),
+        ("# x `a  b` y\n# x a b y\n", "a b", "x a b y"),
+        ("# Run `ls  -l` now\n# Run ls -l later\n", "ls  -l", "Run ls  -l now"),
+        ("# Step\u2003one\n# Other\n", "step one", "Step\u2003one"),
+        # Two headings match with single spaces, one as written.
+        ("# `x  Install`\n# x Install\u3000\n", "x Install", "x Install\u3000"),
+    ],
+)
+def test_find_section_matches_as_written_before_reading_runs_of_spaces_as_one(
+    markdown: str, name: str, found: str
+) -> None:
+    assert find_section(build_outline(markdown, "markdown"), name).text == found
+
+
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")

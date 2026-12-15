@@ -27,7 +27,7 @@ import bisect
 import html
 import html.entities
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -268,37 +268,34 @@ def find_section(outline: Sequence[Heading], name: str) -> Heading:
 
     A heading text used more than once is told apart by a path: the texts of the headings
     above it and its own, joined with " > " ("POST /books > Example"), from any level
-    down. Raises ``InvalidArgument`` for a blank name, ``SectionNotFound`` when nothing
-    matches and ``SectionAmbiguous`` when several headings match equally well, listing
-    their paths.
+    down. Each of these is tried as written, then with each run of spaces read as one.
+    Raises ``InvalidArgument`` for a blank name, ``SectionNotFound`` when nothing matches
+    and ``SectionAmbiguous`` when several headings match equally well, listing their paths.
     """
-    wanted = name.strip().casefold()
-    if not wanted:
+    if not name.strip():
         # A blank name would match an empty heading, or every heading as a substring.
         raise InvalidArgument("The section name must not be blank.")
     paths = _paths(outline)
-    exact = [i for i, h in enumerate(outline) if h.text.casefold() == wanted]
-    if not exact:
-        # A heading shows spaces other than ASCII ones as they are ("a\u2003b"), which a
-        # name may give as spaces.
-        wanted = _spaced(wanted)
-        exact = [i for i, h in enumerate(outline) if _spaced(h.text.casefold()) == wanted]
-    if len(exact) == 1:
-        return outline[exact[0]]
-    if exact:
-        raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in exact])
-    if ">" in name:
-        by_path = _on_path(paths, name, str.strip) or _on_path(paths, name, _spaced)
-        if len(by_path) == 1:
-            return outline[by_path[0]]
-        if by_path:
-            raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in by_path])
-    partial = [i for i, h in enumerate(outline) if wanted in _spaced(h.text.casefold())]
-    if not partial:
-        raise SectionNotFound(name, [h.text for h in outline])
-    if len(partial) > 1:
-        raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in partial])
-    return outline[partial[0]]
+    # A heading shows spaces other than ASCII ones ("a\u2003b"), and runs of spaces in a
+    # code span, as they are, which a name may give as single spaces. So each way of
+    # matching is tried as written first, then with each run of spaces read as one space;
+    # several headings that match only so are ambiguous only if nothing else matches.
+    several: list[int] = []
+    for written, spaced in zip(
+        _matches(outline, paths, name, spaced=False),
+        _matches(outline, paths, name, spaced=True),
+        strict=True,
+    ):
+        if len(written) == 1:
+            return outline[written[0]]
+        if written:
+            raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in written])
+        if len(spaced) == 1:
+            return outline[spaced[0]]
+        several = several or spaced
+    if several:
+        raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in several])
+    raise SectionNotFound(name, [h.text for h in outline])
 
 
 _PATH_SEP = " > "
@@ -314,6 +311,19 @@ def _paths(outline: Sequence[Heading]) -> list[list[str]]:
         paths.append([h.text for h in above] + [heading.text])
         above.append(heading)
     return paths
+
+
+def _matches(
+    outline: Sequence[Heading], paths: list[list[str]], name: str, *, spaced: bool
+) -> Iterator[list[int]]:
+    """The headings ``name`` matches by whole text, by path and by part of the text, in
+    that order, compared case-insensitively, and with runs of spaces as one if ``spaced``."""
+    read: Callable[[str], str] = _spaced if spaced else str
+    wanted = read(name.strip().casefold())
+    texts = [read(h.text.casefold()) for h in outline]
+    yield [i for i, text in enumerate(texts) if text == wanted]
+    yield _on_path(paths, name, _spaced if spaced else str.strip) if ">" in name else []
+    yield [i for i, text in enumerate(texts) if wanted in text]
 
 
 def _on_path(paths: list[list[str]], name: str, spaced: Callable[[str], str]) -> list[int]:
