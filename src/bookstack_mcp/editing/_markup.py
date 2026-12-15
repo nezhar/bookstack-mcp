@@ -188,6 +188,16 @@ _PLAIN_TAG = re.compile(
     r"<[A-Za-z][A-Za-z0-9]*"
     r"(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*\s*/?>"
 )
+# A start tag up to its id, where libxml2 reads that id as it is written: a name, then
+# attributes such as ``_PLAIN_TAG`` has (but none an id, and a quoted value may hold a `<`),
+# then the id. Not so after a slash, say: up to 2.13 libxml2 drops ``/id="…"``.
+_PLAIN_ID = re.compile(
+    r"<[A-Za-z][A-Za-z0-9_:.-]*"
+    r"(?:\s+(?!id(?![A-Za-z0-9_:.-]))[A-Za-z_:][A-Za-z0-9_:.-]*"
+    r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>])))?)*"
+    r"\s+id\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>]))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,27 +412,29 @@ def kept_ids(text: str) -> frozenset[str]:
 
 def kept_ids_around(text: str, start: int, end: int) -> frozenset[str]:
     """The ``kept_ids`` of ``text`` on the start tags that reach into ``start`` to ``end``, as
-    ``pieces_around`` finds them."""
+    ``pieces_around`` finds them, where libxml2 reads the id as it is written."""
     kept = kept_ids(text)
     if not kept:
         return frozenset()
-    starts, ends, ids = _tag_ids(text)
+    starts, ends, ids, sure = _tag_ids(text)
     found: set[str] = set()
     index = bisect.bisect_right(ends, start)  # the first tag ending after `start`
     while index < len(starts) and starts[index] < max(end, start + 1):
-        if ids[index] in kept:
+        if sure[index] and ids[index] in kept:
             found.add(ids[index])
         index += 1
     return frozenset(found)
 
 
 @functools.lru_cache(maxsize=2)
-def _tag_ids(text: str) -> tuple[list[int], list[int], list[str]]:
-    """Where each start tag of ``text`` with a ``bkmrk`` id starts and ends, and the id."""
+def _tag_ids(text: str) -> tuple[list[int], list[int], list[str], list[bool]]:
+    """Where each start tag of ``text`` with a ``bkmrk`` id starts and ends, the id, and
+    whether libxml2 reads it as it is written (``_PLAIN_ID``)."""
     spans: list[tuple[int, int]] = []
     starts: list[int] = []
     ends: list[int] = []
     ids: list[str] = []
+    sure: list[bool] = []
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
         if isinstance(token, _Start):
             value = dict(token.attributes).get("id", "")
@@ -430,7 +442,8 @@ def _tag_ids(text: str) -> tuple[list[int], list[int], list[str]]:
                 starts.append(start)
                 ends.append(end)
                 ids.append(value)
-    return starts, ends, ids
+                sure.append(_PLAIN_ID.match(text, start, end) is not None)
+    return starts, ends, ids, sure
 
 
 def _markup(text: str, ids: frozenset[str]) -> str:

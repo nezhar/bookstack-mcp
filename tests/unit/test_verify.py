@@ -1118,6 +1118,24 @@ def test_chained_html_edits_in_an_id_are_checked() -> None:
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+# libxml2 up to 2.13 drops an id after a slash, and BookStack gives the paragraph one; 2.14
+# keeps it.
+@pytest.mark.parametrize("given", ["bkmrk-new", "bkmrk-n1"])
+@pytest.mark.parametrize("slash", ["/", " /"])
+def test_chained_html_edits_that_write_an_id_after_a_slash_verify(slash: str, given: str) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [
+        Edit("Intro</p>", f'Intro</p><p{slash}id="bkmrk-n1">New</p>'),
+        Edit("Other", "Changed"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = f'<p id="bkmrk-intro">Intro</p><p id="{given}">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
 @pytest.mark.parametrize("reference", ["&#", "&#;", "&#x;", "&#a;"])
 def test_chained_html_edits_beside_a_reference_to_no_number_are_checked(reference: str) -> None:
     # libxml2 up to 2.13 drops the `&#` (and an `x` and `;` right after it): the text around
