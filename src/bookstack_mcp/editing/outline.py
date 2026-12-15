@@ -23,13 +23,14 @@
 
 """Heading outline of markdown or HTML page source, and section lookup."""
 
+import bisect
 import html
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from bookstack_mcp.editing._text import plain_text, untagged_text, without_tags
+from bookstack_mcp.editing._text import plain_text, without_tags
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.source import SourceField
 
@@ -40,12 +41,14 @@ _MD_ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _MD_SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|(\d{1,9})[.)])(?=[ \t]|$)")
 _MD_QUOTE = re.compile(r" {0,3}> ?")
-_MD_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
-_MD_MASKED = re.compile("\x00(\\d+)\x00")
-# In a line of text a "<" starts an autolink, shown as its address, or raw HTML, not shown
-# (league/commonmark's AutolinkParser, then HtmlInlineParser); else it is text, as it is after
-# a backslash. Comments, processing instructions, declarations and CDATA run to their end.
-_MD_ESCAPE_OR_LT = re.compile(r"\\[\s\S]|<")
+# What may start other than plain text in a line of text, each read where it starts, left to
+# right, as league/commonmark's inline parser reads them: a backslash escape, a code span, an
+# autolink (shown as its address) or raw HTML (not shown, AutolinkParser before
+# HtmlInlineParser), and an entity. Comments, processing instructions, declarations and CDATA
+# run to their end. A "<" that starts neither is text.
+_MD_INLINE = re.compile(r"[\\`<&]")
+_MD_BACKTICKS = re.compile(r"`+")
+_MD_SPACES = re.compile(r"\s+")
 _MD_AUTOLINK = re.compile(
     r"<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]++@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
     r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*+"
@@ -1097,34 +1100,71 @@ def strip_html_comments(fragment: str) -> str:
 
 
 def _heading_text(source: str, rules: MarkdownRules) -> str:
-    """Markdown heading text as it shows: raw HTML left out, an autolink as its address, and
-    entities decoded, except inside code spans and autolinks."""
-    kept: list[str] = []
-
-    def keep(text: str) -> str:
-        kept.append(text)
-        return f"\x00{len(kept) - 1}\x00"
-
-    text = _MD_CODE_SPAN.sub(lambda m: keep(m.group(0)), source)
+    """Markdown heading text as BookStack shows it: a code span as its content, an escaped
+    character as itself, an autolink as its address, raw HTML left out and entities decoded.
+    Other inline markup, such as emphasis or a link, stays as it is written."""
     tag = _MD_INLINE_TAGS[rules.any_case_tags]
     last: dict[str, int] = {}  # where each terminator of raw HTML last occurs
+    runs: dict[int, list[int]] = {}  # where the runs of backticks of each length start
+    for run in _MD_BACKTICKS.finditer(source):
+        runs.setdefault(run.end() - run.start(), []).append(run.start())
     pieces: list[str] = []
     copied = at = 0
-    while (found := _MD_ESCAPE_OR_LT.search(text, at)) is not None:
-        at = found.end()
-        if found.group() != "<":
-            continue  # an escaped character is text, a "<" too
+    while (found := _MD_INLINE.search(source, at)) is not None:
         start = found.start()
-        if link := _MD_AUTOLINK.match(text, start):
-            pieces += [text[copied:start], keep(link.group(1))]
-            copied = at = link.end()
-        elif (raw := _raw_html(text, start, tag, last)) is not None:
+        shown, at = _inline(source, start, tag, last, runs)
+        if shown is not None:
+            pieces += [source[copied:start], shown]
+            copied = at
+    pieces.append(source[copied:])
+    return _MD_SPACES.sub(" ", "".join(pieces)).strip()
+
+
+def _inline(
+    source: str,
+    start: int,
+    tag: re.Pattern[str],
+    last: dict[str, int],
+    runs: dict[int, list[int]],
+) -> tuple[str | None, int]:
+    """What the backslash, backtick, ``<`` or ``&`` at ``source[start]`` starts shows, and
+    where it ends; ``None`` when it is text as it is."""
+    char = source[start]
+    if char == "\\":
+        escaped = source[start + 1 : start + 2]
+        if escaped and escaped in _MD_ESCAPABLE_CHARS + "\n":  # a line break: a hard break
+            return escaped, start + 2
+        return None, start + 1
+    if char == "`":
+        opener = start
+        while source[opener : opener + 1] == "`":
+            opener += 1
+        # The code span ends at the next run of as many backticks; without one they are text.
+        width = opener - start
+        later = runs.get(width, [])
+        index = bisect.bisect_left(later, opener)
+        if index == len(later):
+            return None, opener
+        return _code_span_text(source[opener : later[index]]), later[index] + width
+    if char == "<":
+        if link := _MD_AUTOLINK.match(source, start):
+            return link.group(1), link.end()
+        if (raw := _raw_html(source, start, tag, last)) is not None:
             end, shown = raw
-            pieces += [text[copied:start], shown]
-            copied = at = end
-    pieces.append(text[copied:])
-    shown = untagged_text("".join(pieces))
-    return _MD_MASKED.sub(lambda m: kept[int(m.group(1))], shown)
+            return shown, end
+        return None, start + 1
+    if entity := _MD_ENTITY.match(source, start):
+        return html.unescape(entity.group()), entity.end()
+    return None, start + 1
+
+
+def _code_span_text(content: str) -> str:
+    """A code span's content as it shows: a line ending as a space, and one space off each
+    end when both ends have one and it is not all spaces."""
+    content = content.replace("\n", " ")
+    if len(content) > 2 and content[0] == content[-1] == " " and content.strip(" "):
+        return content[1:-1]
+    return content
 
 
 def _raw_html(
@@ -1164,7 +1204,7 @@ def _raw_html(
         return end, ""
     # In HTML a browser ends a processing instruction or CDATA section at its first ">",
     # and reads the rest as HTML: its tags are not shown, its text is.
-    return end, without_tags(text[text.find(">", start) + 1 : end])
+    return end, html.unescape(without_tags(text[text.find(">", start) + 1 : end]))
 
 
 def _html_headings(text: str) -> list[_RawHeading]:

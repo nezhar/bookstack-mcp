@@ -741,10 +741,42 @@ def test_setext_underline_inside_code_fence_is_ignored() -> None:
     assert build_outline(text, "markdown") == []
 
 
-def test_code_span_in_heading_keeps_its_content() -> None:
+def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
     outline = build_outline("# Using `List<T>` and `&amp;`\n\n## a<b>c</b>d\n", "markdown")
-    assert [h.text for h in outline] == ["Using `List<T>` and `&amp;`", "acd"]
+    assert [h.text for h in outline] == ["Using List<T> and &amp;", "acd"]
     assert find_section(outline, "List<T>") is outline[0]
+
+
+@pytest.mark.parametrize(
+    ("heading", "text"),
+    [
+        ("## Use `git push`", "Use git push"),
+        # A code span ends at the next run of as many backticks, and loses one space at each
+        # end; backticks without such a run are text.
+        ("## `` a`b `` c", "a`b c"),
+        ("## ` `` ` x", "`` x"),
+        ("## `a b", "`a b"),
+        ("## ``a`b`` c`", "a`b c`"),
+        # A backslash escapes punctuation, not in a code span; other backslashes are text.
+        ("## a \\* b \\<b> c \\\\ d \\q", "a * b <b> c \\ d \\q"),
+        ("## \\`a` b`", "`a b"),
+        ("## `a\\`b`", "a\\b`"),
+        # Entities are decoded, named ones only with their semicolon, not in a code span.
+        ("## caf&eacute; &#233; &#x41; &AMP; &copy &foo;", "café é A & &copy &foo;"),
+        ("## \\&amp; &amp;amp; `&amp;`", "&amp; &amp; &amp;"),
+        # What starts first wins: a code span, an autolink or raw HTML.
+        ("## <https://e.x/`a`> t", "https://e.x/`a` t"),
+        ('## <span title="`">y</span> `z`', "y z"),
+        ("## `<b>` <b>x</b>", "<b> x"),
+        ("Title `a\nb` c\n---", "Title a b c"),
+    ],
+)
+def test_heading_text_reads_code_spans_escapes_and_entities_as_bookstack_shows_them(
+    heading: str, text: str
+) -> None:
+    outline = build_outline(heading + "\n", "markdown")
+    assert [h.text for h in outline] == [text]
+    assert find_section(outline, text) is outline[0]
 
 
 @pytest.mark.parametrize(
@@ -801,6 +833,14 @@ def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -
         "<a@b",
         "<? > ",
         "\\<",
+        "`",
+        "``",
+        "` ",
+        "`a``",
+        "\\`",
+        "&amp;",
+        "&#",
+        "&a",
     ],
 )
 def test_heading_text_with_many_openers_of_raw_html_is_read_in_linear_time(unit: str) -> None:
