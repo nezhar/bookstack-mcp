@@ -233,9 +233,10 @@ class TokenBucket:
                 slot.wake = None
             if _past(slot.at, deadline):
                 return False
-            # After its sleep, only a move to a later slot meanwhile leaves time to wait; after
-            # a move, the time left is until the new slot's.
-            seconds = slot.at - (until if slept else self._clock())
+            # After its sleep, only a move to a later slot meanwhile leaves time to wait, from
+            # its old slot's time or from now if it woke later (a stall); after a move, the
+            # time left is until the new slot's.
+            seconds = slot.at - (max(until, self._clock()) if slept else self._clock())
             if seconds < _NEGLIGIBLE_S:
                 self._wake_next(slot)
                 return True

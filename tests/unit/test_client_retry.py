@@ -1004,6 +1004,35 @@ def test_a_bounded_wait_moved_past_its_bound_gives_up_at_once() -> None:
     assert gave_up == pytest.approx(100)
 
 
+def test_a_request_moved_later_as_it_wakes_late_waits_only_for_what_is_left() -> None:
+    # 1 request a minute; slots at 60, 120 and 180 s, and a stall to 150 s: request 1 goes
+    # then, and request 2 is held to 210 s. The loop stalls again, to 215 s; in that pass
+    # request 2 is cancelled and request 3's sleep, due at 180 s, ends, so request 3 moves
+    # into the slot held to 210 s as it wakes. That has passed, and the minute lets it go:
+    # it goes at 215 s, not 30 s later (210 s less its old 180 s).
+    async def main() -> float:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
+        await asyncio.sleep(0)
+        stall(150)
+        await asyncio.sleep(1)  # request 1 went at 150 s; request 2 is held to 210 s
+
+        async def cancel_second() -> None:
+            await asyncio.sleep(179.99 - loop.time())  # due just before request 3's sleep
+            second.cancel()
+
+        cancelling = asyncio.create_task(cancel_second())
+        await asyncio.sleep(0)
+        stall(215 - loop.time())
+        await asyncio.gather(first, second, cancelling, return_exceptions=True)
+        await third
+        return loop.time()
+
+    assert on_virtual_time(main) == pytest.approx(215)
+
+
 def test_an_awake_request_is_not_overtaken_when_the_one_ahead_is_cancelled() -> None:
     # 1 request a minute, and a stall to 250 s: request 1 goes, request 2 is held to 310 s,
     # and request 3, awake, waits for request 2. Request 2 is cancelled, and a new request
