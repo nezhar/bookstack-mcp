@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import itertools
 import socket
+import tracemalloc
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from typing import Any
 
@@ -467,6 +469,27 @@ async def test_60_mb_body_refused_while_streaming() -> None:
     )
     assert body.sent == DEFAULT_MAX_BYTES // mib + 1  # stopped at the first chunk past the limit
     assert body.closed
+
+
+async def test_small_chunks_held_in_one_buffer() -> None:
+    # A chunked body can come a byte or two per chunk: a list of the chunks would cost dozens
+    # of bytes per byte of the body.
+    count = 100_000
+    chunks = (bytes((i & 0xFF, i >> 8 & 0xFF)) for i in range(count))  # distinct objects
+    body = Body(itertools.chain([PNG], chunks))
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    transport = FakeTransport(lambda request: httpx2.Response(200, stream=body))
+    tracemalloc.start()
+    try:
+        fetched = await fetch_image(
+            "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    size = len(PNG) + 2 * count
+    assert len(fetched.content) == size
+    assert peak < 3 * size
 
 
 async def test_body_over_the_declared_length_refused_before_reading() -> None:

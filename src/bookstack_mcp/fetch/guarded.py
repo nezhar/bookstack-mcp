@@ -26,6 +26,7 @@ Errors are `FetchError`, whose message says why, without any of the response bod
 from __future__ import annotations
 
 import asyncio
+import io
 import ipaddress
 import socket
 import ssl
@@ -368,23 +369,25 @@ async def _read_image(
     if encoding not in ("", "identity"):
         raise FetchError(f"{refused}: it came compressed, though none was asked for.")
     not_image = f"{refused}: it is not a {_IMAGE_TYPES} image (judged by its first bytes)."
-    chunks: list[bytes] = []
-    size = 0
+    # One growing buffer, not a list of chunks: a chunked body may come a byte per chunk, and
+    # `getvalue()` hands over the buffer without copying it.
+    body = io.BytesIO()
+    head = b""
     kind: _ImageType | None = None
     async for chunk in response.aiter_bytes():
-        size += len(chunk)
-        if size > max_bytes:
+        if body.tell() + len(chunk) > max_bytes:
             raise FetchError(too_large)
-        chunks.append(chunk)
-        if kind is None and size >= _SNIFF_BYTES:
-            kind = _sniff(b"".join(chunks)[:_SNIFF_BYTES])
-            if kind is None:
-                raise FetchError(not_image)
-    content = b"".join(chunks)
-    kind = kind or _sniff(content)
+        body.write(chunk)
+        if kind is None:
+            head += chunk[: _SNIFF_BYTES - len(head)]
+            if len(head) == _SNIFF_BYTES:
+                kind = _sniff(head)
+                if kind is None:
+                    raise FetchError(not_image)
+    kind = kind or _sniff(head)  # a body shorter than the sniffed bytes is all in `head`
     if kind is None:
         raise FetchError(not_image)
-    return content, kind
+    return body.getvalue(), kind
 
 
 def _sniff(head: bytes) -> _ImageType | None:
