@@ -386,12 +386,16 @@ def test_pieces_around_a_change(
     [
         ("<p>a <b>b</b></p><ul><li>c</li></ul><table><tr><td><p>d</p></td></tr></table>", True),
         ('<div><h2>a</h2><p>b <a href="#x">c</a></p></div><p>d', True),  # one left open
-        ('<p id="x">a<ul><li>b</li></ul>c</p>', False),  # libxml2 closes the paragraph
-        ("<h2>a<table><tr><td>b</td></tr></table></h2>", False),
-        ('<p><a href="#x">a <a href="#y">b</a></a></p>', False),  # and a link in a link
-        ("<ul><li>a<li>b</li></ul>", False),
+        # Elements libxml2 closes where one starts that cannot be in them, read so.
+        ('<p id="x">a<ul><li>b</li></ul>c</p>', True),
+        ("<h2>a<table><tr><td>b</td></tr></table></h2>", True),
+        ('<p><a href="#x">a <a href="#y">b</a></a></p>', True),
+        ("<ul><li>a<li><li>b</li></ul>", True),  # as libxml2 stores an empty list item
+        ("<dl><dt>a<dd>b<dt>c</dl><select><option>d<option>e</select>", True),
+        ("<table><tr><td>a<td>b<tr><th>c</table><p>d<div>e</div>", True),
         ("<ul><li>a</ul><p><b>b</p>", True),  # end tags that close the elements left open
         ("<div><table><tr><td>a</div>", False),  # libxml2 leaves out the end tag of the div
+        ("<ul><ol><li>a</li></ol></ul>", False),  # libxml2 2.9 closes the first list
     ],
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
@@ -399,12 +403,12 @@ def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool
 
 
 def test_start_tags_of_pages_libxml2_builds_otherwise_can_count_in_page_links_loosely() -> None:
-    sent = '<p id="bkmrk-x">a <ul><li>b</li></ul>c <a href="#">d</a></p><p>e</p>'
-    # libxml2 closes the paragraph at the list: the link is right in the body, and keeps
-    # its target, though written in the paragraph.
+    sent = '<div id="x"><table><tr><td>a</div><a href="#x">d</a></td></tr></table><p>e</p>'
+    # libxml2 leaves out the end tag of the division in the cell: the link is in the cell,
+    # and BookStack points it at the division's new id, though written after the division.
     stored = (
-        '<p id="bkmrk-x">a </p><ul id="bkmrk-b"><li>b</li></ul>c <a href="#" id="bkmrk-d">d</a>'
-        '<p id="bkmrk-e">e</p>'
+        '<div id="bkmrk-ade"><table><tr><td>a<a href="#bkmrk-ade">d</a></td></tr></table>'
+        "<p>e</p></div>"
     )
     assert start_tags(sent) != start_tags(stored)
     assert start_tags(sent, True) == start_tags(stored, True)

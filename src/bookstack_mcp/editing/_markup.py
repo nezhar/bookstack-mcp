@@ -100,8 +100,9 @@ _END_PRIORITY = {
     "body": 200,
     "html": 220,
 }
-# The elements libxml2 (``htmlStartClose``) closes when another starts right in them, each
-# with the names of the elements that close it.
+# The elements libxml2 (``htmlStartClose``, 2.13 and 2.14) closes when another starts right
+# in them, each with the names of the elements that close it; it closes them as long as the
+# innermost open one is such an element.
 _CLOSED_BY = {
     name: frozenset(closers.split())
     for name, closers in {
@@ -130,7 +131,7 @@ _CLOSED_BY = {
         "link": "body frameset",
         "listing": "dd dl dt fieldset form li table ul",
         "menu": "dd dl dt form ul",
-        "ol": "form ul",
+        "ol": "form",
         "option": "optgroup option",
         "p": "address blockquote body caption center col colgroup dd dir div dl dt fieldset "
         "form frameset h1 h2 h3 h4 h5 h6 head hr li listing menu ol p pre table tbody td tfoot "
@@ -151,10 +152,12 @@ _CLOSED_BY = {
         "tr": "tbody tfoot tr",
         "tt": "p",
         "u": "p td th",
-        "ul": "address form menu ol pre",
+        "ul": "address form menu pre",
         "xmp": "dd dl dt fieldset form li table ul",
     }.items()
 }
+# libxml2 2.9 closes a list where the other kind starts right in it, too.
+_CLOSED_IN_2_9 = {"ol": frozenset({"ul"}), "ul": frozenset({"ol"})}
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 # What PHP's trim() takes off, and what PCRE's \s matches (ASCII only, without the u flag).
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
@@ -351,10 +354,10 @@ def given_ids(text: str) -> frozenset[str]:
 
 
 def well_nested(text: str) -> bool:
-    """Whether libxml2 builds the elements of ``text`` as they are written, as ``_page``
-    reads them: no element starts right in one libxml2 closes for it, such as a list in a
-    paragraph or a link in a link, and no end tag is left out for closing an element that
-    ranks above it, such as a cell's for a ``</div>``."""
+    """Whether libxml2, from 2.9 on, builds the elements of ``text`` as ``_page`` reads them,
+    closing those it closes where another starts, such as a paragraph at a list or a list
+    item at the next. Not where an end tag is left out for closing an element that ranks
+    above it, such as a cell's for a ``</div>``, or a version closes other elements."""
     return _page(text).nested
 
 
@@ -475,16 +478,21 @@ def _page(text: str) -> _Page:
     texts: list[str] = []  # the text as the DOM reads it
     length = 0
     nested = True
+
+    def close() -> None:
+        closed, entry = open_elements.pop()
+        open_names[closed] -= 1
+        if entry >= 0:
+            ends[entry] = length
+
     for token in _tokens(_NEWLINE.sub("\n", text).strip()):
         if isinstance(token, _End):
             if token.name not in _VOID:
                 page.append(token)
                 rank = _END_PRIORITY.get(token.name, 100)
                 while open_names.get(token.name):
-                    closed, entry = open_elements.pop()
-                    open_names[closed] -= 1
-                    if entry >= 0:
-                        ends[entry] = length
+                    closed = open_elements[-1][0]
+                    close()
                     if closed == token.name:
                         break
                     if _END_PRIORITY.get(closed, 100) > rank:
@@ -501,7 +509,10 @@ def _page(text: str) -> _Page:
             texts.append(piece)
             length += len(piece)
             continue
-        if open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+        # libxml2 closes the elements the new one cannot be in, innermost first.
+        while open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+            close()
+        if open_elements and token.name in _CLOSED_IN_2_9.get(open_elements[-1][0], ()):
             nested = False
         attribute = dict(token.attributes).get("id")
         element_id = attribute or ""

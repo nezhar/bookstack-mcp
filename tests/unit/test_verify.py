@@ -1058,16 +1058,41 @@ def test_chained_html_edits_of_a_paragraph_libxml2_closes_early_verify(block: st
 
 def test_html_edit_of_an_id_on_a_page_libxml2_builds_otherwise_is_not_checked_by_ids() -> None:
     before = '<p id="bkmrk-a">Some words</p><p id="bkmrk-b">More</p>'
-    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", "Some <ul><li>one</li></ul>words")]
+    lists = "Some <ul><ol><li>one</li></ol></ul>words"
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", lists)]
     after = apply_edits(before, edits).text
-    # Where libxml2 closes the paragraph, the elements and the ids BookStack gives them are
-    # not those written.
+    # libxml2 2.9 closes the first list where the second starts, later versions do not: the
+    # elements and the ids BookStack gives them are not known.
     assert checks_for_edits(before, after, edits, "html").ids_given is None
+
+
+def test_html_edit_of_an_id_beside_an_empty_list_item_is_checked_by_ids() -> None:
+    # libxml2 stores an empty list item without its end tag: the next one closes it.
+    before = '<ul id="bkmrk-ab"><li>a</li><li><li>b</li></ul><p id="bkmrk-a">Some words</p>'
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some", "Any")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    assert not verify(after.replace("bkmrk-z", "bkmrk-a"), "html", checks).verified
 
 
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'
+    edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize("target", ["#t", "#bkmrk-t"])
+def test_chained_html_edits_of_a_link_target_beside_an_empty_list_item_are_checked(
+    target: str,
+) -> None:
+    # libxml2 stores an empty list item without its end tag: the next one closes it.
+    before = (
+        '<ul id="bkmrk-ab"><li>a</li><li><li>b</li></ul>'
+        f'<p id="bkmrk-see-link-here">See <a href="{target}">Link</a> here</p>'
+        '<h2 id="bkmrk-t">T</h2>'
+    )
     edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
     assert _lost_edits_verified(before, edits, "html") == []
 
