@@ -822,6 +822,28 @@ def test_chained_edit_lost_behind_another_edit_is_unverified(
     assert _lost_edits_verified(before if field == "html" else text, edits, field) == []
 
 
+@pytest.mark.parametrize("field", ["markdown", "html"])
+@pytest.mark.parametrize("at_once", [False, True])
+def test_chained_edits_that_meet_are_checked_after_many_other_changes(
+    field: SourceField, at_once: bool
+) -> None:
+    lines = [f"Item {n} text" for n in range(120)]
+    if field == "html":
+        many = "".join(f'<p id="bkmrk-{n}">{line}</p>' for n, line in enumerate(lines))
+        before = many + '<p id="bkmrk-x">x y a and b z</p>'
+    else:
+        many = "\n\n".join(lines)
+        before = many + "\n\nx y a and b z"
+    # Each paragraph changes, in one edit or in many, before the edits that meet.
+    rewrite = (
+        Edit(many, many.replace("text", "words"))
+        if at_once
+        else Edit("text", "words", replace_all=True)
+    )
+    edits = [rewrite, Edit("a and b", "QxR"), Edit("R", "QxR")]
+    assert _lost_edits_verified(before, edits, field) == []
+
+
 def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took() -> None:
     before = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="t">QQ</a></h3>'
     # The second edit's new text is on the page already, and its old text holds markup.

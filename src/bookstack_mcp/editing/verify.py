@@ -297,12 +297,14 @@ def _replay(
     Returns, for each edit, whether the text holds more of its new text after it than
     before it, and less of its old text; and where ``after`` differs from ``before``: the
     start and end of the text written at each change (or the place of a deletion), and of
-    the text of ``before`` it replaced (or the place of an insertion).
+    the text of ``before`` it replaced (or the place of an insertion). The changes where an
+    edit replaced text an earlier one wrote come first, then the others in page order.
     """
     text = before
     # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
     runs = [(0, len(before))] if before else []
     steps: list[tuple[bool, bool]] = []
+    rewritten: set[int] = set()  # where in `before` edits replaced written text
     for edit in edits:
         old, new = edit.old_string, edit.new_string
         starts = _places(text, old, edit.replace_all)
@@ -310,9 +312,19 @@ def _replay(
         changed = new.join(text[a:b] for a, b in zip(kept, [*starts, len(text)], strict=True))
         wrote = bool(new) and _gained(text, changed, starts, len(old), len(new), new)
         steps.append((wrote, _gained(changed, text, starts, len(new), len(old), old)))
-        runs = _rerun(runs, starts, len(old), len(new), len(text))
+        runs = _rerun(runs, starts, len(old), len(new), len(text), rewritten)
         text = changed
-    return steps, _changed(runs, len(before)) if text == after else []
+    if text != after:
+        return steps, []
+    places, marks = _changed(runs, len(before)), sorted(rewritten)
+
+    def met(place: tuple[int, int, int, int]) -> bool:
+        at = bisect.bisect_left(marks, place[2])
+        return at < len(marks) and marks[at] <= place[3]
+
+    # The text around changes is checked only up to a limit, so first where edits met.
+    places.sort(key=lambda place: not met(place))
+    return steps, places
 
 
 def _places(text: str, old: str, every: bool) -> list[int]:
@@ -344,12 +356,20 @@ def _gained(
 
 
 def _rerun(
-    runs: list[tuple[int, int]], starts: list[int], old: int, new: int, length: int
+    runs: list[tuple[int, int]],
+    starts: list[int],
+    old: int,
+    new: int,
+    length: int,
+    rewritten: set[int],
 ) -> list[tuple[int, int]]:
     """``runs`` of a text ``length`` long after ``old`` characters at each of ``starts``
-    became ``new`` written ones."""
-    offsets = [0]
-    for _, size in runs:
+    became ``new`` written ones. Where those took written text, the place in ``before`` of
+    that text (where the text of ``before`` before it ends) is added to ``rewritten``."""
+    offsets, anchors, anchor = [0], [], 0
+    for start, size in runs:
+        anchors.append(start if start >= 0 else anchor)
+        anchor = start + size if start >= 0 else anchor
         offsets.append(offsets[-1] + size)
     out: list[tuple[int, int]] = []
 
@@ -365,6 +385,11 @@ def _rerun(
     at = 0
     for start in starts:
         keep(at, start)
+        index = max(0, bisect.bisect_right(offsets, start) - 1)
+        while index < len(runs) and offsets[index] < start + old:
+            if runs[index][0] < 0 and offsets[index + 1] > start:
+                rewritten.add(anchors[index])
+            index += 1
         if new:
             _add_run(out, (-1, new))
         at = start + old
@@ -415,7 +440,7 @@ def _around(
     ``pieces_around`` gives, though not the start tags replaced: the changed text itself may
     cut through tags and character references, and BookStack's parser may drop, close or
     mend the tags it leaves. At most ``_MAX_AROUND`` pieces are counted, as each takes a
-    pass over the page.
+    pass over the page, and ``_replay`` gives first the changes where edits met.
     """
     html = field == "html"
     written: dict[tuple[str, bool], Added | None] = {}
