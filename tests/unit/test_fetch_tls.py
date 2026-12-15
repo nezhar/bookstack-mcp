@@ -36,6 +36,8 @@ class Server:
     """The server name each TLS client sent."""
     hosts: list[str] = field(default_factory=list)
     """The Host header of each request."""
+    redirect: str | None = None
+    """Where the first request is redirected to, if anywhere."""
 
 
 def _usage(*, ca: bool) -> x509.KeyUsage:
@@ -115,42 +117,60 @@ async def server(tmp_path: Path) -> AsyncIterator[Server]:
 
     context.sni_callback = server_name  # type: ignore[assignment]
 
+    writers: list[asyncio.StreamWriter] = []
+
     async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
-            writer.close()  # the client refused the certificate
-            return
-        for line in head.decode("latin-1").split("\r\n")[1:]:
-            name, _, value = line.partition(":")
-            if name.lower() == "host":
-                seen.hosts.append(value.strip())
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
-            + f"Content-Length: {len(PNG)}\r\nConnection: close\r\n\r\n".encode()
-            + PNG
-        )
-        await writer.drain()
+        writers.append(writer)
+        while True:  # keep the connection open, so a reused one would serve the next request
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+                break  # the client closed the connection or refused the certificate
+            for line in head.decode("latin-1").split("\r\n")[1:]:
+                name, _, value = line.partition(":")
+                if name.lower() == "host":
+                    seen.hosts.append(value.strip())
+            if seen.redirect is not None and len(seen.hosts) == 1:
+                writer.write(
+                    f"HTTP/1.1 302 Found\r\nLocation: {seen.redirect}\r\n"
+                    "Content-Length: 0\r\n\r\n".encode()
+                )
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                    + f"Content-Length: {len(PNG)}\r\n\r\n".encode()
+                    + PNG
+                )
+            await writer.drain()
         writer.close()
 
     listener = await asyncio.start_server(answer, "127.0.0.1", 0, ssl=context)
     seen.port = listener.sockets[0].getsockname()[1]
     async with listener:
-        yield seen
+        try:
+            yield seen
+        finally:  # a connection left open would hold up the server's closing
+            for writer in writers:
+                writer.close()
 
 
 class ToLoopback(httpx2.AsyncBaseTransport):
-    """httpx2's transport, with each request sent to 127.0.0.1 in place of the checked public
-    address in its URL, its Host header and server name extension unchanged."""
+    """httpx2's transport, with each request sent to the test server on 127.0.0.1 in place of
+    the checked public address in its URL, its Host header and server name extension
+    unchanged. Each one is new, as `transport_factory` makes them."""
 
-    def __init__(self, context: ssl.SSLContext) -> None:
-        self.inner = httpx2.AsyncHTTPTransport(verify=context)
-        self.addresses: list[str] = []
+    def __init__(self, server: Server, addresses: list[str]) -> None:
+        self.inner = httpx2.AsyncHTTPTransport(verify=server.client_context)
+        self.port = server.port
+        self.addresses = addresses
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.addresses.append(request.url.host)
-        request.url = request.url.copy_with(host="127.0.0.1")
+        request.url = request.url.copy_with(host="127.0.0.1", port=self.port)
         return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
 
 
 async def public(host: str, port: int) -> Sequence[str]:
@@ -158,30 +178,58 @@ async def public(host: str, port: int) -> Sequence[str]:
 
 
 async def test_tls_checked_for_the_host_name(server: Server) -> None:
-    transport = ToLoopback(server.client_context)
-    try:
-        fetched = await fetch_image(
-            f"https://img.example:{server.port}/cat.png", resolver=public, transport=transport
-        )
-    finally:
-        await transport.inner.aclose()
+    addresses: list[str] = []
+    fetched = await fetch_image(
+        "https://img.example/cat.png",
+        resolver=public,
+        transport_factory=lambda: ToLoopback(server, addresses),
+    )
     assert fetched == FetchedFile(PNG, "image/png", "cat.png")
-    assert transport.addresses == [PUBLIC]
+    assert addresses == [PUBLIC]
     assert server.server_names == ["img.example"]
-    assert server.hosts == [f"img.example:{server.port}"]
+    assert server.hosts == ["img.example"]
 
 
 async def test_certificate_for_another_name_refused(server: Server) -> None:
-    transport = ToLoopback(server.client_context)
-    try:
-        with pytest.raises(FetchError) as info:
-            await fetch_image(
-                f"https://other.example:{server.port}/cat.png",
-                resolver=public,
-                transport=transport,
-            )
-    finally:
-        await transport.inner.aclose()
+    with pytest.raises(FetchError) as info:
+        await fetch_image(
+            "https://other.example/cat.png",
+            resolver=public,
+            transport_factory=lambda: ToLoopback(server, []),
+        )
     assert str(info.value) == "The TLS certificate of other.example could not be verified."
     assert server.server_names == ["other.example"]
     assert server.hosts == []
+
+
+async def test_redirect_to_another_name_on_the_same_address_checks_its_certificate(
+    server: Server,
+) -> None:
+    server.redirect = "https://other.example/cat.png"
+    with pytest.raises(FetchError) as info:
+        await fetch_image(
+            "https://img.example/cat.png",
+            resolver=public,
+            transport_factory=lambda: ToLoopback(server, []),
+        )
+    assert str(info.value) == "The TLS certificate of other.example could not be verified."
+    assert server.server_names == ["img.example", "other.example"]
+    assert server.hosts == ["img.example"]
+
+
+async def test_no_connection_reused_even_from_a_shared_transport(server: Server) -> None:
+    shared = ToLoopback(server, [])  # a factory handing out one transport for every request
+    try:
+        fetched = await fetch_image(
+            "https://img.example/a.png", resolver=public, transport_factory=lambda: shared
+        )
+        assert fetched.filename == "a.png"
+        with pytest.raises(FetchError) as info:
+            await fetch_image(
+                "https://other.example/b.png", resolver=public, transport_factory=lambda: shared
+            )
+    finally:
+        await shared.aclose()
+    assert str(info.value) == "The TLS certificate of other.example could not be verified."
+    assert server.server_names == ["img.example", "other.example"]
+    assert server.hosts == ["img.example"]

@@ -66,15 +66,28 @@ Handler = Callable[[httpx2.Request], httpx2.Response]
 
 
 class FakeTransport(httpx2.AsyncBaseTransport):
-    """Records every request and answers it with `handler`."""
+    """Records every request and answers it with `handler`.
+
+    Pass it as `transport_factory`: each call stands for a new transport, and `opened` and
+    `closed` count them.
+    """
 
     def __init__(self, handler: Handler) -> None:
         self.handler = handler
         self.requests: list[httpx2.Request] = []
+        self.opened = 0
+        self.closed = 0
+
+    def __call__(self) -> FakeTransport:
+        self.opened += 1
+        return self
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
         return self.handler(request)
+
+    async def aclose(self) -> None:
+        self.closed += 1
 
 
 def png(_: httpx2.Request) -> httpx2.Response:
@@ -110,7 +123,7 @@ async def refused(url: str, **kwargs: Any) -> str:
 async def test_address_in_url_refused(url: str, problem: str) -> None:
     resolver = FakeResolver({})
     transport = FakeTransport(png)
-    message = await refused(url, resolver=resolver, transport=transport)
+    message = await refused(url, resolver=resolver, transport_factory=transport)
     assert message == f"Refused the URL: {problem}; only public addresses can be fetched."
     assert resolver.calls == []
     assert transport.requests == []
@@ -119,7 +132,9 @@ async def test_address_in_url_refused(url: str, problem: str) -> None:
 async def test_localhost_refused() -> None:
     resolver = FakeResolver({"localhost": ["127.0.0.1", "::1"]})
     transport = FakeTransport(png)
-    message = await refused("http://localhost/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "http://localhost/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert "localhost resolves to a loopback address" in message
     assert resolver.calls == [("localhost", 80)]
     assert transport.requests == []
@@ -130,7 +145,7 @@ async def test_localhost_refused_with_the_system_resolver() -> None:
         public_address_problem(ipaddress.ip_address(a)) for a in await resolve("localhost", 80)
     )
     transport = FakeTransport(png)
-    message = await refused("http://localhost/cat.png", transport=transport)
+    message = await refused("http://localhost/cat.png", transport_factory=transport)
     assert "localhost resolves to a loopback address" in message
     assert transport.requests == []
 
@@ -138,7 +153,9 @@ async def test_localhost_refused_with_the_system_resolver() -> None:
 async def test_host_with_a_public_and_a_private_address_refused() -> None:
     resolver = FakeResolver({"mixed.example": [PUBLIC, "10.0.0.5"]})
     transport = FakeTransport(png)
-    message = await refused("https://mixed.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://mixed.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert "mixed.example resolves to a private address" in message
     assert transport.requests == []
 
@@ -150,7 +167,7 @@ async def test_host_with_a_public_and_a_private_address_refused() -> None:
 async def test_scheme_other_than_http_refused(url: str) -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(png)
-    message = await refused(url, resolver=resolver, transport=transport)
+    message = await refused(url, resolver=resolver, transport_factory=transport)
     assert message == "Refused the URL: only http and https URLs can be fetched."
     assert resolver.calls == []
     assert transport.requests == []
@@ -170,7 +187,7 @@ async def test_scheme_other_than_http_refused(url: str) -> None:
 async def test_malformed_url_refused(url: str, problem: str) -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(png)
-    assert await refused(url, resolver=resolver, transport=transport) == (
+    assert await refused(url, resolver=resolver, transport_factory=transport) == (
         f"Refused the URL: {problem}."
     )
     assert transport.requests == []
@@ -229,7 +246,9 @@ async def test_png_from_a_public_address() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(png)
     fetched = await fetch_image(
-        "https://img.example/pics/cat.png?size=large#top", resolver=resolver, transport=transport
+        "https://img.example/pics/cat.png?size=large#top",
+        resolver=resolver,
+        transport_factory=transport,
     )
     assert fetched == FetchedFile(PNG, "image/png", "cat.png")
     assert resolver.calls == [("img.example", 443)]
@@ -243,7 +262,9 @@ async def test_png_from_a_public_address() -> None:
 async def test_connection_pinned_with_port_and_international_name() -> None:
     resolver = FakeResolver({"xn--bcher-kva.example": [PUBLIC_V6]})
     transport = FakeTransport(png)
-    await fetch_image("https://bücher.example:8443/cat.png", resolver=resolver, transport=transport)
+    await fetch_image(
+        "https://bücher.example:8443/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert resolver.calls == [("xn--bcher-kva.example", 8443)]
     [request] = transport.requests
     assert str(request.url) == f"https://[{PUBLIC_V6}]:8443/cat.png"
@@ -254,7 +275,7 @@ async def test_connection_pinned_with_port_and_international_name() -> None:
 async def test_plain_http_sends_no_server_name() -> None:
     transport = FakeTransport(png)
     resolver = FakeResolver({"img.example": [PUBLIC]})
-    await fetch_image("http://img.example/cat.png", resolver=resolver, transport=transport)
+    await fetch_image("http://img.example/cat.png", resolver=resolver, transport_factory=transport)
     [request] = transport.requests
     assert str(request.url) == f"http://{PUBLIC}/cat.png"
     assert request.headers["Host"] == "img.example"
@@ -266,7 +287,7 @@ async def test_dns_rebinding_connects_to_the_checked_address() -> None:
     resolver = FakeResolver({"rebind.example": lambda: next(answers, ["127.0.0.1"])})
     transport = FakeTransport(png)
     fetched = await fetch_image(
-        "https://rebind.example/cat.png", resolver=resolver, transport=transport
+        "https://rebind.example/cat.png", resolver=resolver, transport_factory=transport
     )
     assert fetched.content == PNG
     assert len(resolver.calls) == 1
@@ -282,7 +303,7 @@ async def test_dns_rebinding_on_a_redirect_to_the_same_host_refused() -> None:
     resolver = FakeResolver({"rebind.example": lambda: next(answers, ["127.0.0.1"])})
     transport = FakeTransport(lambda request: redirect("/other.png"))
     message = await refused(
-        "https://rebind.example/cat.png", resolver=resolver, transport=transport
+        "https://rebind.example/cat.png", resolver=resolver, transport_factory=transport
     )
     assert message == (
         "Refused a redirect: rebind.example resolves to a loopback address; "
@@ -299,7 +320,7 @@ async def test_next_checked_address_tried_when_the_first_does_not_connect() -> N
 
     resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
     transport = FakeTransport(handler)
-    await fetch_image("https://img.example/cat.png", resolver=resolver, transport=transport)
+    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
     assert [r.url.host for r in transport.requests] == [PUBLIC_V6, PUBLIC]
 
 
@@ -309,7 +330,9 @@ async def test_connect_failure_on_every_address() -> None:
 
     resolver = FakeResolver({"img.example": [PUBLIC, PUBLIC_2]})
     transport = FakeTransport(handler)
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == "Could not fetch from img.example (ConnectError)."
     assert len(transport.requests) == 2
 
@@ -320,7 +343,9 @@ async def test_connect_failure_on_every_address() -> None:
 async def test_redirect_to_a_private_address_refused() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC], "intranet.example": ["10.1.2.3"]})
     transport = FakeTransport(lambda request: redirect("http://intranet.example/admin"))
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == (
         "Refused a redirect: intranet.example resolves to a private address; "
         "only public addresses can be fetched."
@@ -331,7 +356,9 @@ async def test_redirect_to_a_private_address_refused() -> None:
 async def test_redirect_to_a_private_address_literal_refused() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: redirect("http://169.254.169.254/latest/"))
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert "169.254.169.254 is a link-local address" in message
     assert len(transport.requests) == 1
 
@@ -342,7 +369,9 @@ async def test_redirect_to_a_private_address_literal_refused() -> None:
 async def test_redirect_to_another_scheme_refused(location: str) -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: redirect(location))
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == (
         "Refused a redirect from img.example: only http and https URLs can be fetched."
     )
@@ -352,7 +381,9 @@ async def test_redirect_to_another_scheme_refused(location: str) -> None:
 async def test_redirect_without_location_refused() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: httpx2.Response(301))
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert (
         message == "Refused a redirect from img.example: it names no target (no Location header)."
     )
@@ -376,7 +407,9 @@ async def test_three_redirects_followed_and_each_checked() -> None:
         return png(request)
 
     transport = FakeTransport(handler)
-    fetched = await fetch_image("https://a.example/start", resolver=resolver, transport=transport)
+    fetched = await fetch_image(
+        "https://a.example/start", resolver=resolver, transport_factory=transport
+    )
     assert fetched.filename == "cat.png"
     assert [host for host, _ in resolver.calls] == hosts
     assert [r.headers["Host"] for r in transport.requests] == hosts
@@ -393,7 +426,9 @@ async def test_fourth_redirect_refused() -> None:
         return redirect(f"/hop{count}")
 
     transport = FakeTransport(handler)
-    message = await refused("https://img.example/hop0", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/hop0", resolver=resolver, transport_factory=transport
+    )
     assert message == "Stopped after 3 redirects: img.example redirects again."
     assert [r.url.path for r in transport.requests] == ["/hop0", "/hop1", "/hop2", "/hop3"]
 
@@ -407,7 +442,9 @@ async def test_relative_redirect_resolved_against_the_host_name() -> None:
         return png(request)
 
     transport = FakeTransport(handler)
-    await fetch_image("https://img.example/a/b/start", resolver=resolver, transport=transport)
+    await fetch_image(
+        "https://img.example/a/b/start", resolver=resolver, transport_factory=transport
+    )
     second = transport.requests[1]
     assert str(second.url) == f"https://{PUBLIC}/a/c/cat.png"
     assert second.headers["Host"] == "img.example"
@@ -422,7 +459,9 @@ async def test_60_mb_body_refused_while_streaming() -> None:
     body = Body([PNG + bytes(mib - len(PNG))] + [bytes(mib)] * 59)
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: httpx2.Response(200, stream=body))
-    message = await refused("https://img.example/big.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/big.png", resolver=resolver, transport_factory=transport
+    )
     assert message == (
         f"Refused the response from img.example: it is larger than {DEFAULT_MAX_BYTES} bytes."
     )
@@ -438,7 +477,9 @@ async def test_body_over_the_declared_length_refused_before_reading() -> None:
             200, headers={"Content-Length": str(60 * 1024 * 1024)}, stream=body
         )
     )
-    message = await refused("https://img.example/big.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/big.png", resolver=resolver, transport_factory=transport
+    )
     assert "it is larger than" in message
     assert body.sent == 0
 
@@ -446,7 +487,10 @@ async def test_body_over_the_declared_length_refused_before_reading() -> None:
 async def test_smaller_max_bytes() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     message = await refused(
-        "https://img.example/cat.png", max_bytes=10, resolver=resolver, transport=FakeTransport(png)
+        "https://img.example/cat.png",
+        max_bytes=10,
+        resolver=resolver,
+        transport_factory=FakeTransport(png),
     )
     assert message == "Refused the response from img.example: it is larger than 10 bytes."
 
@@ -456,7 +500,9 @@ async def test_html_served_as_png_refused_without_echoing_it() -> None:
     transport = FakeTransport(
         lambda request: httpx2.Response(200, headers={"Content-Type": "image/png"}, content=HTML)
     )
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == (
         "Refused the response from img.example: it is not a JPEG, PNG, GIF, WebP or AVIF image "
         "(judged by its first bytes)."
@@ -467,14 +513,16 @@ async def test_non_image_stops_reading_after_its_first_bytes() -> None:
     body = Body([HTML] + [bytes(1024 * 1024)] * 100)
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: httpx2.Response(200, stream=body))
-    await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    await refused("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
     assert body.sent == 1
 
 
 async def test_error_status_refused_without_echoing_the_body() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: httpx2.Response(404, content=HTML))
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == "img.example answered HTTP 404; check the URL."
 
 
@@ -485,7 +533,9 @@ async def test_compressed_body_refused() -> None:
             200, headers={"Content-Encoding": "gzip"}, stream=Body([PNG])
         )
     )
-    message = await refused("https://img.example/cat.png", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     assert message == (
         "Refused the response from img.example: it came compressed, though none was asked for."
     )
@@ -518,9 +568,11 @@ async def test_image_types_by_magic_bytes(head: bytes, mime_type: str | None) ->
         )
     )
     if mime_type is None:
-        await refused("https://img.example/x", resolver=resolver, transport=transport)
+        await refused("https://img.example/x", resolver=resolver, transport_factory=transport)
     else:
-        fetched = await fetch_image("https://img.example/x", resolver=resolver, transport=transport)
+        fetched = await fetch_image(
+            "https://img.example/x", resolver=resolver, transport_factory=transport
+        )
         assert fetched.mime_type == mime_type
 
 
@@ -529,7 +581,9 @@ async def test_short_image_judged_at_the_end() -> None:
     transport = FakeTransport(
         lambda request: httpx2.Response(200, stream=Body([b"\xff\xd8", b"\xff\xd9"]))
     )
-    fetched = await fetch_image("https://img.example/x.jpg", resolver=resolver, transport=transport)
+    fetched = await fetch_image(
+        "https://img.example/x.jpg", resolver=resolver, transport_factory=transport
+    )
     assert fetched == FetchedFile(b"\xff\xd8\xff\xd9", "image/jpeg", "x.jpg")
 
 
@@ -537,7 +591,9 @@ async def test_short_image_judged_at_the_end() -> None:
 async def test_short_non_image_refused(body: bytes) -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(lambda request: httpx2.Response(200, stream=Body([body])))
-    message = await refused("https://img.example/x.gif", resolver=resolver, transport=transport)
+    message = await refused(
+        "https://img.example/x.gif", resolver=resolver, transport_factory=transport
+    )
     assert "it is not a JPEG, PNG, GIF, WebP or AVIF image" in message
 
 
@@ -562,7 +618,7 @@ async def test_short_non_image_refused(body: bytes) -> None:
 async def test_filename(path: str, filename: str) -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     fetched = await fetch_image(
-        f"https://img.example{path}", resolver=resolver, transport=FakeTransport(png)
+        f"https://img.example{path}", resolver=resolver, transport_factory=FakeTransport(png)
     )
     assert fetched.filename == filename
 
@@ -575,7 +631,7 @@ async def test_jpeg_filename_keeps_jpeg_and_adds_jpg() -> None:
 
     for path, filename in [("/a.jpeg", "a.jpeg"), ("/a.JPG", "a.JPG"), ("/a", "a.jpg")]:
         fetched = await fetch_image(
-            f"https://img.example{path}", resolver=resolver, transport=FakeTransport(jpeg)
+            f"https://img.example{path}", resolver=resolver, transport_factory=FakeTransport(jpeg)
         )
         assert fetched.filename == filename
 
@@ -589,7 +645,7 @@ async def test_filename_from_the_final_url() -> None:
         return png(request)
 
     fetched = await fetch_image(
-        "https://short.example/x7", resolver=resolver, transport=FakeTransport(handler)
+        "https://short.example/x7", resolver=resolver, transport_factory=FakeTransport(handler)
     )
     assert fetched.filename == "cat.png"
 
@@ -605,7 +661,7 @@ async def test_whole_fetch_bounded_by_timeout() -> None:
 
     resolver = FakeResolver({"img.example": [PUBLIC]})
     message = await refused(
-        "https://img.example/cat.png", timeout_s=0.05, resolver=resolver, transport=Slow()
+        "https://img.example/cat.png", timeout_s=0.05, resolver=resolver, transport_factory=Slow
     )
     assert message == "Fetching the image took longer than 0.05 seconds."
 
@@ -616,7 +672,7 @@ async def test_transport_timeout() -> None:
 
     resolver = FakeResolver({"img.example": [PUBLIC]})
     message = await refused(
-        "https://img.example/cat.png", resolver=resolver, transport=FakeTransport(handler)
+        "https://img.example/cat.png", resolver=resolver, transport_factory=FakeTransport(handler)
     )
     assert message == "img.example did not answer in time."
 
@@ -625,7 +681,7 @@ async def test_timeout_reaches_the_transport() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
     transport = FakeTransport(png)
     await fetch_image(
-        "https://img.example/cat.png", timeout_s=7, resolver=resolver, transport=transport
+        "https://img.example/cat.png", timeout_s=7, resolver=resolver, transport_factory=transport
     )
     assert transport.requests[0].extensions["timeout"] == {
         "connect": 7,
@@ -640,6 +696,49 @@ def test_bad_limits() -> None:
         asyncio.run(fetch_image("https://img.example/", max_bytes=0))
     with pytest.raises(ValueError, match="timeout_s"):
         asyncio.run(fetch_image("https://img.example/", timeout_s=0))
+
+
+# -- transports -------------------------------------------------------------------------
+
+
+async def test_every_request_gets_a_new_transport_closed_after_it() -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC], "cdn.example": [PUBLIC_2]})
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.headers["Host"] == "img.example":
+            return redirect("https://cdn.example/cat.png")
+        return png(request)
+
+    transport = FakeTransport(handler)
+    await fetch_image("https://img.example/x", resolver=resolver, transport_factory=transport)
+    assert len(transport.requests) == 2
+    assert transport.opened == transport.closed == 2
+
+
+async def test_transport_closed_when_the_request_fails() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("Connection refused")
+
+    transport = FakeTransport(handler)
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    await refused("https://img.example/x", resolver=resolver, transport_factory=transport)
+    assert transport.opened == transport.closed == 1
+
+
+async def test_default_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    transport = FakeTransport(png)
+
+    def http_transport(*args: Any, **kwargs: Any) -> FakeTransport:
+        made.append((args, kwargs))
+        return transport()
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", http_transport)
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    fetched = await fetch_image("https://img.example/cat.png", resolver=resolver)
+    assert fetched.content == PNG
+    assert made == [((), {})]  # verify=True, and SSL_CERT_FILE and SSL_CERT_DIR honoured
+    assert transport.closed == 1
 
 
 # -- the setting and the tool error -----------------------------------------------------

@@ -44,6 +44,7 @@ __all__ = [
     "FetchError",
     "FetchedFile",
     "Resolver",
+    "TransportFactory",
     "fetch_image",
     "public_address_problem",
     "require_url_fetch",
@@ -60,6 +61,9 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 Resolver = Callable[[str, int], Awaitable[Sequence[str]]]
 """Resolves a host name and port to IP addresses, as text, in the order to try them."""
+
+TransportFactory = Callable[[], httpx2.AsyncBaseTransport]
+"""Makes the transport for one request; `fetch_image` closes it after the request."""
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _SNIFF_BYTES = 12
@@ -164,13 +168,14 @@ async def fetch_image(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = 30,
     resolver: Resolver = resolve,
-    transport: httpx2.AsyncBaseTransport | None = None,
+    transport_factory: TransportFactory | None = None,
 ) -> FetchedFile:
     """Fetch the image at a public `http` or `https` URL; see the module docstring for the rules.
 
-    `timeout_s` bounds the whole fetch, redirects included. `resolver` and `transport` exist
-    for tests; by default each request gets a new `httpx2.AsyncHTTPTransport`, so that no
-    connection is reused for another host name. Raises `FetchError`.
+    `timeout_s` bounds the whole fetch, redirects included. `resolver` and `transport_factory`
+    exist for tests. Each request gets a new transport, by default `httpx2.AsyncHTTPTransport()`,
+    closed after it, so that no connection is ever reused: a connection is pooled by address,
+    and its certificate was checked for one host name only. Raises `FetchError`.
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be at least 1")
@@ -178,7 +183,9 @@ async def fetch_image(
         raise ValueError("timeout_s must be positive")
     try:
         async with asyncio.timeout(timeout_s):
-            return await _fetch(url, max_bytes, timeout_s, resolver, transport)
+            return await _fetch(
+                url, max_bytes, timeout_s, resolver, transport_factory or httpx2.AsyncHTTPTransport
+            )
     except TimeoutError:
         raise FetchError(f"Fetching the image took longer than {timeout_s:g} seconds.") from None
 
@@ -188,13 +195,13 @@ async def _fetch(
     max_bytes: int,
     timeout_s: float,
     resolver: Resolver,
-    transport: httpx2.AsyncBaseTransport | None,
+    transport_factory: TransportFactory,
 ) -> FetchedFile:
     url = _parse(text, "Refused the URL")
     redirects = 0
     while True:
         addresses = await _public_addresses(url, resolver, redirects)
-        async with _open(url, addresses, transport, timeout_s) as response:
+        async with _open(url, addresses, transport_factory, timeout_s) as response:
             if response.status_code in _REDIRECTS:
                 if redirects == MAX_REDIRECTS:
                     raise FetchError(
@@ -278,13 +285,13 @@ def _check(context: str, address: IPAddress) -> None:
 async def _open(
     url: httpx2.URL,
     addresses: Sequence[IPAddress],
-    transport: httpx2.AsyncBaseTransport | None,
+    transport_factory: TransportFactory,
     timeout_s: float,
 ) -> AsyncIterator[httpx2.Response]:
     """Send a GET for `url` to the first of `addresses` that takes the connection."""
-    sender = transport if transport is not None else httpx2.AsyncHTTPTransport()
+    transport = transport_factory()
     try:
-        response = await _send(sender, url, addresses, timeout_s)
+        response = await _send(transport, url, addresses, timeout_s)
         try:
             yield response
         finally:
@@ -298,8 +305,7 @@ async def _open(
             ) from None
         raise FetchError(f"Could not fetch from {_host(url)} ({type(exc).__name__}).") from None
     finally:
-        if transport is None:
-            await sender.aclose()
+        await transport.aclose()
 
 
 async def _send(
