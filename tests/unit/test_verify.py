@@ -677,6 +677,30 @@ def test_chained_html_text_edit_is_not_found_in_an_attribute(new: str, shown: st
     assert not verify(f'{link}<p id="bkmrk-b">beta</p>', "html", checks).verified
 
 
+@pytest.mark.parametrize(
+    ("edit", "stored"),
+    [
+        # BookStack writes a ">" in an attribute as "&gt;", and a comment as it is.
+        (Edit('title="t"', 'title="a > Alpha"'), 'title="a &gt; Alpha"'),
+        (Edit('alt="t"', 'alt="x > Alpha"'), 'alt="x &gt; Alpha"'),
+        (Edit("Two", "Two<!-- a > Alpha -->"), "Two<!-- a > Alpha -->"),
+    ],
+)
+def test_chained_html_text_edit_is_not_found_in_markup_that_holds_a_gt(
+    edit: Edit, stored: str
+) -> None:
+    before = (
+        '<p id="bkmrk-one">One</p>'
+        '<p id="bkmrk-two">Two <a href="#x" title="t">link</a> <img src="/i.png" alt="t"></p>'
+    )
+    edits = [Edit("One", "Alpha"), edit]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after.replace(edit.new_string, stored), "html", checks).verified
+    # Only the second edit was stored: its "Alpha" is not in the page's text.
+    assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
+
+
 def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_the_markup() -> None:
     before = '<p id="bkmrk-a"><a href="#one">a</a></p><p id="bkmrk-b"><a href="#three">b</a></p>'
     edits = [Edit('href="#one"', 'href="#two"'), Edit('href="#two"', 'href="#three"')]

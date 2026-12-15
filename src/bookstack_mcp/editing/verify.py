@@ -29,7 +29,6 @@ the markup itself, with BookStack's rewrites undone on both sides.
 """
 
 import dataclasses
-import functools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -41,6 +40,7 @@ from bookstack_mcp.editing._markup import (
     given_ids,
     markup,
     same_page,
+    shown_text,
     uploaded_image,
 )
 from bookstack_mcp.editing._text import plain_text
@@ -193,7 +193,7 @@ def checks_for_edits(
     must_show: list[str] = []
     ids_gone: frozenset[str] = frozenset()
     if field == "html":
-        text = normalise(after, field)
+        text = shown_text(after)
         must_show = [f for f in must_contain if _in_text(f, text)]
         must_contain = [f for f in must_contain if not _in_text(f, text)]
         named = {i for e in edits for i in _BOOKMARK.findall(f"{e.old_string} {e.new_string}")}
@@ -240,23 +240,16 @@ def checks_for_edits(
 
 
 def _in_text(fragment: str, text: str) -> bool:
-    """Whether HTML ``fragment`` is text without tags, found in ``text``, a page's text."""
-    needle = normalise(fragment, "html")
+    """Whether HTML ``fragment`` is text without tags that ``text``, a page's shown text,
+    holds."""
+    needle = shown_text(fragment)
     return bool(needle) and not _has_tag(fragment) and needle in text
 
 
 def _shows(haystack: str, fragment: str) -> bool:
-    """Whether HTML ``fragment``, text without tags, is in ``haystack``'s text: as
-    ``normalise`` reads them, or with every character reference read as BookStack stores
-    it (``&eacute;`` as ``é``)."""
-    return normalise(fragment, "html") in normalise(haystack, "html") or _stored_text(
-        fragment
-    ) in _stored_text(haystack)
-
-
-@functools.lru_cache(maxsize=8)
-def _stored_text(text: str) -> str:
-    return plain_text(markup(text))
+    """Whether HTML ``fragment``, text without tags, is in the text ``haystack`` shows, its
+    character references read as BookStack stores them (``&eacute;`` as ``é``)."""
+    return shown_text(fragment) in shown_text(haystack)
 
 
 def _counted_exactly(old: str, new: str, field: SourceField) -> tuple[bool, frozenset[str]]:

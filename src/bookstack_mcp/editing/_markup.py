@@ -144,6 +144,18 @@ def bookstack_ids(text: str) -> frozenset[str]:
     )
 
 
+@functools.lru_cache(maxsize=8)
+def shown_text(text: str) -> str:
+    """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
+    declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    shown = "".join(
+        _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
+        for token in _tokens(text)
+        if isinstance(token, _Text)
+    )
+    return _SPACE.sub(" ", shown).strip()
+
+
 def given_ids(text: str) -> frozenset[str]:
     """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
     return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
