@@ -9,11 +9,15 @@ from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
     _MARKER,
+    Added,
     Checks,
     Removed,
     Verification,
     _around_embedded_images,
+    _counted,
+    _counts,
     _embedded_image_uris,
+    _grown,
     _overlapping,
     checks_for_edits,
     checks_for_insert,
@@ -845,6 +849,66 @@ def test_chained_edits_that_meet_are_checked_after_many_other_changes(
     assert _lost_edits_verified(before, edits, field) == []
 
 
+def _long_page(field: SourceField, last: str, count: int = 120) -> str:
+    lines = [f"Item {n} text" for n in range(count)] + [last]
+    if field == "html":
+        return "".join(f'<p id="bkmrk-{n}">{line}</p>' for n, line in enumerate(lines))
+    return "\n\n".join(lines)
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+@pytest.mark.parametrize(
+    ("last", "edits"),
+    [
+        # Two edits that do not meet, after a change to every paragraph.
+        (
+            "|~~~|~~~|",
+            [
+                Edit("text", "words", replace_all=True),
+                Edit("~", "~~", replace_all=True),
+                Edit("|", "  ", replace_all=True),
+            ],
+        ),
+        # More places where edits meet than were ever counted, then a pair that meets.
+        (
+            "x y a and b z",
+            [
+                Edit("text", "wordsZ", replace_all=True),
+                Edit("Z", "Y", replace_all=True),
+                Edit("a and b", "QxR"),
+                Edit("R", "QxR"),
+            ],
+        ),
+    ],
+)
+def test_chained_edits_far_down_a_long_page_are_checked(
+    field: SourceField, last: str, edits: list[Edit]
+) -> None:
+    assert _lost_edits_verified(_long_page(field, last), edits, field) == []
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+def test_chained_edits_far_down_a_long_page_are_checked_in_linear_time(field: SourceField) -> None:
+    edits = [
+        Edit("text", "words", replace_all=True),
+        Edit("~", "~~", replace_all=True),
+        Edit("|", "  ", replace_all=True),
+    ]
+
+    def page(count: int) -> tuple[str, str]:
+        before = _long_page(field, "|~~~|~~~|", count)
+        return before, apply_edits(before, edits).text
+
+    def verified(before_and_after: tuple[str, str]) -> bool:
+        before, after = before_and_after
+        checks = checks_for_edits(before, after, edits, field)
+        lost = apply_edits(before, [edits[0], edits[2]]).text
+        return verify(after, field, checks).verified and not verify(lost, field, checks).verified
+
+    assert verified(page(150))
+    assert_linear(page, verified, size=150, max_size=100_000, base_seconds=0.02)
+
+
 def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took() -> None:
     before = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="t">QQ</a></h3>'
     # The second edit's new text is on the page already, and its old text holds markup.
@@ -938,14 +1002,33 @@ def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceFi
     assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
-def test_overlapping_copies_are_each_counted() -> None:
-    def strings(longest: int) -> list[str]:
-        return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
+def _strings(longest: int) -> list[str]:
+    return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
 
-    for needle in strings(5)[1:]:
-        for haystack in strings(10):
+
+def test_overlapping_copies_are_each_counted() -> None:
+    for needle in _strings(5)[1:]:
+        for haystack in _strings(10):
             expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
             assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+def test_many_fragments_are_each_counted_in_one_pass() -> None:
+    needles = _strings(5)  # more than are counted one by one, the empty one too
+    haystacks = _strings(10)
+    expected = [[_overlapping(haystack, needle) for needle in needles] for haystack in haystacks]
+    assert _counted(haystacks, needles) == expected
+
+
+def test_many_runs_of_whole_lines_are_each_counted_in_one_pass() -> None:
+    texts = [
+        "\n".join(run)
+        for n in range(1, 5)
+        for run in itertools.product(["", "a", "a  b"], repeat=n)
+    ]
+    pieces = [Added(text, 0, lines=True) for text in texts]  # more than are counted one by one
+    expected = [[_grown(page, piece, "markdown") for piece in pieces] for page in texts]
+    assert _counts(texts, pieces, "markdown") == expected
 
 
 @pytest.mark.parametrize("field", ["markdown", "html"])

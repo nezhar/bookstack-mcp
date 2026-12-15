@@ -161,6 +161,8 @@ def bookstack_ids(text: str) -> frozenset[str]:
 def shown_text(text: str) -> str:
     """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
     declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    if "<" not in text and "&" not in text:  # text only, as it reads
+        return _SPACE.sub(" ", text).strip()
     shown = "".join(
         _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
         for token in _tokens(text)

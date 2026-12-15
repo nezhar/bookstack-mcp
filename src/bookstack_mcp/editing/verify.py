@@ -64,8 +64,9 @@ _MD_DATA_URI = re.compile(r"data:image/.{1,6};base64,")
 _MD_DATA_URI_END = re.compile(r'[) \n"]')
 _MD_URL = re.compile(r'[^\s)"]*')
 _MARKER = "\x00"
-# How many pieces of a page around the places edits changed are checked; each takes a pass.
-_MAX_AROUND = 100
+# Up to this many fragments are counted in a text one by one, each in a pass at C speed;
+# more in one pass over it.
+_ONE_BY_ONE = 32
 # A ``bkmrk`` id, or the start of one, in an edit's text.
 _BOOKMARK = re.compile(r"bkmrk[^\s\"'<>]*")
 
@@ -297,14 +298,12 @@ def _replay(
     Returns, for each edit, whether the text holds more of its new text after it than
     before it, and less of its old text; and where ``after`` differs from ``before``: the
     start and end of the text written at each change (or the place of a deletion), and of
-    the text of ``before`` it replaced (or the place of an insertion). The changes where an
-    edit replaced text an earlier one wrote come first, then the others in page order.
+    the text of ``before`` it replaced (or the place of an insertion), in page order.
     """
     text = before
     # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
     runs = [(0, len(before))] if before else []
     steps: list[tuple[bool, bool]] = []
-    rewritten: set[int] = set()  # where in `before` edits replaced written text
     for edit in edits:
         old, new = edit.old_string, edit.new_string
         starts = _places(text, old, edit.replace_all)
@@ -312,19 +311,9 @@ def _replay(
         changed = new.join(text[a:b] for a, b in zip(kept, [*starts, len(text)], strict=True))
         wrote = bool(new) and _gained(text, changed, starts, len(old), len(new), new)
         steps.append((wrote, _gained(changed, text, starts, len(new), len(old), old)))
-        runs = _rerun(runs, starts, len(old), len(new), len(text), rewritten)
+        runs = _rerun(runs, starts, len(old), len(new), len(text))
         text = changed
-    if text != after:
-        return steps, []
-    places, marks = _changed(runs, len(before)), sorted(rewritten)
-
-    def met(place: tuple[int, int, int, int]) -> bool:
-        at = bisect.bisect_left(marks, place[2])
-        return at < len(marks) and marks[at] <= place[3]
-
-    # The text around changes is checked only up to a limit, so first where edits met.
-    places.sort(key=lambda place: not met(place))
-    return steps, places
+    return steps, _changed(runs, len(before)) if text == after else []
 
 
 def _places(text: str, old: str, every: bool) -> list[int]:
@@ -356,20 +345,12 @@ def _gained(
 
 
 def _rerun(
-    runs: list[tuple[int, int]],
-    starts: list[int],
-    old: int,
-    new: int,
-    length: int,
-    rewritten: set[int],
+    runs: list[tuple[int, int]], starts: list[int], old: int, new: int, length: int
 ) -> list[tuple[int, int]]:
     """``runs`` of a text ``length`` long after ``old`` characters at each of ``starts``
-    became ``new`` written ones. Where those took written text, the place in ``before`` of
-    that text (where the text of ``before`` before it ends) is added to ``rewritten``."""
-    offsets, anchors, anchor = [0], [], 0
-    for start, size in runs:
-        anchors.append(start if start >= 0 else anchor)
-        anchor = start + size if start >= 0 else anchor
+    became ``new`` written ones."""
+    offsets = [0]
+    for _, size in runs:
         offsets.append(offsets[-1] + size)
     out: list[tuple[int, int]] = []
 
@@ -385,11 +366,6 @@ def _rerun(
     at = 0
     for start in starts:
         keep(at, start)
-        index = max(0, bisect.bisect_right(offsets, start) - 1)
-        while index < len(runs) and offsets[index] < start + old:
-            if runs[index][0] < 0 and offsets[index + 1] > start:
-                rewritten.add(anchors[index])
-            index += 1
         if new:
             _add_run(out, (-1, new))
         at = start + old
@@ -436,45 +412,50 @@ def _around(
     stored as often, and the whole pieces of ``before`` around the text replaced there that
     ``after`` holds less often, each to be stored no more often.
 
-    For markdown, the lines the change touches, unless they hold an embedded image, whose
+    For markdown, the lines the changes touch, unless they hold an embedded image, whose
     data URI BookStack replaces with the upload's URL. For HTML, the text pieces and start tags
     ``pieces_around`` gives, though not the start tags replaced: the changed text itself may
     cut through tags and character references, and BookStack's parser may drop, close or
-    mend the tags it leaves. At most ``_MAX_AROUND`` pieces are counted, as each takes a
-    pass over the page, and ``_replay`` gives first the changes where edits met.
+    mend the tags it leaves. All pieces are counted together, in one pass over each page.
     """
     html = field == "html"
-    written: dict[tuple[str, bool], Added | None] = {}
-    replaced: dict[tuple[str, bool], Removed | None] = {}
-    for start, end, old_start, old_end in places:
-        for new, text, a, b in ((True, after, start, end), (False, before, old_start, old_end)):
-            for piece in _pieces_around(text, a, b, field):
-                fragment, shown = piece
-                if piece in (written if new else replaced) or (html and not new and not shown):
-                    continue
-                if len(written) + len(replaced) == _MAX_AROUND:
-                    return _kept(written), _kept(replaced)
-                added = Added(fragment, 0, shown=shown, tag=html and not shown, lines=not html)
-                now, then = _grown(after, added, field), _grown(before, added, field)
-                if new:
-                    written[piece] = (
-                        dataclasses.replace(added, at_least=now) if now > then else None
-                    )
-                else:
-                    removed = Removed(fragment, now, shown=shown, lines=not html)
-                    replaced[piece] = removed if now < then else None
-    return _kept(written), _kept(replaced)
+    written = dict.fromkeys(_pieces_around(after, [(a, b) for a, b, _, _ in places], field))
+    replaced = dict.fromkeys(
+        piece
+        for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field)
+        if piece[1] or not html
+    )
+    pieces = [
+        Added(fragment, 0, shown=shown, tag=html and not shown, lines=not html)
+        for fragment, shown in [*written, *replaced]
+    ]
+    now, then = _counts([after, before], pieces, field)
+    grown, taken = [], []
+    for index, (piece, have, had) in enumerate(zip(pieces, now, then, strict=True)):
+        if index < len(written) and have > had:
+            grown.append(dataclasses.replace(piece, at_least=have))
+        elif index >= len(written) and have < had:
+            taken.append(Removed(piece.fragment, have, shown=piece.shown, lines=piece.lines))
+    return grown, taken
 
 
-def _pieces_around(text: str, start: int, end: int, field: SourceField) -> list[tuple[str, bool]]:
+def _pieces_around(
+    text: str, spans: list[tuple[int, int]], field: SourceField
+) -> list[tuple[str, bool]]:
+    """The pieces of ``text`` around each of ``spans``, in page order: ``pieces_around``'s for
+    HTML, for markdown each run of lines the spans touch."""
     if field == "html":
-        return pieces_around(text, start, end)
-    lines = text[text.rfind("\n", 0, start) + 1 : _line_end(text, end)]
-    return [(lines, False)] if lines.strip() and not _embedded_image_uris(lines) else []
-
-
-def _kept[T](found: dict[tuple[str, bool], T | None]) -> list[T]:
-    return [each for each in found.values() if each is not None]
+        return [piece for start, end in spans for piece in pieces_around(text, start, end)]
+    blocks: list[tuple[int, int]] = []
+    for start, end in spans:
+        # A span on the lines of the last run joins it, without searching them again.
+        if blocks and start <= blocks[-1][1]:
+            if end > blocks[-1][1]:
+                blocks[-1] = (blocks[-1][0], _line_end(text, end))
+            continue
+        blocks.append((text.rfind("\n", 0, start) + 1, _line_end(text, end)))
+    runs = (text[a:b] for a, b in blocks)
+    return [(lines, False) for lines in runs if lines.strip() and not _embedded_image_uris(lines)]
 
 
 def _line_end(text: str, at: int) -> int:
@@ -532,10 +513,12 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     """Run ``checks`` against the source read back after the write. Never raises."""
     missing = sum(1 for f in checks.must_contain if not contains(stored, f, field))
     missing += sum(1 for f in checks.must_show if not _shows(stored, f))
-    present = sum(1 for r in checks.must_not_contain if _count(stored, r, field) > r.remaining)
+    (counts,) = _counts([stored], [*checks.must_not_contain, *checks.must_grow], field)
+    taken, grown = counts[: len(checks.must_not_contain)], counts[len(checks.must_not_contain) :]
+    present = sum(1 for r, n in zip(checks.must_not_contain, taken, strict=True) if n > r.remaining)
     if checks.ids_gone:
         present += len(checks.ids_gone & bookstack_ids(stored))
-    short = sum(1 for a in checks.must_grow if _grown(stored, a, field) < a.at_least)
+    short = sum(1 for a, n in zip(checks.must_grow, grown, strict=True) if n < a.at_least)
     equal, dropped = (
         (True, 0) if checks.must_equal is None else _equal(stored, checks.must_equal, field)
     )
@@ -543,6 +526,113 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     if failures == 0 and stored == checks.must_change:
         failures = 1  # every other check passed, but the page is as it was
     return Verification(failures == 0, failures, dropped)
+
+
+def _counts(
+    texts: Sequence[str], fragments: Sequence[Removed | Added], field: SourceField
+) -> list[list[int]]:
+    """For each of ``texts``, ``_count`` or ``_grown`` of each of ``fragments`` in it: those
+    counted in the text an HTML page shows or in a page's lines all in one pass over it."""
+    counts = [[0] * len(fragments) for _ in texts]
+    shown: list[int] = []
+    lines: list[int] = []
+    for index, fragment in enumerate(fragments):
+        if field == "html" and fragment.shown:
+            shown.append(index)
+        elif fragment.lines:
+            lines.append(index)
+        else:
+            for row, text in zip(counts, texts, strict=True):
+                if isinstance(fragment, Removed):
+                    row[index] = _count(text, fragment, field)
+                else:
+                    row[index] = _grown(text, fragment, field)
+    if shown:
+        needles = [shown_text.__wrapped__(fragments[i].fragment) for i in shown]
+        _count_all(counts, shown, [shown_text(text) for text in texts], needles)
+    if lines:
+        needles = [_lines(fragments[i].fragment) for i in lines]
+        _count_all(counts, lines, [_page_lines(text) for text in texts], needles, by_line=True)
+    return counts
+
+
+def _count_all(
+    counts: list[list[int]],
+    indices: list[int],
+    haystacks: list[str],
+    needles: list[str],
+    *,
+    by_line: bool = False,
+) -> None:
+    """Set ``counts[h][indices[n]]`` to how often ``needles[n]`` occurs in ``haystacks[h]``,
+    overlaps included: a few needles one by one, more in one pass over each haystack, and
+    those of whole lines (each with a line feed at either end, like the haystacks) line by
+    line, as runs of whole lines."""
+    if len(needles) <= _ONE_BY_ONE:
+        found = [[_overlapping(haystack, needle) for needle in needles] for haystack in haystacks]
+    elif by_line:
+        found = _counted(
+            [h[1:-1].split("\n") for h in haystacks], [n[1:-1].split("\n") for n in needles]
+        )
+    else:
+        found = _counted(haystacks, needles)
+    for row, numbers in zip(counts, found, strict=True):
+        for index, number in zip(indices, numbers, strict=True):
+            row[index] = number
+
+
+def _counted(
+    haystacks: Sequence[Sequence[str]], needles: Sequence[Sequence[str]]
+) -> list[list[int]]:
+    """How often each of ``needles`` occurs in each of ``haystacks``, overlaps included, in
+    time linear in the length of the haystacks and of the needles: sequences of characters,
+    or of lines.
+
+    The needles are found in one pass over each haystack, along an Aho-Corasick automaton of
+    them: each item read leads to the state of the longest needle prefix the haystack read
+    ends in. A needle ends at an item wherever its state, or a state whose fallback chain
+    reaches it, is the one read, so the counts of the states are summed down those chains.
+    """
+    goto: list[dict[str, int]] = [{}]
+    ends: list[int] = []  # the state each needle ends in
+    for needle in needles:
+        state = 0
+        for at, item in enumerate(needle):
+            following = goto[state].get(item)
+            if following is None:
+                # The rest of the needle is new: its states, one after the other, made at once.
+                following = goto[state][item] = len(goto)
+                rest = enumerate(needle[at + 1 :], following + 1)
+                goto.extend([{later: index} for index, later in rest])
+                goto.append({})
+                state = len(goto) - 1
+                break
+            state = following
+        ends.append(state)
+    fallback = [0] * len(goto)  # the state of the longest proper suffix of each state
+    order = list(goto[0].values())  # the states by depth
+    for state in order:  # grows while it is read
+        for item, following in goto[state].items():
+            back = fallback[state]
+            while back and item not in goto[back]:
+                back = fallback[back]
+            fallback[following] = goto[back].get(item, 0)
+            order.append(following)
+    found = []
+    for haystack in haystacks:
+        visits = [0] * len(goto)
+        state = 0
+        for item in haystack:
+            while state and item not in goto[state]:
+                state = fallback[state]
+            state = goto[state].get(item, 0)
+            visits[state] += 1
+        for state in reversed(order):
+            visits[fallback[state]] += visits[state]
+        found.append(
+            [visits[end] if needle else 0 for end, needle in zip(ends, needles, strict=True)]
+        )
+    return found
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
