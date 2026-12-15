@@ -423,6 +423,55 @@ def test_underline_after_a_line_outside_a_paragraph_makes_no_heading(text: str) 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        # A lone tag in a quoted paragraph is a line of it: no HTML block may interrupt it.
+        # The paragraph goes on lazily, so the underline after it makes no heading.
+        ("> Note\n> <br>\ncontinued\n---\n", []),
+        # Fenced code, an HTML block or a heading in a block quote takes no lazy line: the
+        # line after it ends the quote and starts a paragraph of its own.
+        ("> ```\n> code\nlazy\n---\n", ["lazy"]),
+        ("> <!--\n> -->\nlazy\n---\n", ["lazy"]),
+        ("> Title\n> ===\nlazy\n---\n", ["lazy"]),
+        ("> - # H\nlazy\n---\n", ["lazy"]),
+        ("> > a\n> ```\n> b\nlazy\n---\n", ["lazy"]),
+        ("- > ```\n  > x\n  lazy\n  ---\n", ["lazy"]),
+    ],
+)
+def test_blocks_inside_a_block_quote_decide_what_goes_on_with_it(
+    text: str, expected: list[str]
+) -> None:
+    for version in ("26.05", "26.09.3", "26.12"):
+        rules = Features.from_version(version).markdown
+        assert [h.text for h in build_outline(text, "markdown", rules=rules)] == expected, version
+
+
+def test_a_section_runs_past_a_block_quote_its_lazy_lines_included() -> None:
+    text = "## Setup\n\n> Note\n> <br>\ncontinued\n---\n\n## Next\n"
+    setup = find_section(build_outline(text, "markdown"), "Setup")
+    assert text[setup.offset : setup.offset + setup.section_length].endswith("---\n\n")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The marker takes one column of the tab after it. The rest of the tab is too narrow
+        # to make code, so the quote holds a paragraph, which takes the next line lazily.
+        (">\tquoted\nlazy\n---\n", []),
+        (" >\tquoted\nlazy\n---\n", []),
+        ("-\t>\tquoted\n\tlazy\n\t---\n", []),
+        ("> - a\n>\tb\nlazy\n---\n", []),
+        # With a second tab it is code, which takes no lazy line.
+        (">\t\tcode\nlazy\n---\n", ["lazy"]),
+    ],
+)
+def test_a_tab_after_a_quote_marker_is_as_wide_as_where_it_stands(
+    text: str, expected: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("- item one\n  ---\n", [(2, "item one")]),
         ("- item one\n  more\n  ===\n", [(1, "item one more")]),
         ("1. a\n   - b\n     c\n     ---\n", [(2, "b c")]),
@@ -852,6 +901,15 @@ def test_a_tab_in_a_list_items_content_is_as_wide_as_where_it_stands(
 def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit: str) -> None:
     def page(count: int) -> str:
         return f"{unit * count}x\n- a\n  {unit * count}# H\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
+@pytest.mark.parametrize("unit", [">\t", "> \t", " >\t", "- >\t", "> - ", ">"])
+def test_outline_of_lines_of_quote_markers_is_built_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        quotes = unit * count
+        return f"{quotes}x\nlazy\n{quotes}```\n> a\n{quotes}# H\n{quotes}\n" + "lazy\n" * count
 
     assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
 

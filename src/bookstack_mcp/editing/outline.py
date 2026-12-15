@@ -437,17 +437,9 @@ def _past_blanks(line: str, at: int) -> int:
 @dataclass(slots=True)
 class _Paragraph:
     """An open paragraph: its lines (trimmed), its container's column, and the link reference
-    definitions it starts with; ``offset`` is where its content starts, past them.
-
-    ``quoted`` paragraphs sit in a block quote, whose lines this parser does not follow:
-    they only take lazy continuation lines and never become headings. ``quotes``: for a
-    quoted paragraph right inside its block quotes, how many quote markers start its first
-    line; a delimiter row after as many makes a table of it.
-    """
+    definitions it starts with; ``offset`` is where its content starts, past them."""
 
     column: int
-    quoted: bool = False
-    quotes: int = 0
     lines: list[str] = field(default_factory=list)
     offset: int = 0
     references: _References = field(default_factory=_References)
@@ -509,8 +501,10 @@ class _MarkdownEnd:
     bullet character, or "." or ")" after an ordered item's number). ``paragraph``: the
     open paragraph's container column, whether it is quoted and whether it has content past
     the link reference definitions it starts with. ``table``: an open table's
-    container column. ``table_quoted``: the table sits in a block quote, so a line without
-    quote markers is out of its container. ``raw``: a fenced code or raw HTML block is open.
+    container column. A quoted paragraph or table is the one open innermost in a block quote
+    that is still open, which a line without quote markers can only go on with lazily; its
+    column is that of the quote's container. ``table_quoted``: the table is quoted. ``raw``:
+    a fenced code or raw HTML block is open outside any block quote.
     """
 
     items: tuple[tuple[int, str], ...]
@@ -554,7 +548,7 @@ def continued_block(
     indent = _indent(line)
     depth = _open_items(end, indent)
     column = end.items[depth - 1][0] if depth else 0
-    rest = _dedent(line, column)
+    rest = _from_column(line, *_advance(line, 0, 0, column))
     para = end.paragraph
     # A paragraph in the item's container keeps some items from interrupting it: one with
     # content, and from BookStack 26.12 one of link reference definitions only too.
@@ -611,6 +605,44 @@ def _table_row(tables: TableRows, line: str, contained: bool, kind: str | None) 
     return kind is None and (contained or tables == "pipe")
 
 
+@dataclass(slots=True)
+class _Blocks:
+    """The blocks open in the page, or in one block quote: its list items and the leaf
+    block open in the innermost of them (a paragraph, a table, fenced code or raw HTML).
+
+    Columns are counted from where its content starts on each line: the page's at the start
+    of the line, a block quote's past its marker. Only the page's own headings are listed;
+    ``found`` is ``None`` in a block quote.
+    """
+
+    found: list[_OpenHeading] | None
+    lists: list[int] = field(default_factory=list)  # content columns of the open list items
+    kinds: list[str] = field(default_factory=list)  # each item's list kind: bullet or delimiter
+    item_ends: list[list[int | None]] = field(default_factory=list)  # each item's end, as a cell
+    empty_item: bool = False  # whether the innermost list item has no content yet
+    fence: tuple[str, int] | None = None  # the opening fence and its container's column
+    html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
+    table: int | None = None  # container column of an open table
+    para: _Paragraph | None = None
+
+    def blank_line(self, here: int) -> None:
+        """A blank line, at ``here``, ends the paragraph or table, and an empty list item."""
+        self.para = self.table = None
+        if self.empty_item:  # a list item may start with at most one blank line
+            self.lists.pop()
+            self.kinds.pop()
+            self.item_ends.pop()[0] = here
+            self.empty_item = False
+
+    def depth(self, indent: int) -> int:
+        """How many of the open list items a line indented by ``indent`` continues: those
+        whose content column it reaches."""
+        depth = 0
+        while depth < len(self.lists) and indent >= self.lists[depth]:
+            depth += 1
+        return depth
+
+
 def _scan_markdown(
     text: str, rules: MarkdownRules = OLDEST_RULES
 ) -> tuple[list[_RawHeading], _MarkdownEnd]:
@@ -618,127 +650,204 @@ def _scan_markdown(
     what is open at its end.
 
     A line-based approximation of CommonMark's block structure, as BookStack renders it
-    (league/commonmark with GFM tables): list items are followed by their content column,
-    paragraphs by their lines, so that a setext underline makes a heading of the whole
-    paragraph above it, in the same container, past the link reference definitions it starts
-    with. Fenced code, raw HTML blocks and tables hide their lines (``rules.tables``: which
-    lines go on with a table); block quotes are not entered, so their headings are not listed.
+    (league/commonmark with GFM tables): list items and block quotes are followed as
+    containers, paragraphs by their lines, so that a setext underline makes a heading of the
+    whole paragraph above it, in the same container, past the link reference definitions it
+    starts with. Fenced code, raw HTML blocks and tables hide their lines (``rules.tables``:
+    which lines go on with a table). Headings inside a block quote are not listed: a section
+    cut there would split the quote.
 
     The offset of a heading is the start of its first line, its end the end of its last.
     """
-    tables = rules.tables
     found: list[_OpenHeading] = []
-    lists: list[int] = []  # content columns of the open list items, innermost last
-    kinds: list[str] = []  # the kind of each open item's list: its bullet or delimiter
-    item_ends: list[list[int | None]] = []  # for each open list item, the cell for its end
-    empty_item = False  # whether the innermost list item has no content yet
-    fence: tuple[str, int] | None = None  # the opening fence and its container's column
-    html: tuple[re.Pattern[str] | None, int] | None = None  # end pattern (None: blank line)
-    table: int | None = None  # container column of an open table
-    table_quotes = 0  # how many block quotes hold it: the quote markers before its rows
-    para: _Paragraph | None = None
+    # The page's blocks, then those of each block quote open in the innermost container of
+    # the one before it.
+    stack = [_Blocks(found)]
     offset = 0
     for raw in _LINE.findall(text):
         here, offset = offset, offset + len(raw)
-        line = raw.rstrip("\r\n")
-        indent = _indent(line)
-        blank = not line.strip(" \t")
+        _scan_line(stack, raw.rstrip("\r\n"), here, rules)
+    headings = [
+        (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
+        for level, title, anchor, start, end, items in found
+    ]
+    page, tip = stack[0], stack[-1]
+    paragraph: tuple[int, bool, bool] | None = None
+    table = None
+    if len(stack) > 1:
+        # A block quote is open: a line without its marker can only go on lazily with the
+        # paragraph, or table, open innermost in it.
+        column = page.lists[-1] if page.lists else 0
+        if tip.para is not None:
+            paragraph = (column, True, tip.para.has_content)
+        if tip.table is not None:
+            table = column
+    else:
+        if page.para is not None:
+            paragraph = (page.para.column, False, page.para.has_content)
+        table = page.table
+    return headings, _MarkdownEnd(
+        items=tuple(zip(page.lists, page.kinds, strict=True)),
+        paragraph=paragraph,
+        table=table,
+        table_quoted=table is not None and len(stack) > 1,
+        raw=page.fence is not None or page.html is not None,
+    )
+
+
+def _scan_line(stack: list[_Blocks], line: str, here: int, rules: MarkdownRules) -> None:
+    """Read ``line``, which starts at ``here`` in the text, into the open blocks ``stack``."""
+    tail = _LineTail(line)
+    # Follow the open block quotes: in each, the list items the line continues, then the
+    # quote nested in the innermost of them, when the line has its marker there. ``at`` is
+    # where the current blocks' content starts on the line, ``start`` its column.
+    level = at = start = 0
+    while True:
+        blocks = stack[level]
+        indent = _indent(line, start, at=at)
+        blank = tail.blank_from(at)
         # Fenced code and raw HTML run to their end, or until a line falls out of the list
         # item holding them.
-        if fence is not None:
-            if blank or indent >= fence[1]:
-                if _closes_fence(_dedent(line, fence[1]), fence[0]):
-                    fence = None
-                continue
-            fence = None
-        if html is not None:
-            closes, column = html
+        if blocks.fence is not None:
+            if blank or indent >= blocks.fence[1]:
+                inner = _from_column(line, *_advance(line, at, start, blocks.fence[1]))
+                if _closes_fence(inner, blocks.fence[0]):
+                    blocks.fence = None
+                return
+            blocks.fence = None
+        if blocks.html is not None:
+            closes, column = blocks.html
             if blank or indent >= column:
-                if closes.search(line) if closes is not None else blank:
-                    html = None
-                continue
-            html = None
+                if closes.search(line, at) if closes is not None else blank:
+                    blocks.html = None
+                return
+            blocks.html = None
         if blank:
-            para = table = None
-            if empty_item:  # a list item may start with at most one blank line
-                lists.pop()
-                kinds.pop()
-                item_ends.pop()[0] = here
-                empty_item = False
-            continue
-
-        # The open list items this line continues: those whose content column it reaches.
-        depth = 0
-        while depth < len(lists) and indent >= lists[depth]:
-            depth += 1
-        column = lists[depth - 1] if depth else 0
-        rest = _dedent(line, column)
-        here_para = para is not None and para.column == column and not para.quoted
-        # Only a paragraph with content becomes a setext heading or gives a table its header.
-        # It keeps some list items from interrupting it, and from BookStack 26.12 a paragraph
-        # of link reference definitions only does too.
-        content = para is not None and here_para and para.has_content
-        # A row of an open table, after the quote markers of the block quotes holding it.
-        marks, row, contained = 0, rest, False
-        if table is not None:
-            # Out of the table's list item, a quote marker starts a new block quote.
-            if table_quotes and indent >= table:
-                marks, row = _quotes(rest, table_quotes)
-            contained = indent >= table and marks == table_quotes
-        # An open table takes a lone tag lazily only where it would take any lazy line.
-        lazy = para is not None or (table is not None and (tables == "pipe" or contained))
-        tail = _LineTail(rest)
+            # A blank line has no quote marker: it ends the block quotes it would continue.
+            del stack[level + 1 :]
+            blocks.blank_line(here)
+            return
+        depth = blocks.depth(indent)
+        column = blocks.lists[depth - 1] if depth else 0
+        inner_at, inner_start = _advance(line, at, start, column)
+        if level + 1 < len(stack) and depth == len(blocks.lists):
+            marker = _quote_marker(line, inner_at, inner_start)
+            if marker is not None:
+                level, (at, start) = level + 1, marker
+                continue
+        break
+    if level + 1 < len(stack):
+        # The line has no marker for the block quote open here. It is a lazy continuation
+        # line of the paragraph open innermost in the quote when it starts no block, or before
+        # BookStack 26.09.3 a row of a table there (``TableRows``); otherwise it ends the quote.
+        tip = stack[-1]
+        lazy_table = tip.table is not None and rules.tables == "pipe"
         kind = _block_start(
-            rest,
-            interrupts=content or (here_para and rules.definitions_interrupt),
-            paragraph=para is not None,
-            lazy=lazy,
+            line,
+            interrupts=False,
+            paragraph=tip.para is not None,
+            lazy=tip.para is not None or lazy_table,
             tail=tail,
+            at=inner_at,
+            start=inner_start,
             padded_one=rules.padded_one,
         )
-        if table is not None:
-            row_kind = (
-                _block_start(row, interrupts=False, paragraph=False, lazy=lazy) if marks else kind
-            )
-            # A blank row (a quote marker alone) ends the table, like a blank line.
-            if row.strip(" \t") and _table_row(tables, row, contained, row_kind):
-                continue
-            table = None
-        if para is not None and kind is None and (para.column > column or para.quoted):
-            # A lazy continuation line: it belongs to the paragraph although it is not
-            # indented for (or quoted like) it, and cannot underline it.
-            para.add(rest, here)
-            continue
-        for ended in item_ends[depth:]:
-            ended[0] = here
-        del lists[depth:], kinds[depth:], item_ends[depth:]
-        empty_item = False
-        if para is not None and here_para:
-            if content and (underline := _MD_SETEXT.match(rest)):
+        if kind is None and tip.para is not None:
+            tip.para.add(_from_column(line, inner_at, inner_start), here)
+            return
+        if kind is None and lazy_table:
+            return
+        del stack[level + 1 :]
+    _scan_blocks(stack, line, here, rules, (inner_at, inner_start, start), indent, depth)
+
+
+def _scan_blocks(
+    stack: list[_Blocks],
+    line: str,
+    here: int,
+    rules: MarkdownRules,
+    where: tuple[int, int, int],
+    indent: int,
+    depth: int,
+) -> None:
+    """Read ``line`` into the innermost open blocks of ``stack``, which it continues up to
+    their list item at ``depth``. ``where``: the offset and column on the line past that
+    item's indentation, and the column where those blocks' content starts on it; ``indent``:
+    the width of the line's indentation there."""
+    tables = rules.tables
+    blocks = stack[-1]
+    para = blocks.para
+    inner_at, inner_start, start = where
+    column = blocks.lists[depth - 1] if depth else 0
+    rest = _from_column(line, inner_at, inner_start)
+    here_para = para is not None and para.column == column
+    # Only a paragraph with content becomes a setext heading or gives a table its header.
+    # It keeps some list items from interrupting it, and from BookStack 26.12 a paragraph
+    # of link reference definitions only does too.
+    content = para is not None and here_para and para.has_content
+    contained = blocks.table is not None and indent >= blocks.table
+    # An open table takes a lone tag lazily only where it would take any lazy line.
+    lazy = para is not None or (blocks.table is not None and (tables == "pipe" or contained))
+    tail = _LineTail(rest)
+    kind = _block_start(
+        rest,
+        interrupts=content or (here_para and rules.definitions_interrupt),
+        paragraph=para is not None,
+        lazy=lazy,
+        tail=tail,
+        padded_one=rules.padded_one,
+    )
+    if blocks.table is not None:
+        if _table_row(tables, rest, contained, kind):
+            return
+        blocks.table = None
+    if para is not None and kind is None and para.column > column:
+        # A lazy continuation line: it belongs to the paragraph although it is not
+        # indented for it, and cannot underline it.
+        para.add(rest, here)
+        return
+    for ended in blocks.item_ends[depth:]:
+        ended[0] = here
+    del blocks.lists[depth:], blocks.kinds[depth:], blocks.item_ends[depth:]
+    blocks.empty_item = False
+    if para is not None and here_para:
+        if content and (underline := _MD_SETEXT.match(rest)):
+            if blocks.found is not None:
                 level = 1 if underline.group(1)[0] == "=" else 2
                 title = _heading_text("\n".join(para.content()))
-                items = list(zip(lists, item_ends, strict=True))
-                found.append((level, title, None, para.offset, here + len(line), items))
-                para = None
-                continue
-            columns = _table_columns(rest)
-            if content and columns and _table_header(para, columns, rules):
-                table, table_quotes, para = column, 0, None
-                continue
-            if kind is None:
-                para.add(rest, here)
-                continue
-        above, para = para, None
+                items = list(zip(blocks.lists, blocks.item_ends, strict=True))
+                blocks.found.append((level, title, None, para.offset, here + len(line), items))
+            blocks.para = None
+            return
+        columns = _table_columns(rest)
+        if content and columns and _table_header(para, columns, rules):
+            blocks.table, blocks.para = column, None
+            return
+        if kind is None:
+            para.add(rest, here)
+            return
+    blocks.para = None
 
-        # The items nested on this line are followed by an offset into rest, which is only
-        # cut where they end: cutting it for each would copy the line once per item.
-        at = 0
-        while kind == "list":
+    # The containers opened on this line, list items and block quotes, are followed by an
+    # offset into rest and its column, which is only cut once they end: cutting it for each
+    # would copy the line once per container. A tab only partly skipped stays where it is;
+    # the column tells how much of it is left.
+    at, at_column = 0, inner_start
+    while kind in ("list", "quote"):
+        lead = _past_blanks(rest, at)
+        mark = at_column + _indent(rest, at_column, at=at)  # the marker's column
+        if kind == "quote":
+            # A block quote opens in the innermost container, with blocks of its own.
+            at, at_column = _advance(rest, lead + 1, mark + 1, 1)
+            blocks = _Blocks(None)
+            stack.append(blocks)
+            start, column = at_column, 0
+        else:
             # The item's content starts a container at its own column, on this same line.
-            item = _MD_LIST_ITEM.match(rest, at)
+            item = _MD_LIST_ITEM.match(rest, lead)
             assert item is not None  # noqa: S101 - kind "list" means it matched
-            start = column + item.end() - at
-            gap = _indent(rest, start, at=item.end())
+            past_marker = mark + item.end() - lead
+            gap = _indent(rest, past_marker, at=item.end())
             # The content starts one column past the marker when the gap is wider than four,
             # or when the item is blank: before BookStack 26.09.3 league/commonmark takes it
             # for blank when at most one character follows the gap (``short_items``).
@@ -746,84 +855,41 @@ def _scan_markdown(
             assert past is not None  # noqa: S101 - the pattern matches the empty string
             blank = len(rest) - past.end() <= (0 if rules.short_items else 1)
             skip = 1 if gap > 4 or blank else gap
-            column = start + skip
-            cut, at = _skip_columns(rest, item.end(), skip, start)
-            if cut is not rest:  # a tab only partly skipped: the line goes on as spaces
-                rest, tail = cut, _LineTail(cut)
-            lists.append(column)
-            kinds.append(item.group(0)[-1])
-            item_ends.append([None])
-            empty_item = tail.blank_from(at)
-            kind = _block_start(
-                rest, interrupts=False, paragraph=False, lazy=False, tail=tail, at=at
-            )
-        rest = rest[at:]
-        if kind == "fence":
-            fence_match = _MD_FENCE.match(rest)
-            assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
-            fence = (fence_match.group(1) or fence_match.group(2), column)
-        elif kind == "html":
-            opened = _html_block_start(rest)
-            assert opened is not None  # noqa: S101 - kind "html" means it matched
-            closes = opened[0]
-            if closes is None or not closes.search(rest):
-                html = (closes, column)
-        elif kind == "atx":
-            if heading := _MD_HEADING.match(rest):
-                title = _heading_text(heading.group(2))
-                items = list(zip(lists, item_ends, strict=True))
-                found.append((len(heading.group(1)), title, None, here, here + len(line), items))
-        elif kind == "quote":
-            marks, inner = _quotes(rest)
-            columns = _table_columns(inner)
-            if (
-                columns
-                and above is not None
-                and (above.column, above.quotes) == (column, marks)
-                and above.has_content
-                and _table_header(above, columns, rules)
-            ):
-                # A delimiter row in the same block quotes makes a table of the paragraph.
-                table, table_quotes = column, marks
-                continue
-            if (
-                above is not None
-                and above.column == column
-                and above.quotes > marks
-                and inner.strip(" \t")
-                and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
-            ):
-                # Fewer quote markers than the paragraph's, and no block: a lazy continuation
-                # line of it, which no delimiter row after it can make a table.
-                above.add(inner, here)
-                para = above
-                continue
-            quoted = _MD_QUOTE.sub("", rest, count=1)
-            if quoted.strip(" \t") and _block_start(
-                quoted, interrupts=False, paragraph=False, lazy=False
-            ) in (None, "list", "quote"):
-                plain = (
-                    inner.strip(" \t")
-                    and _block_start(inner, interrupts=False, paragraph=False, lazy=False) is None
-                )
-                para = _Paragraph(
-                    column, quoted=True, quotes=marks if plain else 0, references=_References(rules)
-                )
-                para.add(inner if plain else quoted, here)
-        elif kind is None and rest.strip(" \t"):
-            para = _Paragraph(column, references=_References(rules))
-            para.add(rest, here)
-    headings = [
-        (level, title, anchor, start, end, tuple((column, cell[0]) for column, cell in items))
-        for level, title, anchor, start, end, items in found
-    ]
-    return headings, _MarkdownEnd(
-        items=tuple(zip(lists, kinds, strict=True)),
-        paragraph=None if para is None else (para.column, para.quoted, para.has_content),
-        table=table,
-        table_quoted=table is not None and table_quotes > 0,
-        raw=fence is not None or html is not None,
-    )
+            at, at_column = _advance(rest, item.end(), past_marker, skip)
+            column = past_marker + skip - start
+            blocks.lists.append(column)
+            blocks.kinds.append(item.group(0)[-1])
+            blocks.item_ends.append([None])
+            blocks.empty_item = tail.blank_from(at)
+        kind = _block_start(
+            rest,
+            interrupts=False,
+            paragraph=False,
+            lazy=False,
+            tail=tail,
+            at=at,
+            start=at_column,
+        )
+    if at:
+        rest = _from_column(rest, at, at_column)
+    if kind == "fence":
+        fence_match = _MD_FENCE.match(rest)
+        assert fence_match is not None  # noqa: S101 - kind "fence" means it matched
+        blocks.fence = (fence_match.group(1) or fence_match.group(2), column)
+    elif kind == "html":
+        opened = _html_block_start(rest)
+        assert opened is not None  # noqa: S101 - kind "html" means it matched
+        closes = opened[0]
+        if closes is None or not closes.search(rest):
+            blocks.html = (closes, column)
+    elif kind == "atx":
+        if (heading := _MD_HEADING.match(rest)) and blocks.found is not None:
+            title = _heading_text(heading.group(2))
+            items = list(zip(blocks.lists, blocks.item_ends, strict=True))
+            blocks.found.append((len(heading.group(1)), title, None, here, here + len(line), items))
+    elif kind is None and rest.strip(" \t"):
+        blocks.para = _Paragraph(column, references=_References(rules))
+        blocks.para.add(rest, here)
 
 
 def _block_start(
@@ -834,9 +900,11 @@ def _block_start(
     lazy: bool,
     tail: _LineTail | None = None,
     at: int = 0,
+    start: int = 0,
     padded_one: bool = False,
 ) -> str | None:
-    """What block ``line[at:]`` (relative to its container) starts, or ``None`` for text.
+    """What block ``line[at:]`` (relative to its container, starting at column ``start``)
+    starts, or ``None`` for text.
 
     ``interrupts``: a paragraph is open in the same container, so only some list items may
     start: not an empty one, and of the ordered ones only one numbered 1 ("1.", and with
@@ -845,8 +913,10 @@ def _block_start(
     take the line, so a lone tag (HTML block kind 7) may not start. ``tail``: the
     ``_LineTail`` of ``line``, when it is asked from several offsets.
     """
-    if _indent(line, at=at) >= 4:
+    if _indent(line, start, at=at) >= 4:
         return None if paragraph else "code"
+    # Less than four columns: the block starts past them, tabs among them included.
+    at = _past_blanks(line, at)
     if _MD_FENCE.match(line, at):
         return "fence"
     if _MD_ATX_START.match(line, at):
@@ -936,15 +1006,39 @@ def _table_cells(line: str) -> int:
     return len(cells) - (cells[-1] == "")
 
 
-def _quotes(line: str, limit: int | None = None) -> tuple[int, str]:
-    """How many block quote markers start ``line`` (at most ``limit``), and what follows."""
-    count = at = 0
-    while limit is None or count < limit:
-        marker = _MD_QUOTE.match(line, at)
-        if marker is None:
-            break
-        count, at = count + 1, marker.end()
-    return count, line[at:]
+def _advance(line: str, at: int, column: int, columns: int) -> tuple[int, int]:
+    """Skip ``columns`` columns of the spaces and tabs at ``line[at:]``, which starts at
+    ``column``: the offset and column reached. A tab only partly skipped is not passed: the
+    offset stays on it, the column inside it, and the rest of it reaches the same tab stop.
+    Stops early where the spaces and tabs end."""
+    end = column + columns
+    while column < end and at < len(line) and line[at] in " \t":
+        width = 1 if line[at] == " " else 4 - column % 4
+        if column + width > end:
+            return at, end
+        column += width
+        at += 1
+    return at, column
+
+
+def _from_column(line: str, at: int, column: int) -> str:
+    """``line[at:]``, which starts at ``column``, with its leading spaces and tabs as spaces,
+    each tab as wide as it is where it stands: the rest of a line as its container reads it."""
+    lead = _past_blanks(line, at)
+    if lead == at:
+        return line[at:]
+    return " " * _indent(line, column, at=at) + line[lead:]
+
+
+def _quote_marker(line: str, at: int, column: int) -> tuple[int, int] | None:
+    """Where a block quote's content starts when ``line[at:]`` (at ``column``) starts with
+    its marker: past the ``>`` and one column of a space or tab after it, as ``_advance``
+    gives it; ``None`` without a marker."""
+    indent = _indent(line, column, at=at)
+    marker = _past_blanks(line, at)
+    if indent >= 4 or line[marker : marker + 1] != ">":
+        return None
+    return _advance(line, marker + 1, column + indent + 1, 1)
 
 
 def _indent(line: str, start: int = 0, *, at: int = 0) -> int:
@@ -962,38 +1056,6 @@ def _past_spaces(line: str, at: int) -> int:
     while line[at : at + 1] == " ":
         at += 1
     return at
-
-
-def _skip_columns(line: str, at: int, columns: int, start: int) -> tuple[str, int]:
-    """Skip ``columns`` columns of the spaces and tabs at ``line[at:]`` (starting at column
-    ``start``): ``line`` and the offset past them.
-
-    What is left must be measured from the column it starts at, while the scanner counts
-    columns from the offset where it goes on, with tab stops every four. The two agree when
-    it starts at a multiple of four. Otherwise, when a tab only partly falls inside or one
-    follows in the whitespace left, the result is a new line whose whitespace from there on
-    is spaces, each tab as wide as it is where it stands.
-    """
-    width, i = 0, at
-    while i < len(line) and width < columns and line[i] in " \t":
-        width += 1 if line[i] == " " else 4 - (start + width) % 4
-        i += 1
-    rest = _SPACES.match(line, i)
-    assert rest is not None  # noqa: S101 - the pattern matches the empty string
-    if width <= columns and ((start + columns) % 4 == 0 or "\t" not in rest.group()):
-        return line, i
-    column = start + width
-    for char in rest.group():
-        column += 1 if char == " " else 4 - column % 4
-    return " " * (column - start - columns) + line[rest.end() :], 0
-
-
-def _dedent(line: str, columns: int, start: int = 0) -> str:
-    """``line`` (starting at column ``start``) without its first ``columns`` columns of leading
-    whitespace, or all of it if it has less; a tab in the whitespace left keeps the width it
-    has where it stands (see ``_skip_columns``)."""
-    rest, at = _skip_columns(line, 0, columns, start)
-    return rest[at:]
 
 
 def mask_html_comments(text: str) -> str:
