@@ -78,6 +78,7 @@ class Removed:
     whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
     or with ``exact`` as the text is (for changes only whitespace or ``bkmrk`` ids show):
     markdown raw, HTML on its markup with whitespace and the ``bkmrk`` ids in ``ids`` kept.
+    With ``shown`` or ``lines`` it is counted as ``Added`` counts it.
     """
 
     fragment: str
@@ -85,6 +86,8 @@ class Removed:
     raw: bool = False
     exact: bool = False
     ids: frozenset[str] = frozenset()
+    shown: bool = False
+    lines: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,8 +195,9 @@ def checks_for_edits(
     each wrote can be on the page with one of them lost. So new text that proves an edit
     must be stored as often as ``after`` holds it, and around each place where ``after``
     differs from ``before`` (whichever edits made the change) the whole pieces of the page
-    that ``after`` holds more often than ``before`` must be stored as often: for markdown
-    the lines the change touches, for HTML the text between tags and the start tags there.
+    that ``after`` holds more often than ``before`` must be stored as often, and those it
+    holds less often no more often: for markdown the lines the change touches, for HTML the
+    text between tags, and the start tags written there.
 
     Occurrences are counted on normalised text, except when the old text's
     normalised form is empty, contained in the new one's (a markup-only change such as
@@ -271,7 +275,9 @@ def checks_for_edits(
         if wanted > 1:
             must_grow.append(dataclasses.replace(added, at_least=wanted))
     if len(edits) > 1:
-        must_grow += _around(before, after, places, field)
+        grown, taken = _around(before, after, places, field)
+        must_grow += grown
+        must_not_contain += taken
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain,
@@ -285,7 +291,7 @@ def checks_for_edits(
 
 def _replay(
     before: str, after: str, edits: Sequence[EditLike]
-) -> tuple[list[tuple[bool, bool]], list[tuple[int, int]]]:
+) -> tuple[list[tuple[bool, bool]], list[tuple[int, int, int, int]]]:
     """Apply ``edits`` to ``before`` again, following which text each one wrote.
 
     Returns, for each edit, whether the text holds more of its new text after it than
@@ -375,10 +381,11 @@ def _add_run(runs: list[tuple[int, int]], run: tuple[int, int]) -> None:
     runs.append(run)
 
 
-def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int]]:
+def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int, int, int]]:
     """Where the text held as ``runs`` differs from the ``length`` characters it was made
-    from: the start and end of the text written at each change, or the place of a deletion."""
-    places: list[tuple[int, int]] = []
+    from: the start and end of the text written at each change (or the place of a
+    deletion), and of the text it replaced (or the place of an insertion)."""
+    places: list[tuple[int, int, int, int]] = []
     in_before = in_text = 0
     written: int | None = None  # where the text written at the current change starts
     for start, size in runs:
@@ -387,45 +394,60 @@ def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int]]:
             in_text += size
             continue
         if start != in_before or written is not None:
-            places.append((in_text if written is None else written, in_text))
+            places.append((in_text if written is None else written, in_text, in_before, start))
             written = None
         in_before, in_text = start + size, in_text + size
     if in_before != length or written is not None:
-        places.append((in_text if written is None else written, in_text))
+        places.append((in_text if written is None else written, in_text, in_before, length))
     return places
 
 
 def _around(
-    before: str, after: str, places: list[tuple[int, int]], field: SourceField
-) -> list[Added]:
-    """For each place where ``after`` differs from ``before``, the whole pieces around it
-    that ``after`` holds more often than ``before``, each to be stored as often.
+    before: str, after: str, places: list[tuple[int, int, int, int]], field: SourceField
+) -> tuple[list[Added], list[Removed]]:
+    """For each place where ``after`` differs from ``before``, the whole pieces of ``after``
+    around the text written there that it holds more often than ``before``, each to be
+    stored as often, and the whole pieces of ``before`` around the text replaced there that
+    ``after`` holds less often, each to be stored no more often.
 
     For markdown, the lines the change touches. For HTML, the text pieces and start tags
-    ``pieces_around`` gives: the changed text itself may cut through tags and character
-    references, and BookStack's parser may drop or close the tags it leaves. At most
-    ``_MAX_AROUND`` pieces are counted, as each takes a pass over the page.
+    ``pieces_around`` gives, though not the start tags replaced: the changed text itself may
+    cut through tags and character references, and BookStack's parser may drop, close or
+    mend the tags it leaves. At most ``_MAX_AROUND`` pieces are counted, as each takes a
+    pass over the page.
     """
-    found: dict[tuple[str, bool], Added | None] = {}
-    for start, end in places:
-        if field == "html":
-            pieces = pieces_around(after, start, end)
-        else:
-            lines = after[after.rfind("\n", 0, start) + 1 : _line_end(after, end)]
-            pieces = [(lines, False)] if lines.strip() else []
-        for piece in pieces:
-            if piece in found:
-                continue
-            if len(found) == _MAX_AROUND:
-                return [a for a in found.values() if a is not None]
-            fragment, shown = piece
-            added = Added(
-                fragment, 0, shown=shown, tag=field == "html" and not shown, lines=field != "html"
-            )
-            wanted = _grown(after, added, field)
-            more = wanted > _grown(before, added, field)
-            found[piece] = dataclasses.replace(added, at_least=wanted) if more else None
-    return [a for a in found.values() if a is not None]
+    html = field == "html"
+    written: dict[tuple[str, bool], Added | None] = {}
+    replaced: dict[tuple[str, bool], Removed | None] = {}
+    for start, end, old_start, old_end in places:
+        for new, text, a, b in ((True, after, start, end), (False, before, old_start, old_end)):
+            for piece in _pieces_around(text, a, b, field):
+                fragment, shown = piece
+                if piece in (written if new else replaced) or (html and not new and not shown):
+                    continue
+                if len(written) + len(replaced) == _MAX_AROUND:
+                    return _kept(written), _kept(replaced)
+                added = Added(fragment, 0, shown=shown, tag=html and not shown, lines=not html)
+                now, then = _grown(after, added, field), _grown(before, added, field)
+                if new:
+                    written[piece] = (
+                        dataclasses.replace(added, at_least=now) if now > then else None
+                    )
+                else:
+                    removed = Removed(fragment, now, shown=shown, lines=not html)
+                    replaced[piece] = removed if now < then else None
+    return _kept(written), _kept(replaced)
+
+
+def _pieces_around(text: str, start: int, end: int, field: SourceField) -> list[tuple[str, bool]]:
+    if field == "html":
+        return pieces_around(text, start, end)
+    lines = text[text.rfind("\n", 0, start) + 1 : _line_end(text, end)]
+    return [(lines, False)] if lines.strip() else []
+
+
+def _kept[T](found: dict[tuple[str, bool], T | None]) -> list[T]:
+    return [each for each in found.values() if each is not None]
 
 
 def _line_end(text: str, at: int) -> int:
@@ -497,7 +519,11 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
 
 
 def _count(text: str, removed: Removed, field: SourceField) -> int:
-    """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact text."""
+    """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact text,
+    or as ``Added`` counts it."""
+    if removed.shown or removed.lines:
+        piece = Added(removed.fragment, 0, shown=removed.shown, lines=removed.lines)
+        return _grown(text, piece, field)
     if removed.exact:
         fragment = _exact_form(removed.fragment, field, removed.ids)
         return _exact_form(text, field, removed.ids).count(fragment)

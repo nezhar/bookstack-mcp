@@ -50,8 +50,9 @@ def test_chained_edit_only_requires_the_final_fragment() -> None:
     after = apply_edits(before, edits).text
     checks = checks_for_edits(before, after, edits, "markdown")
     assert checks.must_contain == ["zwei"]
-    # Edit 0 was overwritten, so its old anchor's absence is the evidence.
-    assert checks.must_not_contain == [Removed("two")]
+    # Edit 0 was overwritten, so its old anchor's absence is the evidence, and the line the
+    # chain changed may not be stored as it was.
+    assert checks.must_not_contain == [Removed("two"), Removed("one two", lines=True)]
     assert verify(after, "markdown", checks).verified
     assert not verify(before, "markdown", checks).verified
 
@@ -816,6 +817,17 @@ def test_chained_edit_lost_behind_another_edit_is_unverified(
 ) -> None:
     before = "".join(f'<p id="bkmrk-{i}">{p}</p>' for i, p in enumerate(text.split("\n\n")))
     assert _lost_edits_verified(before if field == "html" else text, edits, field) == []
+
+
+def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took() -> None:
+    before = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="t">QQ</a></h3>'
+    # The second edit's new text is on the page already, and its old text holds markup.
+    edits = [Edit('title="t"', 'title="x"'), Edit(">QQ<", "x")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    stored = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="x" x></a></h3>'
+    assert verify(stored, "html", checks).verified
+    assert _lost_edits_verified(before, edits, "html") == []
 
 
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:
