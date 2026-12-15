@@ -592,12 +592,42 @@ def _has_tag(fragment: str) -> bool:
 
 
 def _overlapping(haystack: str, needle: str) -> int:
+    """Count ``needle`` in ``haystack``, overlaps included, in time linear in their lengths.
+
+    Copies that overlap are a period of ``needle`` apart, so once two do, each further copy
+    along the run is found by the period's characters after the last; where the run ends,
+    no copy starts until the next one could overlap the last by less than a period."""
     if not needle:
         return 0
+    size, period, tail = len(needle), 0, ""
     count, at = 0, haystack.find(needle)
     while at != -1:
-        count, at = count + 1, haystack.find(needle, at + 1)
+        count += 1
+        if not period:
+            following = haystack.find(needle, at + 1)
+            if following == -1 or following >= at + size:
+                at = following
+                continue
+            period = _period(needle)
+            tail = needle[size - period :]
+        if haystack.startswith(tail, at + size):
+            at += period
+        else:
+            at = haystack.find(needle, at + max(period, size - period) + 1)
     return count
+
+
+@functools.lru_cache(maxsize=64)
+def _period(text: str) -> int:
+    """The shortest period of ``text``: the least ``p`` with ``text[i] == text[i + p]``."""
+    border, borders = 0, [0] * len(text)  # each prefix's longest proper border
+    for i in range(1, len(text)):
+        while border and text[i] != text[border]:
+            border = borders[border - 1]
+        if text[i] == text[border]:
+            border += 1
+        borders[i] = border
+    return len(text) - border
 
 
 def _equal(stored: str, sent: str, field: SourceField) -> tuple[bool, int]:

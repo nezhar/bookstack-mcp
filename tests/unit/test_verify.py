@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 
 from bookstack_mcp.editing._markup import exact_markup, markup
@@ -12,6 +14,7 @@ from bookstack_mcp.editing.verify import (
     Verification,
     _around_embedded_images,
     _embedded_image_uris,
+    _overlapping,
     checks_for_edits,
     checks_for_insert,
     contains,
@@ -861,6 +864,37 @@ def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceFi
 
     def verified(before_and_after: tuple[str, str]) -> bool:
         before, after = before_and_after
+        checks = checks_for_edits(before, after, edits, field)
+        return verify(after, field, checks).verified and not verify(before, field, checks).verified
+
+    assert verified(page(100))
+    assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
+
+
+def test_overlapping_copies_are_each_counted() -> None:
+    def strings(longest: int) -> list[str]:
+        return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
+
+    for needle in strings(5)[1:]:
+        for haystack in strings(10):
+            expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
+            assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+@pytest.mark.parametrize("chained", [False, True])
+def test_edit_that_writes_a_run_of_one_character_is_checked_in_linear_time(
+    field: SourceField, chained: bool
+) -> None:
+    # The written run is found once at each character of the page's longer one.
+    def page(count: int) -> tuple[str, str, list[Edit]]:
+        edits = [Edit("x", "a" * count)] + [Edit("foo", "bar")] * chained
+        line = "<p>x{}</p><p>foo</p>" if field == "html" else "x{}\n\nfoo\n"
+        before = line.format("a" * 2 * count)
+        return before, apply_edits(before, edits).text, edits
+
+    def verified(page: tuple[str, str, list[Edit]]) -> bool:
+        before, after, edits = page
         checks = checks_for_edits(before, after, edits, field)
         return verify(after, field, checks).verified and not verify(before, field, checks).verified
 
