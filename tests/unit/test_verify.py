@@ -688,6 +688,27 @@ def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_t
 
 
 @pytest.mark.parametrize(
+    ("link", "edits"),
+    [
+        ('<a href="/x" title="Red fox">Link</a>', []),
+        ('<a href="/x" title="t">Link</a>', [Edit('title="t"', 'title="Red fox"')]),
+        ("Link", [Edit("Link", "Link<!-- Red fox -->")]),
+    ],
+)
+def test_chained_html_edit_of_text_an_earlier_edit_wrote_is_counted_in_the_text_too(
+    link: str, edits: list[Edit]
+) -> None:
+    before = f'<p id="bkmrk-draft-two">Draft Two</p><p id="bkmrk-link">{link}</p>'
+    edits = [Edit("Draft", "Red fox"), Edit("Red fox ", ""), *edits]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    # The second edit was not stored: a copy in an attribute or a comment is no excuse.
+    lost = apply_edits(before, [edits[0], *edits[2:]]).text
+    assert not verify(lost, "html", checks).verified
+
+
+@pytest.mark.parametrize(
     "unit", ['<p id="bkmrk-a">a  b</p>', "<b>", "x<b ", '<p id="bkmrk-a"><a href="#a">EUR</a></p>']
 )
 def test_html_edit_that_shows_only_in_whitespace_or_ids_is_checked_in_linear_time(

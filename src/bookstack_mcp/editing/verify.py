@@ -204,6 +204,7 @@ def checks_for_edits(
         if e.new_string and e.new_string in after and not contains(before, e.new_string, field):
             continue
         old_text = normalise(e.old_string, field)
+        markup_only = not old_text or old_text in normalise(e.new_string, field)
         made = e.old_string not in before  # by an earlier edit
         hidden = (
             bool(old_text)
@@ -211,15 +212,16 @@ def checks_for_edits(
             and (not made or (field == "html" and old_text not in normalise(after, field)))
         )
         exact, ids = _counted_exactly(e.old_string, e.new_string, field)
-        removed = Removed(
-            e.old_string,
-            raw=not old_text or hidden or old_text in normalise(e.new_string, field),
-            exact=exact,
-            ids=ids,
-        )
-        left = _count(after, removed, field)
-        if left == 0 or left < _count(before, removed, field):
-            must_not_contain.append(dataclasses.replace(removed, remaining=left))
+        removed = Removed(e.old_string, raw=markup_only or hidden, exact=exact, ids=ids)
+        counted = [removed]
+        if made and hidden and not (markup_only or exact):
+            # Old text an earlier edit wrote may stand in the text or in markup. It is counted
+            # in both, so a copy in an attribute or a comment does not hide it in the text.
+            counted.append(dataclasses.replace(removed, raw=False))
+        for each in counted:
+            left = _count(after, each, field)
+            if left == 0 or left < _count(before, each, field):
+                must_not_contain.append(dataclasses.replace(each, remaining=left))
         if exact:
             added = Added(e.new_string, 0, exact=True, ids=ids)
             # BookStack trims the ends of what it stores.
