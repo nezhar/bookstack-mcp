@@ -20,6 +20,9 @@ from .growth import assert_linear
         ("a &lt; b &amp;&amp; c &gt; d", "a &lt; b &amp;&amp; c > d"),
         ("a < b & c", "a &lt; b &amp; c"),
         ("&#60;b&#x3e; &copy; &foo; &copy 2026", "&lt;b> © &amp;foo; &amp;copy 2026"),
+        # libxml2 knows HTML 4's named references: no others, and `&lang;` as U+2329.
+        ("&AMP; &check; &lang; &apos;", "&amp;AMP; &amp;check; \u2329 '"),
+        ('<p title="&AMP; &lang;">x</p>', '<p title="&amp;AMP; \u2329">x</p>'),
         ('<input type=checkbox checked="checked">', '<input type="checkbox" checked="">'),
         ('<a href=" a b" name="x y">l</a>', '<a href="a%20b" name="x%20y">l</a>'),
         ('<p class="a" class="b">x</p>', '<p class="a">x</p>'),

@@ -11,6 +11,7 @@ is text, ``<b>`` is a tag, and a no-break space is not a space.
 import bisect
 import functools
 import html
+import html.entities
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -27,6 +28,9 @@ _MARKUP_START = re.compile(r"<(?:[A-Za-z]|/[A-Za-z]|!|\?)")
 _ATTRIBUTE = re.compile(r"([^\s/>\"'=][^\s/>\"'=]*)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))?")
 # Character references as libxml2 decodes them: named ones only with their semicolon.
 _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# The named references libxml2 knows up to 2.13, HTML 4's and `apos`; it keeps others, such
+# as `&AMP;` or `&check;`, as text.
+_NAMED_REFERENCES = {**html.entities.name2codepoint, "apos": 39}
 # A `<` that starts markup; any other `<` is text.
 _MARKUP_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SINGLE_QUOTED = re.compile(r"=\s*'([^']*)'")
@@ -142,6 +146,23 @@ def bookstack_ids(text: str) -> frozenset[str]:
         for name, value in token.attributes
         if _bookstack_id(name, value)
     )
+
+
+@functools.lru_cache(maxsize=8)
+def shown_text(text: str) -> str:
+    """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
+    declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    shown = "".join(
+        _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
+        for token in _tokens(text)
+        if isinstance(token, _Text)
+    )
+    return _SPACE.sub(" ", shown).strip()
+
+
+def given_ids(text: str) -> frozenset[str]:
+    """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
+    return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
 
 
 def _markup(text: str, ids: frozenset[str]) -> str:
@@ -454,7 +475,7 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         value = match[2] or ""
         if value[:1] in ("'", '"'):
             value = value[1:-1]
-        value = _decode(value)
+        value = references_decoded(value)
         if name == "href":
             href = value
         if name in _BOOLEAN:
@@ -473,11 +494,22 @@ def _text(raw: str) -> str:
     if "&" not in raw and "<" not in raw:
         return raw
     pieces = _MARKUP_OPEN.split(raw)
-    return "<".join(_decode(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces)
+    return "<".join(
+        references_decoded(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
+    )
 
 
-def _decode(text: str) -> str:
-    return _REFERENCE.sub(lambda m: html.unescape(m.group(0)), text)
+def references_decoded(text: str) -> str:
+    """``text`` with its character references decoded as libxml2 decodes them."""
+    return _REFERENCE.sub(_decoded, text)
+
+
+def _decoded(reference: re.Match[str]) -> str:
+    text = reference.group(0)
+    if text[1] == "#":
+        return html.unescape(text)
+    code = _NAMED_REFERENCES.get(text[1:-1])
+    return text if code is None else chr(code)
 
 
 def _bookstack_id(name: str, value: str) -> bool:

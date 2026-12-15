@@ -397,6 +397,13 @@ def test_heading_length_covers_the_heading_itself() -> None:
     assert headings(html, "html") == ['<h1 id="a">A</h1>', "<h2>B <!-- </h2> --></h2 >"]
 
 
+def test_headings_whose_code_spans_differ_in_spaces_are_told_apart() -> None:
+    outline = build_outline("# `a b`\n\n# `a  b`\n", "markdown")
+    assert [h.text for h in outline] == ["a b", "a  b"]
+    assert find_section(outline, "a b") is outline[0]
+    assert find_section(outline, "a  b") is outline[1]
+
+
 def test_setext_heading_takes_every_line_of_its_paragraph() -> None:
     text = "Intro\n\nLine one\nLine two\n---\nbody\n"
     [heading] = build_outline(text, "markdown")
@@ -418,6 +425,64 @@ def test_setext_heading_takes_every_line_of_its_paragraph() -> None:
 )
 def test_underline_after_a_line_outside_a_paragraph_makes_no_heading(text: str) -> None:
     assert build_outline(text, "markdown") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A lone tag in a quoted paragraph is a line of it: no HTML block may interrupt it.
+        # The paragraph goes on lazily, so the underline after it makes no heading.
+        ("> Note\n> <br>\ncontinued\n---\n", []),
+        # Fenced code, an HTML block or a heading in a block quote takes no lazy line: the
+        # line after it ends the quote and starts a paragraph of its own.
+        ("> ```\n> code\nlazy\n---\n", ["lazy"]),
+        ("> <!--\n> -->\nlazy\n---\n", ["lazy"]),
+        ("> Title\n> ===\nlazy\n---\n", ["lazy"]),
+        ("> - # H\nlazy\n---\n", ["lazy"]),
+        ("> > a\n> ```\n> b\nlazy\n---\n", ["lazy"]),
+        ("- > ```\n  > x\n  lazy\n  ---\n", ["lazy"]),
+    ],
+)
+def test_blocks_inside_a_block_quote_decide_what_goes_on_with_it(
+    text: str, expected: list[str]
+) -> None:
+    for version in ("26.05", "26.09.3", "26.12"):
+        rules = Features.from_version(version).markdown
+        assert [h.text for h in build_outline(text, "markdown", rules=rules)] == expected, version
+
+
+def test_a_delimiter_row_that_starts_a_list_item_is_the_item() -> None:
+    # The item's paragraph takes the next line, and the underline makes a heading of both.
+    text = "a | b\n- |---|\n  Title\n  ---\n"
+    for version in ("26.05", "26.09.3", "26.12"):
+        rules = Features.from_version(version).markdown
+        assert [h.text for h in build_outline(text, "markdown", rules=rules)] == ["|---| Title"]
+        assert continued_block("a | b\n- |---|", "| 5 | 6 |", rules=rules) is None
+
+
+def test_a_section_runs_past_a_block_quote_its_lazy_lines_included() -> None:
+    text = "## Setup\n\n> Note\n> <br>\ncontinued\n---\n\n## Next\n"
+    setup = find_section(build_outline(text, "markdown"), "Setup")
+    assert text[setup.offset : setup.offset + setup.section_length].endswith("---\n\n")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The marker takes one column of the tab after it. The rest of the tab is too narrow
+        # to make code, so the quote holds a paragraph, which takes the next line lazily.
+        (">\tquoted\nlazy\n---\n", []),
+        (" >\tquoted\nlazy\n---\n", []),
+        ("-\t>\tquoted\n\tlazy\n\t---\n", []),
+        ("> - a\n>\tb\nlazy\n---\n", []),
+        # With a second tab it is code, which takes no lazy line.
+        (">\t\tcode\nlazy\n---\n", ["lazy"]),
+    ],
+)
+def test_a_tab_after_a_quote_marker_is_as_wide_as_where_it_stands(
+    text: str, expected: list[str]
+) -> None:
+    assert [h.text for h in build_outline(text, "markdown")] == expected
 
 
 @pytest.mark.parametrize(
@@ -683,10 +748,142 @@ def test_setext_underline_inside_code_fence_is_ignored() -> None:
     assert build_outline(text, "markdown") == []
 
 
-def test_code_span_in_heading_keeps_its_content() -> None:
+def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
     outline = build_outline("# Using `List<T>` and `&amp;`\n\n## a<b>c</b>d\n", "markdown")
-    assert [h.text for h in outline] == ["Using `List<T>` and `&amp;`", "acd"]
+    assert [h.text for h in outline] == ["Using List<T> and &amp;", "acd"]
     assert find_section(outline, "List<T>") is outline[0]
+
+
+@pytest.mark.parametrize(
+    ("heading", "text"),
+    [
+        ("## Use `git push`", "Use git push"),
+        # A code span ends at the next run of as many backticks, and loses one space at each
+        # end; backticks without such a run are text.
+        ("## `` a`b `` c", "a`b c"),
+        ("## ` `` ` x", "`` x"),
+        ("## `a b", "`a b"),
+        ("## ``a`b`` c`", "a`b c`"),
+        # A backslash escapes punctuation, not in a code span; other backslashes are text.
+        ("## a \\* b \\<b> c \\\\ d \\q", "a * b <b> c \\ d \\q"),
+        ("## \\`a` b`", "`a b"),
+        ("## `a\\`b`", "a\\b`"),
+        # Entities are decoded, named ones only with their semicolon, not in a code span.
+        ("## caf&eacute; &#233; &#x41; &AMP; &copy &foo;", "café é A & &copy &foo;"),
+        # A named one only when HTML5 knows its whole name, not just the start of it.
+        ("## &copycat; &notit; &notin; &ampx;", "&copycat; &notit; \u2209 &ampx;"),
+        # A numeric one stands for U+FFFD where there is no such character; one XML does not
+        # allow does not show.
+        ("## a &#0; b &#1;&#xFFFE; c &#128;", "a \ufffd b c \x80"),
+        ("## \\&amp; &amp;amp; `&amp;`", "&amp; &amp; &amp;"),
+        # What starts first wins: a code span, an autolink or raw HTML.
+        ("## <https://e.x/`a`> t", "https://e.x/`a` t"),
+        ('## <span title="`">y</span> `z`', "y z"),
+        ("## `<b>` <b>x</b>", "<b> x"),
+        ("Title `a\nb` c\n---", "Title a b c"),
+        # A code span keeps its spaces, which BookStack shows as they are, a no-break space
+        # as a space; other runs of whitespace show as one space.
+        ("## `a  b`", "a  b"),
+        ("## x  `a\tb`  y", "x a\tb y"),
+        ("## `a\u00a0\u00a0b`", "a  b"),
+        ("`a  \nb`\n===", "a   b"),
+        # A backslash at the end of a line is a hard break; before spaces, it is text.
+        ("Step 1\\\nInstall\n===", "Step 1 Install"),
+        ("Step 1 \\ \nInstall\n===", "Step 1 \\ Install"),
+        ("Step 1 \\\t\nInstall\n===", "Step 1 \\ Install"),
+    ],
+)
+def test_heading_text_reads_code_spans_escapes_and_entities_as_bookstack_shows_them(
+    heading: str, text: str
+) -> None:
+    outline = build_outline(heading + "\n", "markdown")
+    assert [h.text for h in outline] == [text]
+    assert find_section(outline, text) is outline[0]
+
+
+@pytest.mark.parametrize(
+    ("heading", "text"),
+    [
+        # An autolink shows its address; a "<" that starts no raw HTML is text.
+        ("## Go <https://e.x> now", "Go https://e.x now"),
+        ("## Mail <a@b.co> or <mailto:a@b.co>", "Mail a@b.co or mailto:a@b.co"),
+        ("## u <http://a?b&amp;c> v", "u http://a?b&amp;c v"),
+        ("## 1 < 2 > 0", "1 < 2 > 0"),
+        ("## Map<String, Integer>", "Map<String, Integer>"),
+        ("## <1a> <a_b> <a:b>", "<1a> <a_b> <a:b>"),
+        ("## a <!x b <? c <!-- d", "a <!x b <? c <!-- d"),
+        ("## a <!1> b <! c> d <!X>", "a <!1> b <! c> d"),
+        # Raw HTML is not shown: tags, comments, processing instructions, declarations and
+        # CDATA sections, each to its end.
+        ("## a<b>c</b>d <br/> <a href='x' title=\"<b>\">e</a>", "acd e"),
+        ("## c <!-- <b> --> d <?pi?> e <!DOCTYPE x> f <![CDATA[g]]> h", "c d e f h"),
+        ("## <!-->a <!---> b", "a b"),
+        ("Title <span\nclass=x> z\n---", "Title z"),
+        # A browser ends a processing instruction or CDATA section at its first ">".
+        ("## a <? x > b ?> c <![CDATA[ y > z ]]>", "a b ?> c z ]]>"),
+        # What follows is HTML, whose references libxml2 decodes: HTML 4's named ones only.
+        ("## a <? x > &copy; &lang; &check; ?>", "a \u00a9 \u2329 &check; ?>"),
+    ],
+)
+def test_heading_text_is_the_text_bookstack_shows(heading: str, text: str) -> None:
+    outline = build_outline(heading + "\n", "markdown")
+    assert [h.text for h in outline] == [text]
+    assert find_section(outline, text) is outline[0]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"), [("26.05.5", "A <B>x</B> <b CLASS=y>z"), ("26.09", "A x z")]
+)
+def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.3 (BookStack 26.09) raw HTML in a line of text names its
+    # tag and attributes in lower case only.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## A <B>x</B> <b CLASS=y>z</b>\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"),
+    [("26.09.3", "a \ufffd b c"), ("26.12", "a \U00030000 b \ufffd c")],
+)
+def test_numeric_reference_names_any_character_from_26_12(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.9 (BookStack 26.12) one past U+2FFFF stands for U+FFFD,
+    # and one for a surrogate is written out as bytes that are no UTF-8, which libxml2 drops.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## a &#x30000; b &#xD800; c\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "<",
+        "<!--",
+        "<?",
+        "<![CDATA[",
+        "<!x",
+        "<a b='",
+        '<a b="',
+        "<a b ",
+        "<http://x",
+        "<a@b",
+        "<? > ",
+        "\\<",
+        "`",
+        "``",
+        "` ",
+        "`a``",
+        "\\`",
+        "&amp;",
+        "&#",
+        "&a",
+    ],
+)
+def test_heading_text_with_many_openers_of_raw_html_is_read_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        return f"## {unit * count}x\n{unit * count}\n---\n## {unit * count}?>-->]]>\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
 
 
 API = (
@@ -852,6 +1049,15 @@ def test_a_tab_in_a_list_items_content_is_as_wide_as_where_it_stands(
 def test_outline_of_lines_of_list_markers_and_tabs_is_built_in_linear_time(unit: str) -> None:
     def page(count: int) -> str:
         return f"{unit * count}x\n- a\n  {unit * count}# H\n"
+
+    assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
+
+
+@pytest.mark.parametrize("unit", [">\t", "> \t", " >\t", "- >\t", "> - ", ">"])
+def test_outline_of_lines_of_quote_markers_is_built_in_linear_time(unit: str) -> None:
+    def page(count: int) -> str:
+        quotes = unit * count
+        return f"{quotes}x\nlazy\n{quotes}```\n> a\n{quotes}# H\n{quotes}\n" + "lazy\n" * count
 
     assert_linear(page, lambda text: build_outline(text, "markdown"), size=1000, max_size=200_000)
 
