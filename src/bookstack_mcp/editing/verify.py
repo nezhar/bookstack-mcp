@@ -49,7 +49,8 @@ from bookstack_mcp.editing.replace import EditLike
 from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
-_TAG = re.compile(r"<[A-Za-z/!][^>]*>")
+# A tag, comment, declaration or processing instruction.
+_TAG = re.compile(r"<[A-Za-z/!?][^>]*>")
 # A `<` that starts markup, closed or not; any other `<` is text.
 _OPENS_MARKUP = re.compile(r"<[A-Za-z/!?]")
 # BookStack finds embedded images in markdown with `!\[.*?]\(.*?(data:image\/.{1,6};base64,)`

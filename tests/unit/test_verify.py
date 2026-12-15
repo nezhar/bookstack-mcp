@@ -714,6 +714,16 @@ def test_chained_html_edit_that_leaves_markup_open_is_counted_on_the_markup(
     assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
 
 
+def test_chained_html_edit_that_writes_a_processing_instruction_is_counted_on_the_markup() -> None:
+    before = '<p id="bkmrk-keep-this.-drop-this">Keep this. Drop this.</p>'
+    edits = [Edit("Keep this.", "Keep this.<?x>"), Edit("Drop this.", "Drop this. More.")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    # Only the second edit was stored: the text is there, the instruction is not.
+    assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
+
+
 def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_the_markup() -> None:
     before = '<p id="bkmrk-a"><a href="#one">a</a></p><p id="bkmrk-b"><a href="#three">b</a></p>'
     edits = [Edit('href="#one"', 'href="#two"'), Edit('href="#two"', 'href="#three"')]
