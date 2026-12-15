@@ -117,6 +117,16 @@ def test_page_with_a_reference_from_128_to_159_is_the_page_bookstack_stores() ->
             '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
             '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
         ),
+        # libxml2 up to 2.13 drops a `&#` or `&#x` that starts no number, and a `;` right
+        # after it; an attribute's value ends at it, as at a reference to no character.
+        (
+            '<p id="bkmrk-ab%7Cab%7Caa%3Bb%7Ca-65%3Bb%7Cag">ab|ab|aa;b|a 65;b|ag;b|a</p>',
+            "<p>a&#;b|a&#X;b|a&#a;b|a&# 65;b|a&#xg;b|a&#</p>",
+        ),
+        (
+            '<p title="a" class="k" lang="x" id="bkmrk-5">5</p>',
+            '<p title="a&#;b" class="k&#xg;z" lang="x&#0;y">5</p>',
+        ),
     ],
 )
 def test_same_page_allows_for_bookstacks_rewrites(stored: str, sent: str) -> None:
@@ -370,7 +380,6 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, []),
         ("<p title=it's>a</p>", 0, 19, [("a", True)]),
         ('<p a="b"c>a</p>', 0, 15, [("a", True)]),
-        ("<p>a &#x</p>", 3, 8, []),
         ("<p>b </ c</p>", 3, 9, []),
         ("<p>  </p>", 3, 5, []),
     ],

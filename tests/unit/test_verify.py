@@ -1076,6 +1076,15 @@ def test_html_edit_of_an_id_beside_an_empty_list_item_is_checked_by_ids() -> Non
     assert not verify(after.replace("bkmrk-z", "bkmrk-a"), "html", checks).verified
 
 
+@pytest.mark.parametrize("reference", ["&#", "&#;", "&#x;", "&#a;"])
+def test_chained_html_edits_beside_a_reference_to_no_number_are_checked(reference: str) -> None:
+    # libxml2 up to 2.13 drops the `&#` (and an `x` and `;` right after it): the text around
+    # it reads as it is written.
+    before = f'<p id="bkmrk-x">x y a and b z {reference}</p>'
+    edits = [Edit("a and b", "QxR"), Edit("R", "QxR")]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
 @pytest.mark.parametrize("tag", ["<span>", "<!-- note -->", "</b>"])
 def test_chained_html_edit_that_writes_text_against_a_tag_is_checked(tag: str) -> None:
     # Read on across the tag, the page shows the written text without the edit too.

@@ -29,6 +29,9 @@ _MARKUP_START = re.compile(r"<(?:[A-Za-z]|/[A-Za-z]|!|\?)")
 _ATTRIBUTE = re.compile(r"([^\s/>\"'=][^\s/>\"'=]*)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))?")
 # Character references as libxml2 decodes them: named ones only with their semicolon.
 _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# Those, and a `&#` or `&#x` that starts no number, with a `;` right after it, which libxml2
+# up to 2.13 reads as a reference to no character.
+_ANY_REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|#[xX]?;?|[A-Za-z][A-Za-z0-9]*;)")
 # The named references libxml2 knows up to 2.13, HTML 4's and `apos`; it keeps others, such
 # as `&AMP;` or `&check;`, as text.
 _NAMED_REFERENCES = {**html.entities.name2codepoint, "apos": 39}
@@ -178,8 +181,6 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 _ESCAPED = re.compile(r"&(?:amp|lt);")
 # Between the pieces of text ``shown_text`` reads apart.
 _APART = "\x00"
-# A `&#` that starts no numeric character reference.
-_BAD_NUMERIC = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
 # A start tag written plainly: a name, then attributes with a value in quotes, one without
 # or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
@@ -307,8 +308,7 @@ def _pieces(text: str, loose: bool) -> tuple[list[tuple[str, bool] | None], list
 @functools.lru_cache(maxsize=2)
 def well_formed(text: str) -> bool:
     """Whether libxml2 surely reads ``text`` as it is split here: its start tags are plain,
-    and no text holds markup left open, a `</` that starts no end tag or a `&#` that starts
-    no character reference."""
+    and no text holds markup left open or a `</` that starts no end tag."""
     spans: list[tuple[int, int]] = []
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
         raw = text[start:end]
@@ -321,8 +321,8 @@ def well_formed(text: str) -> bool:
 
 def _unsure_text(raw: str) -> bool:
     """Whether libxml2 may read text written as ``raw`` otherwise: after markup left open,
-    and dropping a `</` that starts no end tag and a `&#` that starts no reference."""
-    return bool(_MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw))
+    and dropping a `</` that starts no end tag."""
+    return bool(_MARKUP_START.search(raw) or "</" in raw)
 
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
@@ -765,7 +765,7 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         value = match[2] or ""
         if value[:1] in ("'", '"'):
             value = value[1:-1]
-        value = references_decoded(value)
+        value = _value(value)
         if name == "href":
             href = value
         if name in _BOOLEAN:
@@ -785,8 +785,26 @@ def _text(raw: str) -> str:
         return raw
     pieces = _MARKUP_OPEN.split(raw)
     return "<".join(
-        references_decoded(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
+        _ANY_REFERENCE.sub(_decoded, p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
     )
+
+
+def _value(raw: str) -> str:
+    """An attribute's value written as ``raw``, as libxml2 up to 2.13 reads it: its character
+    references decoded, and ending at one that stands for no character."""
+    if "&" not in raw:
+        return raw
+    parts: list[str] = []
+    at = 0
+    for reference in _ANY_REFERENCE.finditer(raw):
+        decoded = _decoded(reference)
+        parts.append(raw[at : reference.start()])
+        if not decoded:  # only a numeric one, which libxml2 reads as NUL
+            return "".join(parts)
+        parts.append(decoded)
+        at = reference.end()
+    parts.append(raw[at:])
+    return "".join(parts)
 
 
 def references_decoded(text: str) -> str:
@@ -799,10 +817,12 @@ def _decoded(reference: re.Match[str]) -> str:
     if text[1] == "#":
         # libxml2 up to 2.13 decodes the character the reference numbers, from 128 to 159 too
         # (HTML5 maps those to others), and drops one XML does not allow, such as NUL, a
-        # surrogate or one past U+10FFFF.
+        # surrogate or one past U+10FFFF, and a reference without a number.
         digits = text[2:].rstrip(";")
-        hexadecimal = digits[0] in "xX"
+        hexadecimal = digits[:1] in ("x", "X")
         digits = digits[1:] if hexadecimal else digits
+        if not digits:
+            return ""
         digits = digits.lstrip("0") or "0"
         if len(digits) > 7:  # past U+10FFFF
             return ""
