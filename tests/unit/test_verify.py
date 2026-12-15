@@ -701,6 +701,19 @@ def test_chained_html_text_edit_is_not_found_in_markup_that_holds_a_gt(
     assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
 
 
+@pytest.mark.parametrize(("opens", "closes"), [("<!--", "-->"), ("<?x", "?>")])
+def test_chained_html_edit_that_leaves_markup_open_is_counted_on_the_markup(
+    opens: str, closes: str
+) -> None:
+    before = '<p id="bkmrk-keep-this.-drop-this">Keep this. Drop this.</p>'
+    edits = [Edit("Keep this.", f"Keep this.{opens}"), Edit("Drop this.", f"Drop this.{closes}")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    # Only the second edit was stored: "Keep this." shows, but the markup it opens is gone.
+    assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
+
+
 def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_the_markup() -> None:
     before = '<p id="bkmrk-a"><a href="#one">a</a></p><p id="bkmrk-b"><a href="#three">b</a></p>'
     edits = [Edit('href="#one"', 'href="#two"'), Edit('href="#two"', 'href="#three"')]

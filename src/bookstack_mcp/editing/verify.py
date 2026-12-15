@@ -50,6 +50,8 @@ from bookstack_mcp.editing.source import SourceField
 
 _SPACE = re.compile(r"\s+")
 _TAG = re.compile(r"<[A-Za-z/!][^>]*>")
+# A `<` that starts markup, closed or not; any other `<` is text.
+_OPENS_MARKUP = re.compile(r"<[A-Za-z/!?]")
 # BookStack finds embedded images in markdown with `!\[.*?]\(.*?(data:image\/.{1,6};base64,)`
 # (PageContent::extractBase64ImagesFromMarkdown); the data URI runs on to the next `)`,
 # space, line feed or `"`. That pattern backtracks heavily, so it is followed step by step.
@@ -240,10 +242,10 @@ def checks_for_edits(
 
 
 def _in_text(fragment: str, text: str) -> bool:
-    """Whether HTML ``fragment`` is text without tags that ``text``, a page's shown text,
-    holds."""
+    """Whether HTML ``fragment`` is text without markup that ``text``, a page's shown text,
+    holds. Markup left open counts too: ``a<!--`` hides what follows it, not just ``a``."""
     needle = shown_text(fragment)
-    return bool(needle) and not _has_tag(fragment) and needle in text
+    return bool(needle) and _OPENS_MARKUP.search(fragment) is None and needle in text
 
 
 def _shows(haystack: str, fragment: str) -> bool:
