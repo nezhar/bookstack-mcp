@@ -132,6 +132,7 @@ async def test_annotations_and_tags(make_server: MakeServer) -> None:
     assert tool.annotations.idempotent_hint is False
     assert sorted(tool.meta["fastmcp"]["tags"]) == ["destructive", "structure", "write"]
     props = tool.input_schema["properties"]
+    assert props["dry_run"]["type"] == props["confirm"]["type"] == "boolean"
     assert props["dry_run"]["default"] is True
     assert props["confirm"]["default"] is False
 
@@ -203,6 +204,28 @@ async def test_only_dry_run_false_and_confirm_delete(
     out = await _ok(_server(make_server, scope=SCOPE), kind="page", id=30, **args)
     assert out["deleted"] is False
     assert out["notes"][-1].startswith(f"Nothing was deleted: {why}")
+    assert _deleted(library) == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"dry_run": "false", "confirm": "true"},
+        {"dry_run": False, "confirm": "yes"},
+        {"dry_run": "no", "confirm": True},
+        {"dry_run": "False", "confirm": "TRUE"},
+        {"dry_run": 0, "confirm": 1},
+        {"dry_run": False, "confirm": 1},
+        {"dry_run": 0.0, "confirm": True},
+        {"dry_run": "0", "confirm": "1"},
+    ],
+)
+async def test_dry_run_and_confirm_take_booleans_only(
+    make_server: MakeServer, library: FakeBookStack, args: dict[str, Any]
+) -> None:
+    result = await _call(_server(make_server, scope=SCOPE), kind="page", id=30, **args)
+    assert result.is_error
+    assert "valid boolean" in result.content[0].text
     assert _deleted(library) == []
 
 

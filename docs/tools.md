@@ -221,20 +221,21 @@ gallery images by BookStack itself. Returns the new page's id, link and updated_
 
 Delete a page, chapter, book or shelf: BookStack moves it to its recycle bin.
 
-The default is a dry run, which deletes nothing and reports what goes: a page's name and
-book; a chapter's pages; a book's chapters and pages (counts and the first 50 names); for a
-shelf, its books, which stay, as only the shelf goes. Show the user what goes and let them
-decide; then call again with dry_run=false AND confirm=true to delete. Any other
-combination deletes nothing. Deleting a book or chapter deletes everything in it, also items
-the API user cannot see. Someone allowed to manage settings and permissions can restore a
-deleted item from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
+By default this is a dry run, which deletes nothing and reports what goes: a page's name
+and book; a chapter's pages; a book's chapters and pages (counts and the first 50 names);
+for a shelf, its books, which stay, as only the shelf goes. The item is deleted only by a
+call with both dry_run=false AND confirm=true (booleans); any other combination deletes
+nothing. No earlier dry run is required, so run one first, show the user what goes and let
+them decide. Deleting a book or chapter deletes everything in it, also items the API user
+cannot see. Someone allowed to manage settings and permissions can restore a deleted item
+from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `kind` | one of `"page"`, `"chapter"`, `"book"`, `"shelf"` | yes |  | What to delete: page, chapter, book or shelf. |
 | `id` | integer (≥ 1) | yes |  | The page's, chapter's, book's or shelf's id. |
-| `dry_run` | boolean | no | `true` | True (the default): delete nothing and report what a delete removes. Deleting needs false here and confirm=true. |
-| `confirm` | boolean | no | `false` | True, together with dry_run=false, deletes the item. |
+| `dry_run` | boolean | no | `true` | true (the default): delete nothing and report what a delete removes. Deleting needs false here and confirm=true in the same call. |
+| `confirm` | boolean | no | `false` | true, together with dry_run=false in the same call, deletes the item. |
 
 ## `edit_page`
 

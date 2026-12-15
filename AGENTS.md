@@ -194,8 +194,10 @@ async def rename_page(
 A tool that deletes is declared with `destructive=True`, which hides it unless deletes are
 possible; `delete_item` is the pattern.
 
-- Dry run first: `dry_run` defaults to true, and the tool deletes only with `dry_run=false` and
-  `confirm=true`. Any other combination returns the dry run with a note saying how to delete.
+- Dry run by default: `dry_run` defaults to true, and the tool deletes only when one call has
+  `dry_run=false` and `confirm=true`; nothing checks that a dry run came first. Any other
+  combination returns the dry run with a note saying how to delete. Declare both flags
+  `StrictBool`, so a string such as `"false"` or a number is refused, not read as a boolean.
 - The dry run reads the item and says what goes with it (BookStack deletes a book's or a
   chapter's contents with it, also those the API user cannot see), so the user can decide.
 - Check the scope with `delete=True` for the dry run as well, so a refused delete shows at

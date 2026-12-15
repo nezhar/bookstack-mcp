@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from bookstack_mcp.client.endpoints import (
     BOOKS_DELETE,
@@ -98,28 +98,30 @@ class DeleteOutcome(BaseModel):
 async def delete_item(
     kind: Annotated[ItemKind, Field(description="What to delete: page, chapter, book or shelf.")],
     id: Annotated[int, Field(description="The page's, chapter's, book's or shelf's id.", ge=1)],
+    # Strict: a string such as "false" or a number must not count as a decision to delete.
     dry_run: Annotated[
-        bool,
+        StrictBool,
         Field(
-            description="True (the default): delete nothing and report what a delete removes. "
-            "Deleting needs false here and confirm=true."
+            description="true (the default): delete nothing and report what a delete removes. "
+            "Deleting needs false here and confirm=true in the same call."
         ),
     ] = True,
     confirm: Annotated[
-        bool,
-        Field(description="True, together with dry_run=false, deletes the item."),
+        StrictBool,
+        Field(description="true, together with dry_run=false in the same call, deletes the item."),
     ] = False,
     deps: Deps = CurrentDeps(),
 ) -> DeleteOutcome:
     """Delete a page, chapter, book or shelf: BookStack moves it to its recycle bin.
 
-    The default is a dry run, which deletes nothing and reports what goes: a page's name and
-    book; a chapter's pages; a book's chapters and pages (counts and the first 50 names); for a
-    shelf, its books, which stay, as only the shelf goes. Show the user what goes and let them
-    decide; then call again with dry_run=false AND confirm=true to delete. Any other
-    combination deletes nothing. Deleting a book or chapter deletes everything in it, also items
-    the API user cannot see. Someone allowed to manage settings and permissions can restore a
-    deleted item from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
+    By default this is a dry run, which deletes nothing and reports what goes: a page's name
+    and book; a chapter's pages; a book's chapters and pages (counts and the first 50 names);
+    for a shelf, its books, which stay, as only the shelf goes. The item is deleted only by a
+    call with both dry_run=false AND confirm=true (booleans); any other combination deletes
+    nothing. No earlier dry run is required, so run one first, show the user what goes and let
+    them decide. Deleting a book or chapter deletes everything in it, also items the API user
+    cannot see. Someone allowed to manage settings and permissions can restore a deleted item
+    from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
     """
     item_id = id
     delete = confirm and not dry_run
