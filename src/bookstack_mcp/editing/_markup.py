@@ -85,8 +85,23 @@ _BOOLEAN = frozenset(
 _URI = frozenset({"href", "src", "action"})
 _URI_KEPT = "@/:=?;#%&,+<>" + "!~*'()"
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-# The elements libxml2 (2.9 to 2.14, its ``htmlStartClose``) closes when another starts right
-# in them, each with the names of the elements that close it.
+# libxml2's (2.9 to 2.14) rank of an end tag, ``htmlEndPriority``: one closes the elements
+# open in its own only when none ranks higher, and else is left out.
+_END_PRIORITY = {
+    "div": 150,
+    "td": 160,
+    "th": 160,
+    "tr": 170,
+    "thead": 180,
+    "tbody": 180,
+    "tfoot": 180,
+    "table": 190,
+    "head": 200,
+    "body": 200,
+    "html": 220,
+}
+# The elements libxml2 (``htmlStartClose``) closes when another starts right in them, each
+# with the names of the elements that close it.
 _CLOSED_BY = {
     name: frozenset(closers.split())
     for name, closers in {
@@ -338,7 +353,8 @@ def given_ids(text: str) -> frozenset[str]:
 def well_nested(text: str) -> bool:
     """Whether libxml2 builds the elements of ``text`` as they are written, as ``_page``
     reads them: no element starts right in one libxml2 closes for it, such as a list in a
-    paragraph or a link in a link, and each end tag closes the innermost element open."""
+    paragraph or a link in a link, and no end tag is left out for closing an element that
+    ranks above it, such as a cell's for a ``</div>``."""
     return _page(text).nested
 
 
@@ -463,8 +479,7 @@ def _page(text: str) -> _Page:
         if isinstance(token, _End):
             if token.name not in _VOID:
                 page.append(token)
-                if open_names.get(token.name) and open_elements[-1][0] != token.name:
-                    nested = False  # libxml2 may close those inside, or leave the end tag
+                rank = _END_PRIORITY.get(token.name, 100)
                 while open_names.get(token.name):
                     closed, entry = open_elements.pop()
                     open_names[closed] -= 1
@@ -472,6 +487,8 @@ def _page(text: str) -> _Page:
                         ends[entry] = length
                     if closed == token.name:
                         break
+                    if _END_PRIORITY.get(closed, 100) > rank:
+                        nested = False  # libxml2 leaves the end tag out instead
             continue
         if not isinstance(token, _Start):
             page.append(token)

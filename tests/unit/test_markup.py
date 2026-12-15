@@ -390,7 +390,8 @@ def test_pieces_around_a_change(
         ("<h2>a<table><tr><td>b</td></tr></table></h2>", False),
         ('<p><a href="#x">a <a href="#y">b</a></a></p>', False),  # and a link in a link
         ("<ul><li>a<li>b</li></ul>", False),
-        ("<p><b>a</p>", False),  # an end tag that closes more than the innermost element
+        ("<ul><li>a</ul><p><b>b</p>", True),  # end tags that close the elements left open
+        ("<div><table><tr><td>a</div>", False),  # libxml2 leaves out the end tag of the div
     ],
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
