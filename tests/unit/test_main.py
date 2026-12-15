@@ -374,6 +374,48 @@ async def test_serve_logs_no_scope_when_unset(
     assert not hasattr(start, "scope")
 
 
+ALLOW_DELETE_IGNORED = (
+    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
+    "are allowed only where a scope entry is delete, such as book:12=delete"
+)
+
+
+@pytest.mark.parametrize(
+    ("scope", "allow_delete", "warned"),
+    [("shelf:3=write", True, True), ("shelf:3=delete", False, False), (None, True, False)],
+)
+async def test_serve_warns_that_allow_delete_does_nothing_with_a_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scope: str | None,
+    allow_delete: bool,
+    warned: bool,
+) -> None:
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+    entries = parse_scope(scope) if scope else None
+    await cli.serve(settings().model_copy(update={"scope": entries, "allow_delete": allow_delete}))
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == ([ALLOW_DELETE_IGNORED] if warned else [])
+
+
+def test_check_warns_that_allow_delete_does_nothing_with_a_scope(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "shelf:3=write")
+    monkeypatch.setenv("BOOKSTACK_MCP_ALLOW_DELETE", "true")
+    use_handler(monkeypatch, scoped_handler())
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err.splitlines()
+    assert f"Warning: {ALLOW_DELETE_IGNORED}." in err
+    assert "delete_item" not in next(line for line in err if line.startswith("Tools ("))
+
+
 def after(seconds: float, answer: httpx2.Response) -> BookStackClient:
     """A client like the server's whose BookStack answers `answer` after `seconds`."""
 

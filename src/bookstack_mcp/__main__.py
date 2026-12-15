@@ -53,6 +53,12 @@ LATE_SYSTEM_DEADLINE_S = 60.0
 read it in time, through an outage too (a BookStack still starting, say). It works with the
 assumed version meanwhile; the handshake does not wait."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
+
+ALLOW_DELETE_IGNORED = (
+    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
+    "are allowed only where a scope entry is delete, such as book:12=delete"
+)
+"""The warning, at startup and in `check`, when both settings are given."""
 """The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
 
@@ -294,6 +300,8 @@ async def startup_scope(
     shelf that is not read here covers no books until a later check reads it.
     """
     scope = Scope.from_settings(settings, client)
+    if settings.allow_delete and scope.active:
+        logger.warning(ALLOW_DELETE_IGNORED)
     if scope.shelf_ids:
         try:
             async with asyncio.timeout_at(startup_deadline() if deadline is None else deadline):
@@ -363,6 +371,8 @@ async def check(settings: Settings) -> int:
     out(f"Tools ({len(tools)}): {', '.join(tools) or 'none'}")
     if warning is not None:
         out(f"Warning: {warning}")
+    if settings.allow_delete and scope.active:
+        out(f"Warning: {ALLOW_DELETE_IGNORED}.")
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
         out(f"Check failed: shelf {status.shelf_id} in BOOKSTACK_MCP_SCOPE: {status.error}")
