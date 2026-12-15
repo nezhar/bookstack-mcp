@@ -448,11 +448,12 @@ def _around(
     stored as often, and the whole pieces of ``before`` around the text replaced there that
     ``after`` holds less often, each to be stored no more often.
 
-    For markdown, the lines the changes touch, unless they hold an embedded image, whose
-    data URI BookStack replaces with the upload's URL. For HTML, the text pieces and start tags
-    ``pieces_around`` gives, though not the start tags replaced: the changed text itself may
-    cut through tags and character references, and BookStack's parser may drop, close or
-    mend the tags it leaves. All pieces are counted together, in one pass over each page.
+    For markdown, the lines the changes touch, but for those that hold an embedded image,
+    whose data URI BookStack replaces with the upload's URL. For HTML, the text pieces and
+    start tags ``pieces_around`` gives, though not the start tags replaced: the changed text
+    itself may cut through tags and character references, and BookStack's parser may drop,
+    close or mend the tags it leaves. All pieces are counted together, in one pass over each
+    page.
     """
     html = field == "html"
     written = dict.fromkeys(_pieces_around(after, [(a, b) for a, b, _, _ in places], field))
@@ -490,8 +491,24 @@ def _pieces_around(
                 blocks[-1] = (blocks[-1][0], _line_end(text, end))
             continue
         blocks.append((text.rfind("\n", 0, start) + 1, _line_end(text, end)))
-    runs = (text[a:b] for a, b in blocks)
-    return [(lines, False) for lines in runs if lines.strip() and not _embedded_image_uris(lines)]
+    runs = (run for a, b in blocks for run in _without_embedded_images(text[a:b]))
+    return [(lines, False) for lines in runs if lines.strip()]
+
+
+def _without_embedded_images(lines: str) -> list[str]:
+    """The runs of whole ``lines`` left once those that hold an embedded image are taken out:
+    BookStack replaces its data URI with the upload's URL."""
+    if not _embedded_image_uris(lines):
+        return [lines]
+    runs: list[str] = []
+    kept: list[str] = []
+    for line in [*lines.split("\n"), None]:
+        if line is not None and not _embedded_image_uris(line):
+            kept.append(line)
+        elif kept:
+            runs.append("\n".join(kept))
+            kept = []
+    return runs
 
 
 def _line_end(text: str, at: int) -> int:

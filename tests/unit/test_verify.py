@@ -1107,6 +1107,46 @@ def test_chained_markdown_edits_by_an_embedded_image_verify_with_its_upload(
     assert verify(after.replace(DOT, UPLOAD), "markdown", checks).verified
 
 
+@pytest.mark.parametrize(
+    ("before", "edits", "lost", "upload"),
+    [
+        # The last edit runs from the line where two edits met into an image's line.
+        *[
+            (
+                "x y a and b z\n![pic](data:image/png;base64,AAAA)",
+                [Edit("a and b", "QxR"), Edit("R", "QxR"), Edit("\n![pic", "\n![photo")],
+                1,
+                upload,
+            )
+            for upload in (False, True)
+        ],
+        # The first edit writes an image on a line and runs into the one where two edits meet.
+        (
+            "Title\n\nstart\nmiddle words here\nend",
+            [
+                Edit("start\nmiddle", f"![i]({DOT}) start\nmiddle"),
+                Edit("words", "QxZ"),
+                Edit("Z", "QxZ"),
+            ],
+            2,
+            False,
+        ),
+    ],
+)
+def test_chained_markdown_edits_next_to_an_embedded_image_are_checked(
+    before: str, edits: list[Edit], lost: int, upload: bool
+) -> None:
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    stored = apply_edits(before, edits[:lost] + edits[lost + 1 :]).text
+    if upload:
+        uri = "data:image/png;base64,AAAA"
+        after, stored = after.replace(uri, UPLOAD), stored.replace(uri, UPLOAD)
+    assert verify(after, "markdown", checks).verified
+    # The lines without the image are checked still.
+    assert not verify(stored, "markdown", checks).verified
+
+
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:
     before = "Draft: see notes\n\nBody"
     edits = [Edit("Draft: see notes", "notes"), Edit("notes", "Summary")]
