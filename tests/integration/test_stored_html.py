@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 import httpx2
 import pytest
 
 from bookstack_mcp.editing._markup import same_page
-from bookstack_mcp.editing.verify import Checks, contains, verify
+from bookstack_mcp.editing.replace import Edit, apply_edits
+from bookstack_mcp.editing.verify import Checks, checks_for_edits, contains, verify
 
 from .conftest import _expect, api
 
@@ -65,6 +67,35 @@ def test_html_is_stored_with_only_the_rewrites_verification_undoes(
     assert 'href="/files/a%2Fb?q=a%26b"' in stored
     assert not same_page(stored, SENT.replace("a%2Fb?q=a%26b", "a/b?q=a&amp;b"))
     assert not same_page(stored, SENT.replace('href="bkmrk-list"', 'href="#bkmrk-list"'))
+
+
+def test_named_references_are_read_as_the_instances_libxml2_stores_them(
+    admin_client: httpx2.Client, sandbox_book: int, tinker: Callable[[str], str]
+) -> None:
+    output = tinker('echo "libxml=" . LIBXML_DOTTED_VERSION . PHP_EOL;')
+    found = re.search(r"libxml=(\d+)\.(\d+)", output)
+    assert found, output
+    # Verification decodes the named references libxml2 knows up to 2.13: HTML 4's and
+    # `&apos;`. libxml2 2.14 decodes HTML5's, so a write of `&check;` would read as lost.
+    assert (int(found[1]), int(found[2])) < (2, 14), (
+        f"libxml2 {found[0]}: update the named references in editing/_markup.py"
+    )
+    body = {"book_id": sandbox_book, "name": "References", "html": "<p>Hello world</p>"}
+    page = _expect(api(admin_client, "POST", "/pages", json=body), 200)
+    before = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)["raw_html"]
+    new = 'A &AMP; b &check; &lang;x&rang; <a href="#x" title="&check; &lang;">c</a>'
+    edits = [Edit("Hello world", new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    _expect(api(admin_client, "PUT", f"/pages/{page['id']}", json={"html": after}), 200)
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)["raw_html"]
+
+    # libxml2 keeps a named reference it does not know as text, and reads `&lang;` as
+    # U+2329 (HTML5 has U+27E8).
+    assert "&amp;AMP;" in stored and "&amp;check;" in stored
+    assert "\u2329" in stored and "\u27e8" not in stored
+    assert verify(stored, "html", checks).verified
+    assert not verify(before, "html", checks).verified
 
 
 IDS = (
