@@ -770,6 +770,29 @@ def test_slots_given_back_one_by_one_cost_few_sleeps() -> None:
     assert sleeps <= 2 * 400
 
 
+def test_a_request_that_stops_a_sleep_leaves_no_sleep_behind() -> None:
+    # 1 request a second; four wait for their slots at 1 to 4 s. The first and the fourth
+    # are cancelled, so the second and third move forward, to 1 and 2 s, and sleep anew. The
+    # sleeps they stopped end with them, rather than run on until the old times: once the
+    # third has gone, at 2 s, no task is left but the test's.
+    async def main() -> tuple[float, set[asyncio.Task[Any]]]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(60, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        waiting = [asyncio.create_task(bucket.acquire()) for _ in range(4)]
+        await asyncio.sleep(0.5)
+        waiting[0].cancel()
+        waiting[3].cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        went = loop.time()
+        await asyncio.sleep(0)  # let the sleeps stopped last end
+        return went, asyncio.all_tasks() - {asyncio.current_task()}
+
+    went, left = on_virtual_time(main)
+    assert went == pytest.approx(2)
+    assert left == set()
+
+
 @pytest.mark.parametrize("moved_first", [False, True])
 async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancelled(
     moved_first: bool,
