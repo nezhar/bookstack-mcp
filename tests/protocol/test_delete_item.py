@@ -4,6 +4,8 @@ tests/integration/test_delete_item.py."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from typing import Any
 
 import httpx2
@@ -14,7 +16,7 @@ from bookstack_mcp.tools.delete_item import LISTED, delete_item
 from bookstack_mcp.tools.update_item import update_item
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import FakeBookStack, MakeServer, RegistryCheck
 
 STRUCTURE = "structure"
 MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
@@ -496,6 +498,96 @@ async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
         "but not in book 2."
     )
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
+
+
+# -- calls that wait for each other ----------------------------------------------------
+
+HOLD_S = 0.3
+"""How long a held request waits for the DELETE a missing lock would let through."""
+
+
+async def test_a_page_delete_waits_for_an_update_of_the_page(
+    make_server: MakeServer, library: FakeBookStack, registry_check: RegistryCheck
+) -> None:
+    put_sent, deleted = asyncio.Event(), asyncio.Event()
+
+    async def hold_the_put(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT":
+            put_sent.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(deleted.wait(), HOLD_S)
+        if request.method == "DELETE":
+            deleted.set()
+        return library.handler(request)
+
+    registry_check.handler = hold_the_put
+    library.add("PUT", "/api/pages/30", _page(30, 3, chapter_id=31))
+    server = make_server(
+        tools=[delete_item, update_page], toolsets="core,structure", scope="book:3=delete"
+    )
+
+    async def delete_once_the_update_writes() -> Any:
+        await put_sent.wait()
+        return await mcp.call_tool(
+            "delete_item", {"kind": "page", "id": 30, "dry_run": False, "confirm": True}
+        )
+
+    async with Client(server) as mcp:
+        await asyncio.gather(
+            mcp.call_tool("update_page", {"page_id": 30, "name": "Renamed"}),
+            delete_once_the_update_writes(),
+        )
+    # The update reads, writes and reads back the page before the delete reads it.
+    assert [r for r in _requests(library) if r.endswith("/api/pages/30")] == [
+        "GET /api/pages/30",
+        "PUT /api/pages/30",
+        "GET /api/pages/30",
+        "GET /api/pages/30",
+        "DELETE /api/pages/30",
+    ]
+
+
+async def test_a_shelf_delete_waits_for_an_update_of_the_shelf(
+    make_server: MakeServer, library: FakeBookStack, registry_check: RegistryCheck
+) -> None:
+    """update_item caches the books it reads back from the shelf; deleting the shelf while it
+    reads must not let that cache bring back the deleted shelf's books."""
+    library.add("GET", "/api/books/4", {"id": 4, "name": "Book 4", "slug": "b4", "contents": []})
+    library.add("PUT", "/api/shelves/7", {"id": 7, "name": "Renamed", "slug": "shelf-7"})
+    reading_back, deleted = asyncio.Event(), asyncio.Event()
+
+    async def hold_the_read_back(request: httpx2.Request) -> httpx2.Response:
+        put = any(r.method == "PUT" for r in library.requests)
+        shelf = request.method == "GET" and request.url.path == "/api/shelves/7"
+        if shelf and put and not reading_back.is_set():
+            reading_back.set()  # update_item's read back answers with the books on it
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(deleted.wait(), HOLD_S)
+        if request.method == "DELETE":
+            deleted.set()
+        return library.handler(request)
+
+    registry_check.handler = hold_the_read_back
+    server = make_server(tools=[delete_item, update_item], toolsets=STRUCTURE, scope=SCOPE)
+
+    async def delete_while_the_update_reads_back() -> Any:
+        await reading_back.wait()
+        return await mcp.call_tool(
+            "delete_item", {"kind": "shelf", "id": 7, "dry_run": False, "confirm": True}
+        )
+
+    async with Client(server) as mcp:
+        # Book 4 is deletable through shelf 7, and the shelf lists are fresh.
+        dry_run = await mcp.call_tool("delete_item", {"kind": "book", "id": 4})
+        assert dry_run.structured_content["deleted"] is False
+        await asyncio.gather(
+            mcp.call_tool("update_item", {"kind": "shelf", "id": 7, "name": "Renamed"}),
+            delete_while_the_update_reads_back(),
+        )
+        after = await mcp.call_tool("delete_item", {"kind": "book", "id": 4}, raise_on_error=False)
+    assert _deleted(library) == ["/api/shelves/7"]
+    assert after.is_error
+    assert after.content[0].text.startswith("BookStack error (HTTP 404): The requested resource")
 
 
 async def test_bookstack_errors_are_mapped(make_server: MakeServer, library: FakeBookStack) -> None:
