@@ -1,7 +1,9 @@
 import itertools
+from collections.abc import Sequence
 
 import pytest
 
+from bookstack_mcp.editing import verify as verify_module
 from bookstack_mcp.editing._markup import exact_markup, markup
 from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.errors import AnchorNotFound
@@ -1201,6 +1203,30 @@ def test_many_fragments_are_each_counted_in_one_pass() -> None:
     haystacks = _strings(10)
     expected = [[_overlapping(haystack, needle) for needle in needles] for haystack in haystacks]
     assert _counted(haystacks, needles) == expected
+
+
+@pytest.mark.parametrize("field", ["html", "markdown"])
+def test_a_long_fragment_among_many_is_counted_on_its_own(
+    field: SourceField, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In one pass, each of its characters would take room of its own.
+    long = "log line text " * 100 + "MARK"
+    page = "\n".join([long, *(f"Para {k} words" for k in range(40))])
+    texts = [page, page.replace("MARK", "MARKED")]
+    lines = field == "markdown"
+    pieces = [Added(t, 0, shown=not lines, lines=lines) for t in page.split("\n")]
+    together: list[Sequence[str]] = []
+
+    def counted(
+        haystacks: Sequence[Sequence[str]], needles: Sequence[Sequence[str]]
+    ) -> list[list[int]]:
+        together.extend(needles)
+        return _counted(haystacks, needles)
+
+    monkeypatch.setattr(verify_module, "_counted", counted)
+    expected = [[_grown(text, piece, field) for piece in pieces] for text in texts]
+    assert _counts(texts, pieces, field) == expected
+    assert len(together) == len(pieces) - 1  # all but the long one
 
 
 def test_many_runs_of_whole_lines_are_each_counted_in_one_pass() -> None:

@@ -28,11 +28,13 @@ comparison is on normalised text, not bytes. Fragments carrying markup are compa
 the markup itself, with BookStack's rewrites undone on both sides.
 """
 
+import array
 import bisect
 import dataclasses
 import functools
+import itertools
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from bookstack_mcp.editing._markup import (
@@ -68,8 +70,11 @@ _MD_DATA_URI_END = re.compile(r'[) \n"]')
 _MD_URL = re.compile(r'[^\s)"]*')
 _MARKER = "\x00"
 # Up to this many fragments are counted in a text one by one, each in a pass at C speed;
-# more in one pass over it.
+# more in one pass over it, but for long ones: a fragment at least ``_LONG`` characters long
+# and a ``_SHARE``-th of the text's is counted on its own too, at a cost its length bounds.
 _ONE_BY_ONE = 32
+_LONG = 1024
+_SHARE = 256
 # A ``bkmrk`` id, or the start of one, in an edit's text.
 _BOOKMARK = re.compile(r"bkmrk[^\s\"'<>]*")
 
@@ -620,20 +625,29 @@ def _count_all(
     by_line: bool = False,
 ) -> None:
     """Set ``counts[h][indices[n]]`` to how often ``needles[n]`` occurs in ``haystacks[h]``,
-    overlaps included: a few needles one by one, more in one pass over each haystack, and
-    those of whole lines (each with a line feed at either end, like the haystacks) line by
-    line, as runs of whole lines."""
-    if len(needles) <= _ONE_BY_ONE:
-        found = [[_overlapping(haystack, needle) for needle in needles] for haystack in haystacks]
-    elif by_line:
+    overlaps included: a few needles, or long ones, one by one, more in one pass over each
+    haystack, and those of whole lines (each with a line feed at either end, like the
+    haystacks) line by line, as runs of whole lines."""
+    long = max(_LONG, max(map(len, haystacks), default=0) // _SHARE)
+    together: list[int] = []
+    for at, needle in enumerate(needles):
+        if len(needles) <= _ONE_BY_ONE or len(needle) >= long:
+            for row, haystack in zip(counts, haystacks, strict=True):
+                row[indices[at]] = _overlapping(haystack, needle)
+        else:
+            together.append(at)
+    if not together:
+        return
+    if by_line:
         found = _counted(
-            [h[1:-1].split("\n") for h in haystacks], [n[1:-1].split("\n") for n in needles]
+            [h[1:-1].split("\n") for h in haystacks],
+            [needles[at][1:-1].split("\n") for at in together],
         )
     else:
-        found = _counted(haystacks, needles)
+        found = _counted(haystacks, [needles[at] for at in together])
     for row, numbers in zip(counts, found, strict=True):
-        for index, number in zip(indices, numbers, strict=True):
-            row[index] = number
+        for at, number in zip(together, numbers, strict=True):
+            row[indices[at]] = number
 
 
 def _counted(
@@ -647,40 +661,83 @@ def _counted(
     them: each item read leads to the state of the longest needle prefix the haystack read
     ends in. A needle ends at an item wherever its state, or a state whose fallback chain
     reaches it, is the one read, so the counts of the states are summed down those chains.
+
+    The automaton has a state for each item of the needles, so each takes little room: only
+    a state with more than one way on has a table of them. From any other the one way on,
+    by the item ``labels`` keeps for it, is the next state, made with it for the same needle.
     """
-    goto: list[dict[str, int]] = [{}]
+    root: dict[str, int] = {}
+    tables: list[dict[str, int] | None] = [root]
+    labels: list[str | None] = [None]
     ends: list[int] = []  # the state each needle ends in
     for needle in needles:
         state = 0
         for at, item in enumerate(needle):
-            following = goto[state].get(item)
-            if following is None:
-                # The rest of the needle is new: its states, one after the other, made at once.
-                following = goto[state][item] = len(goto)
-                rest = enumerate(needle[at + 1 :], following + 1)
-                goto.extend([{later: index} for index, later in rest])
-                goto.append({})
-                state = len(goto) - 1
-                break
-            state = following
+            table = tables[state]
+            if table is None:
+                if labels[state] == item:
+                    state += 1
+                    continue
+                # A second way on from here: the state gets a table.
+                label = labels[state]
+                table = tables[state] = {} if label is None else {label: state + 1}
+            else:
+                following = table.get(item)
+                if following is not None:
+                    state = following
+                    continue
+            # The rest of the needle is new: its states, one after the other, made at once.
+            table[item] = len(tables)
+            rest = needle[at + 1 :]
+            tables.extend(itertools.repeat(None, len(rest) + 1))
+            labels.extend(rest)
+            labels.append(None)
+            state = len(tables) - 1
+            break
         ends.append(state)
-    fallback = [0] * len(goto)  # the state of the longest proper suffix of each state
-    order = list(goto[0].values())  # the states by depth
-    for state in order:  # grows while it is read
-        for item, following in goto[state].items():
+
+    def step(state: int, item: str) -> int:
+        """The state ``item`` leads to from ``state``, or -1."""
+        table = tables[state]
+        if table is None:
+            return state + 1 if labels[state] == item else -1
+        return table.get(item, -1)
+
+    size = len(tables)
+    fallback = array.array("q", bytes(8 * size))  # the state of each one's longest proper suffix
+    order = array.array("q", root.values())  # the states by depth, but for the first
+    index = 0
+    while index < len(order):  # grows while it is read
+        state = order[index]
+        index += 1
+        table, label = tables[state], labels[state]
+        if table is None:
+            ways: Iterable[tuple[str, int]] = () if label is None else ((label, state + 1),)
+        else:
+            ways = table.items()
+        for item, following in ways:
             back = fallback[state]
-            while back and item not in goto[back]:
+            while back and step(back, item) < 0:
                 back = fallback[back]
-            fallback[following] = goto[back].get(item, 0)
+            fallback[following] = max(step(back, item), 0)
             order.append(following)
     found = []
     for haystack in haystacks:
-        visits = [0] * len(goto)
+        visits = array.array("q", bytes(8 * size))
         state = 0
         for item in haystack:
-            while state and item not in goto[state]:
+            while True:  # ``step``, written out: this runs for every item
+                table = tables[state]
+                if table is None:
+                    if labels[state] == item:
+                        state += 1
+                        break
+                elif (following := table.get(item)) is not None:
+                    state = following
+                    break
+                if not state:
+                    break
                 state = fallback[state]
-            state = goto[state].get(item, 0)
             visits[state] += 1
         for state in reversed(order):
             visits[fallback[state]] += visits[state]
