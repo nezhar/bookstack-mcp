@@ -1,0 +1,391 @@
+"""delete_item through the MCP protocol: visibility, the dry run and confirm rule, the scope and
+error mapping. What BookStack does on a delete is proven in
+tests/integration/test_delete_item.py."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx2
+import pytest
+from fastmcp import Client
+
+from bookstack_mcp.tools.delete_item import LISTED, delete_item
+
+from .conftest import FakeBookStack, MakeServer
+
+STRUCTURE = "structure"
+MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
+MISSING_MODEL = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
+SECRET = "Payroll"  # noqa: S105 - a name outside the scope that must not leak
+
+# Book 1 is read, book 2 write, book 3 delete (book entries); books 4 and 5 are on shelf 7
+# (delete), book 6 on shelf 6 (write); book 9 and shelf 8 are outside.
+SCOPE = "book:1=read,book:2=write,book:3=delete,shelf:7=delete,shelf:6=write"
+BOOK_NAMES = {b: f"Book {b}" for b in (1, 2, 3, 4, 5, 6)} | {9: SECRET}
+
+
+def _books_list(request: httpx2.Request) -> dict[str, Any]:
+    book_id = int(request.url.params["filter[id]"])
+    rows = [{"id": book_id, "name": BOOK_NAMES[book_id]}] if book_id in BOOK_NAMES else []
+    return {"data": rows, "total": len(rows)}
+
+
+def _page(page_id: int, book_id: int, chapter_id: int = 0) -> dict[str, Any]:
+    return {
+        "id": page_id,
+        "name": f"Page {page_id}" if book_id != 9 else SECRET,
+        "slug": f"page-{page_id}",
+        "book_id": book_id,
+        "chapter_id": chapter_id,
+        "book_slug": f"book-{book_id}",
+    }
+
+
+def _shelf(shelf_id: int, books: list[int]) -> dict[str, Any]:
+    return {
+        "id": shelf_id,
+        "name": f"Shelf {shelf_id}",
+        "slug": f"shelf-{shelf_id}",
+        "books": [{"id": b, "name": f"Book {b}", "slug": f"book-{b}"} for b in books],
+    }
+
+
+@pytest.fixture
+def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
+    """Pages 10, 20, 30, 40 and 90 in books 1, 2, 3, 4 and 9 (page 30 in chapter 31);
+    chapters 11, 21, 31 and 91 likewise; shelves 6, 7 and 8."""
+    fake = fake_bookstack
+    fake.add("GET", "/api/books", _books_list)
+    for page_id, book_id in ((10, 1), (20, 2), (40, 4), (90, 9)):
+        fake.add("GET", f"/api/pages/{page_id}", _page(page_id, book_id))
+    fake.add("GET", "/api/pages/30", _page(30, 3, chapter_id=31))
+    fake.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
+    for chapter_id, book_id in ((11, 1), (21, 2), (31, 3), (91, 9)):
+        fake.add(
+            "GET",
+            f"/api/chapters/{chapter_id}",
+            {
+                "id": chapter_id,
+                "name": f"Chapter {chapter_id}" if book_id != 9 else SECRET,
+                "slug": f"chapter-{chapter_id}",
+                "book_id": book_id,
+                "book_slug": f"book-{book_id}",
+                "pages": [_page(30, 3, chapter_id)] if chapter_id == 31 else [],
+            },
+        )
+    fake.add("GET", "/api/chapters/99", MISSING_MODEL, status=404)
+    fake.add("GET", "/api/books/99", MISSING_MODEL, status=404)
+    fake.add("GET", "/api/shelves/6", _shelf(6, [6]))
+    fake.add("GET", "/api/shelves/7", _shelf(7, [4, 5]))
+    fake.add("GET", "/api/shelves/8", _shelf(8, [9]))
+    fake.add("GET", "/api/shelves/99", MISSING_SHELF, status=404)
+    for path in ("pages/10", "pages/20", "pages/30", "pages/40", "pages/90", "chapters/31"):
+        fake.add("DELETE", f"/api/{path}", None, status=204)
+    for path in ("books/3", "books/4", "books/5", "books/9", "shelves/7", "shelves/8"):
+        fake.add("DELETE", f"/api/{path}", None, status=204)
+    return fake
+
+
+def _server(make_server: MakeServer, **settings: Any) -> Any:
+    return make_server(tools=[delete_item], toolsets=STRUCTURE, **settings)
+
+
+async def _call(server: Any, **args: Any) -> Any:
+    async with Client(server) as mcp:
+        return await mcp.call_tool("delete_item", args, raise_on_error=False)
+
+
+async def _ok(server: Any, **args: Any) -> dict[str, Any]:
+    result = await _call(server, **args)
+    assert not result.is_error, result.content
+    content: dict[str, Any] = result.structured_content
+    return content
+
+
+async def _error(server: Any, **args: Any) -> str:
+    result = await _call(server, **args)
+    assert result.is_error
+    return str(result.content[0].text)
+
+
+def _deleted(fake: FakeBookStack) -> list[str]:
+    return [r.url.path for r in fake.requests if r.method == "DELETE"]
+
+
+def _requests(fake: FakeBookStack) -> list[str]:
+    return [f"{r.method} {r.url.path}" for r in fake.requests]
+
+
+# -- visibility ------------------------------------------------------------------------
+
+
+async def test_annotations_and_tags(make_server: MakeServer) -> None:
+    async with Client(_server(make_server, allow_delete=True)) as mcp:
+        [tool] = await mcp.list_tools()
+    assert tool.annotations is not None
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.destructive_hint is True
+    assert tool.annotations.idempotent_hint is False
+    assert sorted(tool.meta["fastmcp"]["tags"]) == ["destructive", "structure", "write"]
+    props = tool.input_schema["properties"]
+    assert props["dry_run"]["default"] is True
+    assert props["confirm"]["default"] is False
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},  # no scope, and BOOKSTACK_MCP_ALLOW_DELETE is off
+        {"allow_delete": True, "read_only": True},
+        {"scope": "book:1=write,shelf:7=write"},
+        {"scope": "book:1=write", "allow_delete": True},  # the switch does not widen a scope
+        {"scope": "book:1=delete,shelf:7=delete", "read_only": True},
+        {"scope": "book:1=delete", "toolsets": "core"},
+    ],
+)
+async def test_hidden_unless_a_delete_is_possible(
+    make_server: MakeServer, settings: dict[str, Any]
+) -> None:
+    settings = {"toolsets": STRUCTURE} | settings
+    async with Client(make_server(tools=[delete_item], **settings)) as mcp:
+        assert await mcp.list_tools() == []
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"allow_delete": True},
+        {"scope": "book:1=read,book:2=delete"},
+        {"scope": "shelf:7=delete"},
+    ],
+)
+async def test_listed_when_a_delete_is_possible(
+    make_server: MakeServer, settings: dict[str, Any]
+) -> None:
+    async with Client(_server(make_server, **settings)) as mcp:
+        assert [t.name for t in await mcp.list_tools()] == ["delete_item"]
+
+
+# -- dry run and confirm ---------------------------------------------------------------
+
+
+async def test_dry_run_is_the_default(make_server: MakeServer, library: FakeBookStack) -> None:
+    server = _server(make_server, scope=SCOPE)
+    out = await _ok(server, kind="page", id=30)
+    assert out["deleted"] is False
+    assert (out["kind"], out["id"], out["name"]) == ("page", 30, "Page 30")
+    assert out["book"] == {"kind": "book", "id": 3, "name": "Book 3"}
+    assert out["chapter_id"] == 31
+    assert out["url"] == "https://docs.example.com/link/30"
+    assert out["notes"] == [
+        "Nothing was deleted: this was a dry run. To delete, call again with dry_run=false and "
+        "confirm=true."
+    ]
+    assert _deleted(library) == []
+
+
+@pytest.mark.parametrize(
+    ("args", "why"),
+    [
+        ({"dry_run": True, "confirm": True}, "this was a dry run (confirm=true deletes only"),
+        ({"dry_run": False}, "dry_run=false deletes only together with confirm=true"),
+        ({"confirm": True}, "this was a dry run (confirm=true deletes only"),
+        ({"dry_run": False, "confirm": False}, "dry_run=false deletes only together with"),
+    ],
+)
+async def test_only_dry_run_false_and_confirm_delete(
+    make_server: MakeServer, library: FakeBookStack, args: dict[str, Any], why: str
+) -> None:
+    out = await _ok(_server(make_server, scope=SCOPE), kind="page", id=30, **args)
+    assert out["deleted"] is False
+    assert out["notes"][-1].startswith(f"Nothing was deleted: {why}")
+    assert _deleted(library) == []
+
+
+async def test_delete_a_page(make_server: MakeServer, library: FakeBookStack) -> None:
+    out = await _ok(
+        _server(make_server, scope=SCOPE), kind="page", id=30, dry_run=False, confirm=True
+    )
+    assert out["deleted"] is True
+    assert out["name"] == "Page 30"
+    assert out["notes"] == [
+        "Sent to BookStack's recycle bin. Someone allowed to manage settings and permissions can "
+        "restore it from Settings, Maintenance, Recycle Bin, until the bin is emptied or BookStack "
+        "clears it (its RECYCLE_BIN_LIFETIME, 30 days by default; with 0 a delete is final at "
+        "once)."
+    ]
+    assert _deleted(library) == ["/api/pages/30"]
+
+
+async def test_delete_without_a_scope(make_server: MakeServer, library: FakeBookStack) -> None:
+    server = _server(make_server, allow_delete=True)
+    out = await _ok(server, kind="page", id=90, dry_run=False, confirm=True)
+    assert (out["deleted"], out["book"]["name"]) == (True, SECRET)
+    assert _requests(library) == ["GET /api/pages/90", "GET /api/books", "DELETE /api/pages/90"]
+
+
+async def test_book_lists_what_goes_with_it(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    contents: list[dict[str, Any]] = [
+        {
+            "type": "chapter",
+            "id": 100,
+            "name": "First",
+            "pages": [{"id": 1000 + n, "name": f"In first {n}"} for n in range(30)],
+        },
+        {"type": "page", "id": 200, "name": "Loose"},
+        {
+            "type": "chapter",
+            "id": 300,
+            "name": "Second",
+            "pages": [{"id": 3000 + n, "name": f"In second {n}"} for n in range(25)],
+        },
+        {"type": "chapter", "id": 400, "name": "Empty", "pages": []},
+    ]
+    fake_bookstack.add(
+        "GET", "/api/books/3", {"id": 3, "name": "Manual", "slug": "manual", "contents": contents}
+    )
+    fake_bookstack.add("DELETE", "/api/books/3", None, status=204)
+    server = _server(make_server, scope=SCOPE)
+
+    out = await _ok(server, kind="book", id=3)
+    assert (out["name"], out["chapters"], out["pages"]) == ("Manual", 3, 56)
+    assert out["url"] == "https://docs.example.com/books/manual"
+    items = [(i["kind"], i["id"]) for i in out["items"]]
+    assert len(items) == LISTED == 50
+    assert items[:3] == [("chapter", 100), ("page", 1000), ("page", 1001)]
+    assert items[30:33] == [("page", 1029), ("page", 200), ("chapter", 300)]
+    assert items[-1] == ("page", 3016)
+    assert out["notes"][0].startswith("BookStack deletes everything in it, also chapters and pages")
+    assert _deleted(fake_bookstack) == []
+
+    out = await _ok(server, kind="book", id=3, dry_run=False, confirm=True)
+    assert out["deleted"] is True
+    assert out["notes"][-1].startswith("Sent to BookStack's recycle bin, with everything in it.")
+    assert _deleted(fake_bookstack) == ["/api/books/3"]
+
+
+async def test_chapter_lists_its_pages(make_server: MakeServer, library: FakeBookStack) -> None:
+    out = await _ok(_server(make_server, scope=SCOPE), kind="chapter", id=31)
+    assert out["book"] == {"kind": "book", "id": 3, "name": "Book 3"}
+    assert (out["pages"], out["items"]) == (1, [{"kind": "page", "id": 30, "name": "Page 30"}])
+    assert out["url"] == "https://docs.example.com/books/book-3/chapter/chapter-31"
+    assert out["chapters"] is None and out["books"] is None
+    assert _deleted(library) == []
+
+
+async def test_shelf_keeps_its_books(make_server: MakeServer, library: FakeBookStack) -> None:
+    out = await _ok(_server(make_server, scope=SCOPE), kind="shelf", id=7)
+    assert (out["name"], out["books"]) == ("Shelf 7", 2)
+    assert [i["id"] for i in out["items"]] == [4, 5]
+    assert out["notes"][:2] == [
+        "Only the shelf goes: its books stay, with their chapters and pages.",
+        "This shelf is an entry of the server's scope (BOOKSTACK_MCP_SCOPE): once it is deleted, "
+        "the books that are in the scope only through it are out of the scope.",
+    ]
+    out = await _ok(_server(make_server, allow_delete=True), kind="shelf", id=8)
+    assert out["notes"][0] == "Only the shelf goes: its books stay, with their chapters and pages."
+    assert "scope" not in out["notes"][1]
+    assert _deleted(library) == []
+
+
+# -- the scope -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "message"),
+    [
+        ("page", 10, "Book 1 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants read"),
+        ("page", 20, "Book 2 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants write"),
+        ("chapter", 11, "Book 1 allows no deletes on this server"),
+        ("chapter", 21, "Book 2 allows no deletes on this server"),
+        ("book", 1, "Book 1 allows no deletes on this server"),
+        ("book", 2, "Book 2 allows no deletes on this server"),
+        ("shelf", 6, "Shelf 6 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants write"),
+    ],
+)
+async def test_items_without_a_delete_grant_are_refused(
+    make_server: MakeServer, library: FakeBookStack, kind: str, item_id: int, message: str
+) -> None:
+    server = _server(make_server, scope=SCOPE)
+    for args in ({}, {"dry_run": False, "confirm": True}):
+        error = await _error(server, kind=kind, id=item_id, **args)
+        assert error.startswith(message)
+        assert "Nothing was deleted" in error
+    assert _deleted(library) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "outside", "missing"),
+    [("page", 90, 99), ("chapter", 91, 99), ("book", 9, 99), ("shelf", 8, 99)],
+)
+async def test_items_outside_the_scope_look_missing(
+    make_server: MakeServer, library: FakeBookStack, kind: str, outside: int, missing: int
+) -> None:
+    server = _server(make_server, scope=SCOPE)
+    for args in ({}, {"dry_run": False, "confirm": True}):
+        error = await _error(server, kind=kind, id=outside, **args)
+        assert error == await _error(server, kind=kind, id=missing, **args)
+        assert error.startswith("BookStack error (HTTP 404)")
+        assert SECRET not in error
+    assert _deleted(library) == []
+
+
+async def test_books_on_a_delete_shelf_can_be_deleted(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/books/4", {"id": 4, "name": "Book 4", "slug": "b4", "contents": []})
+    server = _server(make_server, scope=SCOPE)
+    assert (await _ok(server, kind="page", id=40, dry_run=False, confirm=True))["deleted"]
+    assert (await _ok(server, kind="book", id=4, dry_run=False, confirm=True))["deleted"]
+    assert _deleted(library) == ["/api/pages/40", "/api/books/4"]
+
+
+async def test_a_real_delete_reads_the_shelves_again_first(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/books/5", {"id": 5, "name": "Book 5", "slug": "b5", "contents": []})
+    server = _server(make_server, scope=SCOPE)
+    assert (await _ok(server, kind="book", id=5))["deleted"] is False
+
+    # Someone takes book 5 off shelf 7 while the scope's list of it is cached.
+    library.add("GET", "/api/shelves/7", _shelf(7, [4]))
+    error = await _error(server, kind="book", id=5, dry_run=False, confirm=True)
+    assert error.startswith("BookStack error (HTTP 404): The requested resource could not be")
+    assert _deleted(library) == []
+
+
+async def test_deleting_a_shelf_entry_takes_its_books_out_of_the_scope(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/books/4", {"id": 4, "name": "Book 4", "slug": "b4", "contents": []})
+    server = _server(make_server, scope=SCOPE)
+    assert (await _ok(server, kind="book", id=4))["deleted"] is False
+
+    out = await _ok(server, kind="shelf", id=7, dry_run=False, confirm=True)
+    assert (out["deleted"], out["books"]) == (True, 2)
+    assert _deleted(library) == ["/api/shelves/7"]
+    reads = _requests(library).count("GET /api/shelves/7")
+
+    # Book 4 was in the scope through shelf 7 only; the deleted shelf covers no books.
+    error = await _error(server, kind="book", id=4)
+    assert error.startswith("BookStack error (HTTP 404): The requested resource could not be")
+    assert _requests(library).count("GET /api/shelves/7") == reads
+
+
+async def test_bookstack_errors_are_mapped(make_server: MakeServer, library: FakeBookStack) -> None:
+    library.add(
+        "DELETE",
+        "/api/pages/30",
+        {"error": {"code": 403, "message": "You do not have permission to perform this action."}},
+        status=403,
+    )
+    error = await _error(
+        _server(make_server, scope=SCOPE), kind="page", id=30, dry_run=False, confirm=True
+    )
+    assert error.startswith(
+        "BookStack error (HTTP 403): You do not have permission to perform this action. Hint:"
+    )

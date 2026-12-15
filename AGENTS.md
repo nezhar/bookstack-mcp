@@ -12,7 +12,7 @@ All code lives under `src/bookstack_mcp/`:
 
 - `server.py` builds the FastMCP app: toolsets, read-only mode, scope, version gating.
 - `config.py` reads settings from environment variables (see `.env.example`).
-- `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read or write.
+- `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read, write or delete in.
 - `logs.py` writes JSON logs to stderr.
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
   `client/endpoints.py` lists every endpoint the server calls and the fields it sends.
@@ -96,7 +96,8 @@ async def rename_page(
 
 - `@tool(toolset, write=..., destructive=..., idempotent=..., open_world=..., needs=...)`:
   - the toolset gives the tool's toolset tag; `write=True` for anything that changes
-    BookStack, `destructive=True` (implies `write`) for deletes.
+    BookStack, `destructive=True` (implies `write`) for deletes (see "Writing a destructive
+    tool" below).
   - Annotations follow: `readOnlyHint = not write`, `destructiveHint = destructive`,
     `idempotentHint = idempotent or not write`, `openWorldHint = open_world` (only for
     tools reaching beyond BookStack).
@@ -112,8 +113,10 @@ async def rename_page(
   - The function name is the tool name (override with `name=`); a docstring is required.
 - Visibility, applied by `build_server` in this order: only the configured toolsets
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`
-  unless deletes are allowed, minus `instance_wide` tools while a scope is set and `write`
-  when no scope entry allows writing, minus tools the BookStack version cannot serve.
+  unless deletes are possible (`Scope.grants_delete`: a `delete` scope entry, or
+  `BOOKSTACK_MCP_ALLOW_DELETE=true` without a scope), minus `instance_wide` tools while a
+  scope is set and `write` when no scope entry allows writing, minus tools the BookStack
+  version cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
@@ -128,17 +131,23 @@ async def rename_page(
 - Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
   them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
   it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
-  false and every check passes without a request.
+  false and every check passes without a request, except a delete check, which passes only
+  with `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
+  - Entries are `read`, `write` or `delete`, each including the ones before; a book gets
+    its book entry's mode, or else the widest of the shelf entries it is on.
   - After reading an item, check its book: `await deps.scope.require(page["book_id"],
-    via="page")`, with `write=True` before a write. With only an id, `await
-    deps.scope.page(page_id, write=...)` or `deps.scope.chapter(...)` reads the item, checks
-    it and returns it. For a book id the caller gave, `await deps.scope.require(book_id,
-    write=...)`; for a shelf, `deps.scope.require_shelf(shelf_id, write=...)`. After changing a
-    shelf, pass its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`.
+    via="page")`, with `write=True` before a write and `delete=True` before a delete. With
+    only an id, `await deps.scope.page(page_id, write=..., delete=...)` or
+    `deps.scope.chapter(...)` reads the item, checks it and returns it. For a book id the
+    caller gave, `await deps.scope.require(book_id, write=...)`; for a shelf,
+    `deps.scope.require_shelf(shelf_id, write=..., delete=...)`. After changing a shelf, pass
+    its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting one, call
+    `deps.scope.shelf_deleted(shelf_id)`.
   - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
     BookStack gives for a missing item of that kind, so the caller learns nothing about it.
     A write to a `read` book, or to a book id the caller named outside the scope, raises
-    `ScopeError`, which says so; check before the first write request.
+    `ScopeError`, which says so; check before the first write request. So does a delete in a
+    book or of a shelf whose mode is not `delete`.
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
@@ -173,6 +182,24 @@ async def rename_page(
   A prompt names only tools the server lists at render time (`list_tools`), and says what
   to do instead where a step needs a hidden one (write tools in read-only mode, `list_tags`
   under a scope, tools from toolsets that are off).
+
+### Writing a destructive tool
+
+A tool that deletes is declared with `destructive=True`, which hides it unless deletes are
+possible; `delete_item` is the pattern.
+
+- Dry run first: `dry_run` defaults to true, and the tool deletes only with `dry_run=false` and
+  `confirm=true`. Any other combination returns the dry run with a note saying how to delete.
+- The dry run reads the item and says what goes with it (BookStack deletes a book's or a
+  chapter's contents with it, also those the API user cannot see), so the user can decide.
+- Check the scope with `delete=True` for the dry run as well, so a refused delete shows at
+  once. Outside the scope the item looks missing, as for reads: pass `via=<kind>` to
+  `require` for a book named by id, and call `require_shelf(shelf_id)` before
+  `require_shelf(shelf_id, delete=True)` for a shelf.
+- Before a real delete under a scope, read the shelves again (`deps.scope.refresh()`): a grant
+  through a shelf may come from a book list minutes old.
+- Say in the result how to undo it: deleted pages, chapters, books and shelves go to
+  BookStack's recycle bin.
 
 Protocol tests use `tests/protocol/conftest.py`: `make_server(tools=[...], **settings)` builds
 a server with only the given tools around a real `BookStackClient` whose transport is the
@@ -264,6 +291,7 @@ model to httpx2 yourself.
 - A page's `editor` field only changes when the API user's role has the `editor-change` permission; otherwise a new page gets the instance's default editor. The 26.12 upgrade makes that default `wysiwyg2024` (the new WYSIWYG editor) on an instance with no pages and no editor setting, such as a fresh install; otherwise it stays `wysiwyg` unless an admin changed it.
 - From BookStack 26.09, page create and update accept `changelog` (1 to 180 characters, the revision note), and `/api/search/book/{id}` and `/api/search/chapter/{id}` exist.
 - A save raises a page's `revision_count` by one. From BookStack 26.12 revision numbers are unique per page: the upgrade renumbers old duplicates above the page's `revision_count`, and the page's next save raises the count past them (`Page::incrementRevisionCount`), by more than one.
+- `DELETE /api/{pages,chapters,books,shelves}/{id}` answers 204 and moves the item to the recycle bin, a book or chapter with everything in it, also items the API user cannot see (`TrashCan::softDestroyBook`); a shelf goes alone, its books stay. Each needs the delete permission on the item. Deleted items answer 404 like missing ones. `GET /api/recycle-bin` lists the deletions (`deletable_type` `page`, `chapter`, `book` or `bookshelf`, and `deletable_id`) and needs the role permissions `settings-manage` and `restrictions-manage-all`. BookStack removes deletions older than `RECYCLE_BIN_LIFETIME` days (default 30; 0 removes them at once, -1 never) whenever something is deleted.
 - From BookStack 26.12, API responses carry a `Content-Security-Policy` header, and deleting an attachment or updating or deleting an image also needs update permission on its page.
 - Markdown tables end differently by BookStack version (its league/commonmark): up to 26.09.2 any line with a pipe is a row, a heading line included; from 26.09.3 a line out of the list items and block quotes holding the table ends it, and a lone tag there opens an HTML block; from 26.12 a line that starts a block ends it, pipe or not (`# B | C` is a heading). Before 26.09 a table's header may have fewer cells than its delimiter row but needs a pipe in its paragraph. Before 26.09 raw HTML in a line of text, such as a heading's, names its tag and attributes in lower case only (`<B>` is text). Before 26.09.3 a list item with one character after its marker has its content one column past the marker (`-  x`). From 26.09.3 a link reference definition's title in parentheses may not hold an unescaped `(`. From 26.12 an ordered item numbered `01.` may also interrupt a paragraph, as `1.` may, text after a definition's destination that starts no title voids the definition, and a paragraph of definitions only keeps the same items from interrupting it as one with content. From 26.12 a numeric character reference may stand for any character up to U+10FFFF (`&#x30000;`); before, one past U+2FFFF stands for U+FFFD, one for a surrogate shows nothing, and a decimal one of more than one zero (`&#00;`) stands for NUL, which libxml2 reads as a space. Before 26.12 PHP's regex engine gives up on a definition's title of 6,144 bytes or more on a line, or a destination in angle brackets of 8,192 or more, and the definition ends there (measured with PCRE's JIT; without it PHP reads longer ones). `Features.markdown` (`editing.outline.MarkdownRules`) holds the version's rules for the outline and for append's separator.
 - The default API rate limit is 180 requests per minute per user (`API_REQUESTS_PER_MIN`).

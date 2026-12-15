@@ -23,6 +23,7 @@ from bookstack_mcp.client import endpoints
 from bookstack_mcp.client.endpoints import (
     ENDPOINTS,
     PAGES_CREATE,
+    PAGES_DELETE,
     PAGES_LIST,
     PAGES_READ,
     PAGES_UPDATE,
@@ -205,7 +206,8 @@ def test_path_wants_one_id_per_placeholder(endpoint: Endpoint, ids: tuple[int, .
         ("GET", "/api/pages/12", PAGES_READ),
         ("put", "/api/pages/12", PAGES_UPDATE),
         ("GET", "/api/search/book/3", SEARCH_BOOK),
-        ("DELETE", "/api/pages/12", None),
+        ("DELETE", "/api/pages/12", PAGES_DELETE),
+        ("DELETE", "/api/attachments/12", None),
         ("GET", "/api/pages/12/export/zip", None),
         ("GET", "/api/pages/12/", None),
         ("GET", "/pages/12", None),
