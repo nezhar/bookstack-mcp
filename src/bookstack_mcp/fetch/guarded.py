@@ -2,8 +2,9 @@
 
 `fetch_image` is the only way the server fetches a URL it was given. The rules:
 
-- The URL is `http` or `https`, has a host and a port from 1 to 65535, and no user name or
-  password. httpx2 parses it, the same parser that sends the request.
+- The URL is `http` or `https`, has a host, port 80 or 443 (so that the server cannot be made
+  to scan other ports, its own public addresses' included), and no user name or password.
+  httpx2 parses it, the same parser that sends the request.
 - The host is resolved with `getaddrinfo`, in a thread, and every address it resolves to must be
   public (`public_address_problem`): `is_global`, and none of loopback, private, link-local
   (which covers `169.254.169.254`), multicast, reserved, unspecified, `100.64.0.0/10`,
@@ -19,7 +20,8 @@
   another address between the check and the connection. The `Host` header and, for `https`,
   the TLS server name and certificate check (httpcore2's `sni_hostname` request extension)
   stay those of the host in the URL.
-- At most `MAX_REDIRECTS` redirects are followed, each target checked like the first URL.
+- At most `MAX_REDIRECTS` redirects are followed, each target checked like the first URL; one
+  from `https` to plain `http` is refused.
 - No proxy, `.netrc` or cookies; the body is asked for uncompressed and refused if it comes
   compressed. It is streamed and refused past `max_bytes`; `Content-Length` only refuses early.
 - The body must be a JPEG, PNG, GIF, WebP or AVIF image by its first bytes, whatever the
@@ -77,6 +79,8 @@ TransportFactory = Callable[[], httpx2.AsyncBaseTransport]
 """Makes the transport for one request; `fetch_image` closes it after the request."""
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_PORTS = frozenset({None, 80, 443})
+"""The ports a URL may name; `None` is the scheme's own (httpx2 drops a default port)."""
 _SNIFF_BYTES = 12
 _MAX_STEM_CHARS = 100
 
@@ -256,8 +260,8 @@ def _parse(text: str, refused: str) -> httpx2.URL:
         raise FetchError(f"{refused}: it holds a user name or password.")
     if not url.raw_host:
         raise FetchError(f"{refused}: it has no host.")
-    if url.port is not None and not 1 <= url.port <= 65535:
-        raise FetchError(f"{refused}: its port must be from 1 to 65535.")
+    if url.port not in _PORTS:
+        raise FetchError(f"{refused}: it names port {url.port}; only 80 and 443 are allowed.")
     return url
 
 
@@ -270,7 +274,10 @@ def _redirect_target(url: httpx2.URL, response: httpx2.Response) -> httpx2.URL:
         target = url.join(location)
     except (httpx2.InvalidURL, TypeError, ValueError):
         raise FetchError(f"{refused}: its target is not a valid URL.") from None
-    return _parse(str(target), refused)
+    target = _parse(str(target), refused)
+    if url.scheme == "https" and target.scheme == "http":
+        raise FetchError(f"{refused}: it leads from https to plain http.")
+    return target
 
 
 async def _public_addresses(url: httpx2.URL, resolver: Resolver, redirects: int) -> list[IPAddress]:

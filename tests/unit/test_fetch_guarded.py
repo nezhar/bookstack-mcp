@@ -184,7 +184,10 @@ async def test_scheme_other_than_http_refused(url: str) -> None:
         ("http://user@img.example/cat.png", "it holds a user name or password"),
         ("http://img.example\\@10.0.0.5/", "it holds a user name or password"),
         ("http:///cat.png", "it has no host"),
-        ("http://img.example:99999/cat.png", "its port must be from 1 to 65535"),
+        ("http://img.example:8080/cat.png", "it names port 8080; only 80 and 443 are allowed"),
+        ("https://img.example:8443/cat.png", "it names port 8443; only 80 and 443 are allowed"),
+        ("https://img.example:22/", "it names port 22; only 80 and 443 are allowed"),
+        ("http://img.example:99999/cat.png", "it names port 99999; only 80 and 443 are allowed"),
         ("http://[::1/", "it is not a valid URL"),
     ],
 )
@@ -287,17 +290,29 @@ async def test_png_from_a_public_address() -> None:
     assert request.headers["Accept-Encoding"] == "identity"
 
 
-async def test_connection_pinned_with_port_and_international_name() -> None:
+async def test_connection_pinned_for_an_international_name() -> None:
     resolver = FakeResolver({"xn--bcher-kva.example": [PUBLIC_V6]})
     transport = FakeTransport(png)
     await fetch_image(
-        "https://bücher.example:8443/cat.png", resolver=resolver, transport_factory=transport
+        "https://bücher.example:443/cat.png", resolver=resolver, transport_factory=transport
     )
-    assert resolver.calls == [("xn--bcher-kva.example", 8443)]
+    assert resolver.calls == [("xn--bcher-kva.example", 443)]
     [request] = transport.requests
-    assert str(request.url) == f"https://[{PUBLIC_V6}]:8443/cat.png"
-    assert request.headers["Host"] == "xn--bcher-kva.example:8443"
+    assert str(request.url) == f"https://[{PUBLIC_V6}]/cat.png"
+    assert request.headers["Host"] == "xn--bcher-kva.example"
     assert request.extensions["sni_hostname"] == "xn--bcher-kva.example"
+
+
+async def test_the_other_allowed_port_kept() -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    transport = FakeTransport(png)
+    await fetch_image(
+        "http://img.example:443/cat.png", resolver=resolver, transport_factory=transport
+    )
+    assert resolver.calls == [("img.example", 443)]
+    [request] = transport.requests
+    assert str(request.url) == f"http://{PUBLIC}:443/cat.png"
+    assert request.headers["Host"] == "img.example:443"
 
 
 async def test_nat64_address_of_a_public_ipv4_address_allowed() -> None:
@@ -459,7 +474,7 @@ async def test_no_other_address_tried_after_other_errors(
 
 async def test_redirect_to_a_private_address_refused() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC], "intranet.example": ["10.1.2.3"]})
-    transport = FakeTransport(lambda request: redirect("http://intranet.example/admin"))
+    transport = FakeTransport(lambda request: redirect("https://intranet.example/admin"))
     message = await refused(
         "https://img.example/cat.png", resolver=resolver, transport_factory=transport
     )
@@ -472,7 +487,7 @@ async def test_redirect_to_a_private_address_refused() -> None:
 
 async def test_redirect_to_a_private_address_literal_refused() -> None:
     resolver = FakeResolver({"img.example": [PUBLIC]})
-    transport = FakeTransport(lambda request: redirect("http://169.254.169.254/latest/"))
+    transport = FakeTransport(lambda request: redirect("https://169.254.169.254/latest/"))
     message = await refused(
         "https://img.example/cat.png", resolver=resolver, transport_factory=transport
     )
@@ -493,6 +508,45 @@ async def test_redirect_to_another_scheme_refused(location: str) -> None:
         "Refused a redirect from img.example: only http and https URLs can be fetched."
     )
     assert len(transport.requests) == 1
+
+
+async def test_redirect_to_another_port_refused() -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    transport = FakeTransport(lambda request: redirect("https://img.example:8443/cat.png"))
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
+    assert message == (
+        "Refused a redirect from img.example: it names port 8443; only 80 and 443 are allowed."
+    )
+    assert len(transport.requests) == 1
+
+
+async def test_redirect_from_https_to_http_refused() -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC], "cdn.example": [PUBLIC_2]})
+    transport = FakeTransport(lambda request: redirect("http://cdn.example/cat.png"))
+    message = await refused(
+        "https://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
+    assert message == "Refused a redirect from img.example: it leads from https to plain http."
+    assert len(transport.requests) == 1
+    assert resolver.calls == [("img.example", 443)]
+
+
+async def test_redirect_from_http_to_https_followed() -> None:
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.scheme == "http":
+            return redirect("https://img.example/cat.png")
+        return png(request)
+
+    transport = FakeTransport(handler)
+    await fetch_image("http://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    assert [str(r.url) for r in transport.requests] == [
+        f"http://{PUBLIC}/cat.png",
+        f"https://{PUBLIC}/cat.png",
+    ]
 
 
 async def test_redirect_without_location_refused() -> None:
