@@ -393,6 +393,39 @@ def kept_ids(text: str) -> frozenset[str]:
     return _page(text).kept
 
 
+def kept_ids_around(text: str, start: int, end: int) -> frozenset[str]:
+    """The ``kept_ids`` of ``text`` on the start tags that reach into ``start`` to ``end``, as
+    ``pieces_around`` finds them."""
+    kept = kept_ids(text)
+    if not kept:
+        return frozenset()
+    starts, ends, ids = _tag_ids(text)
+    found: set[str] = set()
+    index = bisect.bisect_right(ends, start)  # the first tag ending after `start`
+    while index < len(starts) and starts[index] < max(end, start + 1):
+        if ids[index] in kept:
+            found.add(ids[index])
+        index += 1
+    return frozenset(found)
+
+
+@functools.lru_cache(maxsize=2)
+def _tag_ids(text: str) -> tuple[list[int], list[int], list[str]]:
+    """Where each start tag of ``text`` with a ``bkmrk`` id starts and ends, and the id."""
+    spans: list[tuple[int, int]] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    ids: list[str] = []
+    for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        if isinstance(token, _Start):
+            value = dict(token.attributes).get("id", "")
+            if _bookstack_id("id", value):
+                starts.append(start)
+                ends.append(end)
+                ids.append(value)
+    return starts, ends, ids
+
+
 def _markup(text: str, ids: frozenset[str]) -> str:
     """``text`` as BookStack stores it, with only the ``bkmrk`` ids in ``ids`` kept, each
     where it first occurs: BookStack gives any later element with it a new one."""

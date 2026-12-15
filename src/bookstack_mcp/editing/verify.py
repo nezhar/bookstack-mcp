@@ -44,6 +44,7 @@ from bookstack_mcp.editing._markup import (
     exact_markup,
     given_ids,
     kept_ids,
+    kept_ids_around,
     markup,
     pieces_around,
     same_page,
@@ -147,6 +148,10 @@ class Checks:
     wrote, in page order (``element_ids``). When set, the stored text's elements must have
     just these, so an id on another element, or an element that keeps an id it should have
     lost, shows.
+
+    ``ids_kept`` is for HTML too: the ``bkmrk`` ids that BookStack keeps (``kept_ids``) on
+    the start tags edits wrote. Each must be on the stored page, so an edit of the text in
+    one, which shows nowhere else, is checked.
     """
 
     must_contain: list[str]
@@ -157,6 +162,7 @@ class Checks:
     must_show: list[str] = dataclasses.field(default_factory=list)
     ids_gone: frozenset[str] = frozenset()
     ids_given: tuple[str | None, ...] | None = None
+    ids_kept: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +242,8 @@ def checks_for_edits(
     text, so text that another edit of the chain put in an attribute does not stand in for
     it. And each ``bkmrk`` id that ``before`` or an edit holds, and BookStack does not give
     ``after``, must be off the stored page: an edit that takes an id away, or sets one that a
-    later edit takes away, may show nowhere else.
+    later edit takes away, may show nowhere else. Likewise each ``bkmrk`` id that BookStack
+    keeps on a start tag written at a change must be on it.
     """
     steps, places = _replay(before, after, edits)
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
@@ -301,10 +308,14 @@ def checks_for_edits(
         # Text in ids is no proof of where they are: each element of the stored page must
         # have the id BookStack gives it.
         ids_given = element_ids(after)
+    ids_kept: frozenset[str] = frozenset()
     if len(edits) > 1:
         grown, taken = _around(before, after, places, field)
         must_grow += grown
         must_not_contain += taken
+        # Where libxml2 may build the elements otherwise, its ids may not be where they seem.
+        if field == "html" and well_nested(after):
+            ids_kept = frozenset(i for a, b, _, _ in places for i in kept_ids_around(after, a, b))
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain,
@@ -314,6 +325,7 @@ def checks_for_edits(
         must_show=must_show,
         ids_gone=ids_gone,
         ids_given=ids_given,
+        ids_kept=ids_kept,
     )
 
 
@@ -585,8 +597,10 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     (counts,) = _counts([stored], [*checks.must_not_contain, *checks.must_grow], field)
     taken, grown = counts[: len(checks.must_not_contain)], counts[len(checks.must_not_contain) :]
     present = sum(1 for r, n in zip(checks.must_not_contain, taken, strict=True) if n > r.remaining)
-    if checks.ids_gone:
-        present += len(checks.ids_gone & bookstack_ids(stored))
+    if checks.ids_gone or checks.ids_kept:
+        ids = bookstack_ids(stored)
+        present += len(checks.ids_gone & ids)
+        missing += len(checks.ids_kept - ids)
     if checks.ids_given is not None:
         present += element_ids(stored) != checks.ids_given
     short = sum(1 for a, n in zip(checks.must_grow, grown, strict=True) if n < a.at_least)
