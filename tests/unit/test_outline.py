@@ -397,6 +397,13 @@ def test_heading_length_covers_the_heading_itself() -> None:
     assert headings(html, "html") == ['<h1 id="a">A</h1>', "<h2>B <!-- </h2> --></h2 >"]
 
 
+def test_headings_whose_code_spans_differ_in_spaces_are_told_apart() -> None:
+    outline = build_outline("# `a b`\n\n# `a  b`\n", "markdown")
+    assert [h.text for h in outline] == ["a b", "a  b"]
+    assert find_section(outline, "a b") is outline[0]
+    assert find_section(outline, "a  b") is outline[1]
+
+
 def test_setext_heading_takes_every_line_of_its_paragraph() -> None:
     text = "Intro\n\nLine one\nLine two\n---\nbody\n"
     [heading] = build_outline(text, "markdown")
@@ -774,6 +781,12 @@ def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
         ('## <span title="`">y</span> `z`', "y z"),
         ("## `<b>` <b>x</b>", "<b> x"),
         ("Title `a\nb` c\n---", "Title a b c"),
+        # A code span keeps its spaces, which BookStack shows as they are, a no-break space
+        # as a space; other runs of whitespace show as one space.
+        ("## `a  b`", "a  b"),
+        ("## x  `a\tb`  y", "x a\tb y"),
+        ("## `a\u00a0\u00a0b`", "a  b"),
+        ("`a  \nb`\n===", "a   b"),
         # A backslash at the end of a line is a hard break; before spaces, it is text.
         ("Step 1\\\nInstall\n===", "Step 1 Install"),
         ("Step 1 \\ \nInstall\n===", "Step 1 \\ Install"),

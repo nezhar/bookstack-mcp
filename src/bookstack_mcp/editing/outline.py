@@ -489,11 +489,9 @@ class _Paragraph:
         if "|" in line:
             self.last_pipe = len(self.lines)
         text = line.lstrip(" \t")
-        stripped = text.rstrip(" \t")
-        # A backslash before spaces at the end is text: without them it would escape the
-        # line ending, a hard break.
-        kept = stripped.endswith("\\") and stripped != text
-        self.lines.append(stripped + " " if kept else stripped)
+        # The spaces at the end stay: a code span shows them, and a backslash before them is
+        # text, where at the end of the line it would escape the line ending, a hard break.
+        self.lines.append(text)
         self.references.read(text)
 
     @property
@@ -1115,21 +1113,32 @@ def strip_html_comments(fragment: str) -> str:
 def _heading_text(source: str, rules: MarkdownRules) -> str:
     """Markdown heading text as BookStack shows it: a code span as its content, an escaped
     character as itself, an autolink as its address, raw HTML left out and entities decoded.
-    Other inline markup, such as emphasis or a link, stays as it is written."""
+    Other inline markup, such as emphasis or a link, stays as it is written.
+
+    Runs of whitespace show as one space, but in a code span, whose spaces BookStack shows
+    as they are (a no-break space as a space)."""
     last: dict[str, int] = {}  # where each terminator of raw HTML last occurs
     runs: dict[int, list[int]] = {}  # where the runs of backticks of each length start
     for run in _MD_BACKTICKS.finditer(source):
         runs.setdefault(run.end() - run.start(), []).append(run.start())
-    pieces: list[str] = []
+    parts: list[str] = []
+    pieces: list[str] = []  # what shows since the last code span
     copied = at = 0
     while (found := _MD_INLINE.search(source, at)) is not None:
         start = found.start()
         shown, at = _inline(source, start, rules, last, runs)
-        if shown is not None:
-            pieces += [source[copied:start], shown]
-            copied = at
+        if shown is None:
+            continue
+        pieces.append(source[copied:start])
+        if source[start] == "`":
+            parts += [_MD_SPACES.sub(" ", "".join(pieces)), shown.replace("\xa0", " ")]
+            pieces = []
+        else:
+            pieces.append(shown)
+        copied = at
     pieces.append(source[copied:])
-    return _MD_SPACES.sub(" ", "".join(pieces)).strip()
+    parts.append(_MD_SPACES.sub(" ", "".join(pieces)))
+    return "".join(parts).strip()
 
 
 def _inline(
