@@ -197,7 +197,7 @@ async def test_book_scope_follows_a_version_read_after_startup(
             while True:
                 result = await mcp.call_tool("search", args, raise_on_error=False)
                 text = result.content[0].text if result.is_error else ""
-                if "could not tell BookStack's version" not in text:
+                if "has not reported its version" not in text:
                     break
                 await asyncio.sleep(0.1)
     if corpus.scoped_search:

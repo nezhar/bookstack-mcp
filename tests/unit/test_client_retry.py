@@ -9,7 +9,7 @@ import contextlib
 import io
 import logging
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import httpx2
@@ -30,6 +30,25 @@ from .virtual_time import on_virtual_time, stall
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
 
+@pytest.fixture(autouse=True)
+async def ends_in_time() -> AsyncIterator[None]:
+    """Fail a test that would wait for good, as on a sleep whose waiter is never told it
+    ended: the fake clocks here take no real time, so after 10 s every task of the test's
+    loop is cancelled. (A test on its own virtual-time loop fails as that loop would wait.)"""
+    loop = asyncio.get_running_loop()
+    stuck: list[bool] = []
+
+    def cancel_all() -> None:
+        stuck.append(True)
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+
+    watchdog = loop.call_later(10, cancel_all)
+    yield
+    watchdog.cancel()
+    assert not stuck, "the test did not end within 10 s"
+
+
 class FakeTime:
     """A clock that only moves when something sleeps."""
 
@@ -46,7 +65,11 @@ class FakeTime:
 
 
 class GatedTime(FakeTime):
-    """A clock whose sleeps block until the test opens the gate, so that waiters overlap."""
+    """A clock whose sleeps block until the test opens the gate, so that waiters overlap.
+
+    A sleep the gate stays shut on fails after 10 s, so that a request that never ends (one
+    that took its cancel back) fails its test, rather than hanging it or its teardown.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -54,7 +77,8 @@ class GatedTime(FakeTime):
 
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
-        await self.gate.wait()
+        async with asyncio.timeout(10):
+            await self.gate.wait()
 
 
 class JumpyTime(FakeTime):
@@ -511,6 +535,13 @@ async def test_upload_503_is_not_retried() -> None:
 # Rate limiter.
 
 
+async def ended(*cancelled: asyncio.Future[Any]) -> None:
+    """Wait until the cancelled requests end; fail should one take its cancel back and sleep
+    on, as on a gate not yet open."""
+    _, pending = await asyncio.wait(cancelled, timeout=2)
+    assert not pending, f"{len(pending)} cancelled request(s) did not end"
+
+
 async def test_bucket_allows_burst_of_10_then_one_every_0_4_s() -> None:
     fake = FakeTime()
     bucket = TokenBucket(150, clock=fake.clock, sleep=fake.sleep)
@@ -645,32 +676,33 @@ async def test_cancelled_waiters_give_their_slots_back() -> None:
     await asyncio.sleep(0)  # all 25 wait for their slots
     for waiter in waiters:
         waiter.cancel()
-    await asyncio.gather(*waiters, return_exceptions=True)
+    await ended(*waiters)
     gated.gate.set()
     # As if they had never queued: the next request waits one interval, not 26.
     assert await bucket.acquire() == pytest.approx(0.4)
 
 
-async def test_a_slot_freed_inside_the_queue_goes_to_the_next_request() -> None:
+async def test_a_slot_freed_inside_the_queue_moves_the_requests_behind_it_forward() -> None:
     gated = GatedTime()
     bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
     assert await bucket.acquire() == 0
     first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
     await asyncio.sleep(0)  # slots in 1, 2 and 3 s
     second.cancel()
-    await asyncio.gather(second, return_exceptions=True)
+    await ended(second)
     late = asyncio.create_task(bucket.acquire())
     await asyncio.sleep(0)
     gated.gate.set()
-    # The late request takes the cancelled slot in 2 s instead of a new one in 4 s.
+    # The third request moves into the cancelled slot in 2 s, and the late one gets the
+    # slot in 3 s that this frees, not a new one in 4 s.
     assert await asyncio.gather(first, third, late) == [
         pytest.approx(1.0),
-        pytest.approx(3.0),
         pytest.approx(2.0),
+        pytest.approx(3.0),
     ]
 
 
-async def test_a_request_in_a_freed_slot_goes_before_the_requests_behind_it() -> None:
+async def test_a_request_behind_a_freed_slot_goes_before_a_new_one() -> None:
     gated = GatedTime()
     bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
     went: list[str] = []
@@ -683,12 +715,172 @@ async def test_a_request_in_a_freed_slot_goes_before_the_requests_behind_it() ->
     first, second, third = (asyncio.create_task(request(n)) for n in ("1st", "2nd", "3rd"))
     await asyncio.sleep(0)  # slots in 1, 2 and 3 s
     second.cancel()
-    await asyncio.gather(second, return_exceptions=True)
-    late = asyncio.create_task(request("late"))  # takes the slot in 2 s
+    await ended(second)
+    late = asyncio.create_task(request("late"))
     await asyncio.sleep(0)
-    gated.gate.set()  # all wake at once, the third before the late one
+    gated.gate.set()  # all wake at once
     await asyncio.gather(first, third, late)
-    assert went == ["1st", "late", "3rd"]
+    assert went == ["1st", "3rd", "late"]
+
+
+def test_slots_freed_inside_the_queue_cost_no_time() -> None:
+    # 1 request a second; nine wait for their slots at 1 to 9 s, and three of them are
+    # cancelled. The six left move forward and go at 1 to 6 s, in their order, rather than
+    # at their own slots with gaps between; the next request gets the slot at 7 s.
+    async def main() -> tuple[dict[int, float], float]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(60, burst=1, clock=loop.time)
+        went: dict[int, float] = {}
+
+        async def request(number: int) -> None:
+            await bucket.acquire()
+            went[number] = loop.time()
+
+        await bucket.acquire()  # goes at 0 s
+        waiting = {n: asyncio.create_task(request(n)) for n in range(1, 10)}
+        await asyncio.sleep(0.5)
+        for number in (2, 5, 6):
+            waiting.pop(number).cancel()
+        await asyncio.gather(*waiting.values())
+        await bucket.acquire()
+        return went, loop.time()
+
+    went, next_went = on_virtual_time(main)
+    assert list(went) == [1, 3, 4, 7, 8, 9]
+    assert list(went.values()) == pytest.approx([1, 2, 3, 4, 5, 6])
+    assert next_went == pytest.approx(7)
+
+
+def test_slots_given_back_one_by_one_cost_few_sleeps() -> None:
+    # 1 request a second; 400 wait for their slots at 1 to 400 s, and the first 200 are
+    # cancelled one after the other, each in a loop pass of its own. Every cancel moves all
+    # the requests behind it one slot forward, but wakes only the first of them, to sleep
+    # until its new time; each of the others is woken by the one ahead of it as that one
+    # wakes. So the 200 left go at 1 to 200 s, with at most two sleeps per request (waking
+    # all of them on every cancel starts some 30,000).
+    async def main() -> tuple[list[float], int]:
+        loop = asyncio.get_running_loop()
+        sleeps = 0
+
+        async def sleep(seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+            await asyncio.sleep(seconds)
+
+        bucket = TokenBucket(60, burst=1, clock=loop.time, sleep=sleep)
+        went: list[float] = []
+
+        async def request() -> None:
+            await bucket.acquire()
+            went.append(loop.time())
+
+        await bucket.acquire()  # goes at 0 s
+        waiting = [asyncio.create_task(request()) for _ in range(400)]
+        await asyncio.sleep(0)
+        for task in waiting[:200]:
+            task.cancel()
+            await asyncio.sleep(0)
+        async with asyncio.timeout(1000):
+            await asyncio.gather(*waiting, return_exceptions=True)
+        return went, sleeps
+
+    went, sleeps = on_virtual_time(main)
+    assert went == pytest.approx([float(second) for second in range(1, 201)])
+    assert sleeps <= 2 * 400
+
+
+def test_a_request_that_stops_a_sleep_leaves_no_sleep_behind() -> None:
+    # 1 request a second; four wait for their slots at 1 to 4 s. The first and the fourth
+    # are cancelled, so the second and third move forward, to 1 and 2 s, and sleep anew. The
+    # sleeps they stopped end with them, rather than run on until the old times: once the
+    # third has gone, at 2 s, no task is left but the test's.
+    async def main() -> tuple[float, set[asyncio.Task[Any]]]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(60, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        waiting = [asyncio.create_task(bucket.acquire()) for _ in range(4)]
+        await asyncio.sleep(0.5)
+        waiting[0].cancel()
+        waiting[3].cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        went = loop.time()
+        await asyncio.sleep(0)  # let the sleeps stopped last end
+        return went, asyncio.all_tasks() - {asyncio.current_task()}
+
+    went, left = on_virtual_time(main)
+    assert went == pytest.approx(2)
+    assert left == set()
+
+
+@pytest.mark.parametrize("moved_first", [False, True])
+async def test_a_request_cancelled_while_its_slot_moves_forward_is_still_cancelled(
+    moved_first: bool,
+) -> None:
+    # The first request is cancelled, so the second and third move forward (the second is
+    # woken for it); the third is cancelled too, before or after that move. It must end
+    # cancelled, and the second must go in the first one's slot.
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
+    await asyncio.sleep(0)  # slots in 1, 2 and 3 s
+    first.cancel()
+    if moved_first:
+        await ended(first)
+    third.cancel()
+    await ended(first, third)
+    assert first.cancelled()
+    assert third.cancelled()
+    gated.gate.set()
+    assert await second == pytest.approx(1.0)
+    assert await bucket.acquire() == pytest.approx(2.0)  # both other slots were given back
+
+
+async def test_a_request_cancelled_before_its_slot_moves_forward_is_still_cancelled() -> None:
+    # A request cancels its own task and then asks for a slot, as code does that cancels
+    # itself and awaits once more; before it resumes, the request ahead of it is cancelled
+    # too, so it moves into that one's slot. Both cancels reach it as one: moving it must
+    # not take its own back and let it go.
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=gated.clock, sleep=gated.sleep)
+    assert await bucket.acquire() == 0
+    ahead = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)  # its slot is in 1 s
+
+    async def cancelled_then_waits() -> float | None:
+        ahead.cancel()  # it gives its slot back before this one resumes
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return await bucket.acquire()  # its slot is in 2 s, then in 1 s
+
+    request = asyncio.create_task(cancelled_then_waits())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    gated.gate.set()
+    await ended(ahead, request)
+    assert ahead.cancelled()
+    assert request.cancelled()
+    assert await bucket.acquire() == pytest.approx(1.0)  # both slots were given back
+
+
+async def test_a_slot_held_outside_reserve_keeps_the_requests_behind_it_in_place() -> None:
+    # Slots at 0 s (given back), 0 s (reserved, not yet used) and 1 s (waiting). The waiting
+    # request does not move past the held slot, and a new request does not take the
+    # given-back slot ahead of it either: it queues behind, at 2 s.
+    gated = GatedTime()
+    bucket = TokenBucket(60, burst=2, clock=gated.clock, sleep=gated.sleep)
+    given_back, held = await bucket.reserve(), await bucket.reserve()
+    assert given_back is not None and held is not None
+    waiting = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)
+    bucket.release(given_back)
+    bucket.release(given_back)  # a second time changes nothing
+    new = asyncio.create_task(bucket.acquire())
+    await asyncio.sleep(0)
+    gated.gate.set()
+    bucket.use(held)
+    assert await asyncio.gather(waiting, new) == [pytest.approx(1.0), pytest.approx(2.0)]
 
 
 async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
@@ -700,6 +892,7 @@ async def test_a_cancelled_call_gives_its_queued_slots_back() -> None:
         call = asyncio.gather(*(client.get_json("/books") for _ in range(30)))
         await asyncio.sleep(0)  # all 30 wait for their slots
         call.cancel()
+        await ended(call)
         with pytest.raises(asyncio.CancelledError):
             await call
         gated.gate.set()
@@ -828,12 +1021,122 @@ def test_a_bounded_wait_gives_up_while_a_request_ahead_still_waits() -> None:
     assert next_went == pytest.approx(220)  # a minute after the late one went at 160 s
 
 
+def test_a_bounded_wait_moved_past_its_bound_gives_up_at_once() -> None:
+    # 2 requests a minute; the request with the slot at 30 s wakes 45 s late, so the one at
+    # 60 s goes at 75 s too, and the one at 90 s is held to 135 s. A retry with 120 s of
+    # budget, asking at 1 s, has the slot at 120 s. When the request held to 135 s is
+    # cancelled, the retry moves into its place and time, past its budget: it gives up then,
+    # at 100 s, instead of when its own slot comes.
+    async def main() -> tuple[Any, float]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(2, burst=1, clock=loop.time, sleep=late_by(45))
+        await bucket.acquire()  # goes at 0 s
+        queued = [asyncio.create_task(bucket.acquire()) for _ in range(3)]  # 30, 60, 90 s
+        await asyncio.sleep(1)
+        retry = asyncio.create_task(bucket.reserve(max_wait=120))  # 120 s
+        await asyncio.sleep(99)
+        queued[2].cancel()
+        slot = await retry
+        gave_up = loop.time()
+        await asyncio.gather(*queued, return_exceptions=True)
+        return slot, gave_up
+
+    slot, gave_up = on_virtual_time(main)
+    assert slot is None
+    assert gave_up == pytest.approx(100)
+
+
+def test_a_request_moved_later_as_it_wakes_late_waits_only_for_what_is_left() -> None:
+    # 1 request a minute; slots at 60, 120 and 180 s, and a stall to 150 s: request 1 goes
+    # then, and request 2 is held to 210 s. The loop stalls again, to 215 s; in that pass
+    # request 2 is cancelled and request 3's sleep, due at 180 s, ends, so request 3 moves
+    # into the slot held to 210 s as it wakes. That has passed, and the minute lets it go:
+    # it goes at 215 s, not 30 s later (210 s less its old 180 s).
+    async def main() -> float:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        first, second, third = (asyncio.create_task(bucket.acquire()) for _ in range(3))
+        await asyncio.sleep(0)
+        stall(150)
+        await asyncio.sleep(1)  # request 1 went at 150 s; request 2 is held to 210 s
+
+        async def cancel_second() -> None:
+            await asyncio.sleep(179.99 - loop.time())  # due just before request 3's sleep
+            second.cancel()
+
+        cancelling = asyncio.create_task(cancel_second())
+        await asyncio.sleep(0)
+        stall(215 - loop.time())
+        await asyncio.gather(first, second, cancelling, return_exceptions=True)
+        await third
+        return loop.time()
+
+    assert on_virtual_time(main) == pytest.approx(215)
+
+
+def test_an_awake_request_is_not_overtaken_when_the_one_ahead_is_cancelled() -> None:
+    # 1 request a minute, and a stall to 250 s: request 1 goes, request 2 is held to 310 s,
+    # and request 3, awake, waits for request 2. Request 2 is cancelled, and a new request
+    # comes: request 3 moves into the freed slot and goes at 310 s, the new one after it.
+    async def main() -> dict[str, float]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        went: dict[str, float] = {}
+
+        async def request(name: str) -> None:
+            await bucket.acquire()
+            went[name] = loop.time()
+
+        await request("0")
+        waiting = {n: asyncio.create_task(request(n)) for n in ("1", "2", "3")}
+        await asyncio.sleep(0)  # slots at 60, 120 and 180 s
+        stall(250)
+        await asyncio.sleep(5)
+        waiting.pop("2").cancel()
+        await asyncio.sleep(0)
+        new = asyncio.create_task(request("new"))
+        await asyncio.gather(new, *waiting.values())
+        return went
+
+    went = on_virtual_time(main)
+    assert list(went) == ["0", "1", "3", "new"]
+    assert went == pytest.approx({"0": 0, "1": 250, "3": 310, "new": 370})
+
+
+def test_a_request_moved_twice_past_a_stall_reports_its_wait_from_when_it_asked() -> None:
+    # 1 request a minute; slots at 60, 120, 180 and 240 s, and a stall to 200 s: request 1
+    # goes then, request 2 is held to 260 s, request 3, awake, waits for it, and request 4
+    # still sleeps. Requests 3 and 2 are cancelled at once: request 4 moves into the slot at
+    # 180 s, already past, and then into the one held to 260 s. It goes at 260 s, and waited
+    # 260 s since it asked, which is what a retry counts against its budget.
+    async def main() -> tuple[float, float | None]:
+        loop = asyncio.get_running_loop()
+        bucket = TokenBucket(1, burst=1, clock=loop.time)
+        await bucket.acquire()  # goes at 0 s
+        queued = [asyncio.create_task(bucket.acquire()) for _ in range(4)]
+        await asyncio.sleep(0)
+        stall(200)
+        await asyncio.sleep(1)
+        queued[2].cancel()
+        queued[1].cancel()
+        await asyncio.gather(*queued[1:3], return_exceptions=True)
+        waited = await queued[3]
+        return loop.time(), waited
+
+    went, waited = on_virtual_time(main)
+    assert went == pytest.approx(260)
+    assert waited == pytest.approx(260)
+
+
 @pytest.mark.parametrize("ticks", [0, 1, 2])
-def test_a_bounded_wait_queues_behind_a_new_request_in_a_freed_slot_ahead(ticks: int) -> None:
+def test_a_bounded_wait_is_not_overtaken_by_a_new_request_when_the_one_ahead_is_cancelled(
+    ticks: int,
+) -> None:
     # 1 request a minute, and a stall to 250 s: request 1 goes, request 2 is held to 310 s,
     # and a request with a long budget waits for request 2. Request 2 is cancelled, and a
-    # new request takes its slot before the waiting one resumes: the waiting one queues
-    # behind the new request and goes a minute after it, instead of giving up.
+    # new request comes before the waiting one resumes, or after: the waiting one takes the
+    # freed slot and goes at 310 s, instead of giving up or queueing behind the new one.
     async def main() -> tuple[Any, dict[str, float]]:
         loop = asyncio.get_running_loop()
         bucket = TokenBucket(1, burst=1, clock=loop.time)
@@ -860,7 +1163,7 @@ def test_a_bounded_wait_queues_behind_a_new_request_in_a_freed_slot_ahead(ticks:
         second.cancel()
         for _ in range(ticks):
             await asyncio.sleep(0)
-        new = asyncio.create_task(request("new"))  # takes the slot at 310 s
+        new = asyncio.create_task(request("new"))
         slot = await waiting
         await asyncio.gather(first, new)
         await asyncio.gather(second, return_exceptions=True)
@@ -868,7 +1171,7 @@ def test_a_bounded_wait_queues_behind_a_new_request_in_a_freed_slot_ahead(ticks:
 
     slot, went = on_virtual_time(main)
     assert slot is not None
-    assert went == pytest.approx({"0": 0, "1": 250, "new": 310, "bounded": 370})
+    assert went == pytest.approx({"0": 0, "1": 250, "bounded": 310, "new": 370})
 
 
 @pytest.mark.parametrize(("rpm", "burst"), [(5, 10), (12, 3), (60, 1), (150, 10)])
@@ -981,12 +1284,15 @@ def test_no_minute_holds_more_than_the_rate_through_stalls_and_late_wakeups(
     assert all(b - a >= WINDOW_S - 1e-6 for a, b in zip(sent, sent[rpm:], strict=False))
 
 
+@pytest.mark.parametrize("cancelled", [0.0, 0.2])
 @pytest.mark.parametrize("seed", range(4))
-def test_requests_leave_in_the_order_they_came_through_stalls(seed: int) -> None:
+def test_requests_leave_in_the_order_they_came_through_stalls(seed: int, cancelled: float) -> None:
     # After a stall, the requests held back by the minute's cap all wake at once; the
-    # earliest must still go first, and a request that comes meanwhile must queue behind.
+    # earliest must still go first, and a request that comes meanwhile must queue behind,
+    # also when some of those waiting are cancelled and give their slots back.
     rng = random.Random(seed)  # noqa: S311 - test data, not crypto
     order: list[int] = []
+    sent: list[float] = []
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
@@ -995,6 +1301,11 @@ def test_requests_leave_in_the_order_they_came_through_stalls(seed: int) -> None
         async def request(number: int) -> None:
             await bucket.acquire()
             order.append(number)
+            sent.append(loop.time())
+
+        async def cancel_later(waiting: asyncio.Task[None]) -> None:
+            await asyncio.sleep(rng.uniform(0, 40))
+            waiting.cancel()
 
         async def stalls() -> None:
             while True:
@@ -1002,16 +1313,20 @@ def test_requests_leave_in_the_order_they_came_through_stalls(seed: int) -> None
                 stall(rng.uniform(0, 4))
 
         stalling = asyncio.create_task(stalls())
-        requests = []
+        requests, cancels = [], []
         for number in range(600):
             await asyncio.sleep(rng.expovariate(150 / 60 * 1.5))  # faster than the rate
             requests.append(asyncio.create_task(request(number)))
+            if rng.random() < cancelled:
+                cancels.append(asyncio.create_task(cancel_later(requests[-1])))
         async with asyncio.timeout(DAY_S):
-            await asyncio.gather(*requests)
+            await asyncio.gather(*requests, *cancels, return_exceptions=True)
         stalling.cancel()
 
     on_virtual_time(main)
+    assert len(order) > 400
     assert order == sorted(order)
+    assert all(b - a >= WINDOW_S - 1e-6 for a, b in zip(sent, sent[150:], strict=False))
 
 
 # -- requests BookStack may still be working on ---------------------------------------------

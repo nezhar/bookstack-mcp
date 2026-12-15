@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 from types import SimpleNamespace
 from typing import Annotated, Any
 
+import httpx2
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -27,8 +29,9 @@ from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
 from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, ToolListAnnouncer, build_server
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
+from bookstack_mcp.tools.create_page import create_page
 
-from .conftest import FakeBookStack, MakeServer, make_settings, system_info
+from .conftest import FakeBookStack, MakeServer, RegistryCheck, make_settings, system_info
 
 
 class BookName(BaseModel):
@@ -407,13 +410,17 @@ class LateVersion:
     """Stands in for asking BookStack for its version after startup; answers once the test
     says so."""
 
-    def __init__(self, version: str = "v26.09.2") -> None:
+    def __init__(self, version: str = "v26.09.2", base_url: str | None = None) -> None:
         self.version = version
+        self.base_url = base_url
         self.answer = asyncio.Event()
 
     async def __call__(self) -> SystemInfo | None:
         await self.answer.wait()
-        return system_info(self.version)
+        system = system_info(self.version)
+        if self.base_url is not None:
+            system = system.model_copy(update={"base_url": self.base_url})
+        return system
 
 
 class ToolListChanges:
@@ -744,3 +751,109 @@ async def test_a_failing_version_probe_is_logged_with_its_traceback(
     assert isinstance(record.exc_info[1], RuntimeError)
     assert record.exc_info[2] is not None  # the traceback
     assert version == "v26.05.0"
+
+
+# -- a call that spans the switch ----------------------------------------------------------
+
+WIKI_URL = "https://wiki.example.com"
+"""BookStack's own base URL (its APP_URL) in these tests, unlike BOOKSTACK_URL."""
+
+
+@tool(Toolset.CORE)
+async def version_around_a_request(deps: Deps = CurrentDeps()) -> list[str]:
+    """The BookStack version before and after a request, and a link made after it."""
+    before = deps.system.version
+    await deps.client.get_json("/books/1")
+    return [before, deps.system.version, deps.links.book("handbook")]
+
+
+def switch_while_answering(
+    server: Any, late: LateVersion, registry_check: RegistryCheck, answer: dict[str, Any]
+) -> None:
+    """Make the fake BookStack hold back its answer to every request until the server has
+    switched to the version `late` reports, so a call that sends one spans the switch."""
+    announcer = announcer_of(server)
+    assert announcer is not None
+
+    async def answer_after_the_switch(_request: httpx2.Request) -> httpx2.Response:
+        late.answer.set()
+        await until(lambda: not announcer.listening)
+        return httpx2.Response(200, json=answer)
+
+    registry_check.handler = answer_after_the_switch
+
+
+async def test_a_call_that_spans_the_switch_keeps_the_version_it_started_with(
+    bookstack_client: BookStackClient, registry_check: RegistryCheck
+) -> None:
+    late = LateVersion(base_url=WIKI_URL)
+    server = started_without_version(bookstack_client, [version_around_a_request], late)
+    switch_while_answering(server, late, registry_check, {"id": 1, "name": "Handbook"})
+    async with asyncio.timeout(5), Client(server) as mcp:
+        during = (await mcp.call_tool("version_around_a_request", {})).data
+        after = (await mcp.call_tool("version_around_a_request", {})).data
+    assert during == ["v26.05.0", "v26.05.0", "https://docs.example.com/books/handbook"]
+    assert after == ["v26.09.2", "v26.09.2", f"{WIKI_URL}/books/handbook"]
+
+
+async def test_create_page_across_the_switch_links_as_it_decided_the_changelog(
+    bookstack_client: BookStackClient, registry_check: RegistryCheck
+) -> None:
+    # The changelog is left out on the assumed 26.05; the switch to 26.09 on BookStack's own
+    # base URL lands while BookStack creates the page. The link stays on the assumed one too.
+    late = LateVersion(base_url=WIKI_URL)
+    server = started_without_version(bookstack_client, [create_page], late)
+    page = {
+        "id": 7,
+        "name": "Runbook",
+        "book_id": 2,
+        "chapter_id": 0,
+        "editor": "markdown",
+        "markdown": "# Hi",
+        "raw_html": "<h1>Hi</h1>",
+        "updated_at": "2026-10-30T10:00:00.000000Z",
+    }
+    switch_while_answering(server, late, registry_check, page)
+    args = {"name": "Runbook", "book_id": 2, "markdown": "# Hi", "changelog": "First draft"}
+    async with asyncio.timeout(5), Client(server) as mcp:
+        during = (await mcp.call_tool("create_page", args)).structured_content
+        after = (await mcp.call_tool("create_page", args)).structured_content
+    assert during is not None and after is not None
+    assert during["url"] == "https://docs.example.com/link/7"
+    assert any("changelog was not saved" in note for note in during["notes"])
+    assert after["url"] == f"{WIKI_URL}/link/7"
+    assert not any("changelog" in note for note in after["notes"])
+
+
+async def test_an_answer_after_startup_without_a_version_moves_only_the_links(
+    bookstack_client: BookStackClient,
+    fake_bookstack: FakeBookStack,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # `late_system` gives the assumed version on BookStack's own base URL for an answer that is
+    # not a version number, as startup does: links move, the tools stay as they were.
+    caplog.set_level(logging.INFO)
+    settings = make_settings()
+    answered = fallback_system(settings).model_copy(update={"base_url": WIKI_URL})
+
+    async def late() -> SystemInfo | None:
+        return answered
+
+    changes = ToolListChanges()
+    server = build_server(
+        settings,
+        bookstack_client,
+        fallback_system(settings),
+        tools=[*ALL, version_around_a_request],
+        late_system=late,
+    )
+    announcer = announcer_of(server)
+    assert announcer is not None
+    fake_bookstack.add("GET", "/api/books/1", {"id": 1, "name": "Handbook"})
+    async with asyncio.timeout(5), Client(server, mode="legacy", message_handler=changes) as mcp:
+        await until(lambda: not announcer.listening)
+        result = (await mcp.call_tool("version_around_a_request", {})).data
+        assert "search_in_book" not in await tool_names(mcp)
+    assert result == ["v26.05.0", "v26.05.0", f"{WIKI_URL}/books/handbook"]
+    assert changes.count == 0
+    assert any("keeping the assumed version" in r.getMessage() for r in caplog.records)

@@ -162,7 +162,8 @@ class Deps:
     client: BookStackClient
     system: SystemInfo
     """`/api/system` as read at startup, or the fallback when BookStack did not answer in
-    time; a later answer replaces the fallback (see `switch_system`)."""
+    time; a later answer replaces the fallback (see `switch_system`). A call reads it from
+    its own snapshot (`snapshot`), so it works with one version from start to end."""
     scope: Scope
     """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
@@ -186,21 +187,28 @@ class Deps:
 
     def switch_system(self, system: SystemInfo) -> None:
         """Work with `system` from now on: the server calls this when BookStack reports its
-        version after startup. Tools read `system`, `features` and `links` when they use
-        them, so the next call works with the new version."""
+        version after startup. Calls already running keep their snapshot's version; the
+        next call works with the new one."""
         object.__setattr__(self, "system", system)
+
+    def snapshot(self) -> Deps:
+        """These deps as they are now, for one call: a later `switch_system` leaves the copy
+        alone, so a call that spans the switch does not mix the two versions (a decision on
+        one, its note or link on the other). The client, scope and locks are shared."""
+        return dataclasses.replace(self)
 
 
 def get_deps() -> Deps:
-    """The `Deps` of the running server, from its lifespan context."""
+    """A snapshot (`Deps.snapshot`) of the running server's `Deps`, from its lifespan context."""
     deps = get_context().lifespan_context.get(DEPS_KEY)
     if not isinstance(deps, Deps):
         raise RuntimeError("the server was not built with build_server()")
-    return deps
+    return deps.snapshot()
 
 
 def CurrentDeps() -> Deps:
-    """Parameter default that injects `Deps`. FastMCP hides it from the tool's schema."""
+    """Parameter default that injects `Deps`, a snapshot taken as the call starts. FastMCP
+    hides it from the tool's schema."""
     return Depends(get_deps)
 
 

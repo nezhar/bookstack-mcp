@@ -117,7 +117,9 @@ async def rename_page(
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
-  hides the parameter from the schema. Never use module globals for these.
+  hides the parameter from the schema. Never use module globals for these. Each call gets a
+  snapshot taken as it starts (`Deps.snapshot`), so a call that spans that replacement works
+  with one version throughout; pass the call's `deps` on to helpers.
 - Endpoints: build request paths from `client/endpoints.py` (`PAGES_READ.path(page_id)`).
   A new endpoint, or a new field sent to one, goes there first, with the `Features` flag
   a version needs for it: the protocol tests fail a request the registry does not list for

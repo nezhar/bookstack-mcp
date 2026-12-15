@@ -650,10 +650,22 @@ def test_asking_again_waits_as_long_as_retry_after_asks(status: int) -> None:
     assert answered == requests[1]
 
 
-async def test_asking_again_keeps_the_assumed_version_for_an_answer_that_is_not_one(
+async def test_asking_again_takes_an_answer_that_is_not_a_version_as_startup_does(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    dev = httpx2.Response(200, json=SYSTEM | {"version": "dev-main"})
+    # BookStack answers on its own base URL (its APP_URL), not the one the server reaches it
+    # on, with a version that is not a version number: the assumed version, on its base URL.
+    dev = httpx2.Response(
+        200, json=SYSTEM | {"version": "dev-main", "base_url": "https://wiki.example.com"}
+    )
     async with client_for(lambda _request: dev) as client:
-        assert await cli.late_system(settings(), client) is None
-    assert any("not a version number" in r.getMessage() for r in caplog.records)
+        late = await cli.late_system(settings(), client)
+        at_startup = await cli.startup_system(settings(), client)
+    assert late is not None
+    assert late == at_startup
+    assert late.version == "v26.05.0"
+    assert late.version_assumed
+    assert late.base_url == "https://wiki.example.com"
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert all("not a version number" in warning for warning in warnings)
