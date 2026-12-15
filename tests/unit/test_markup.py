@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import _page, markup, same_page
+from bookstack_mcp.editing._markup import _page, markup, pieces_around, same_page, start_tags
 from bookstack_mcp.editing.verify import Checks, verify
 
 from .growth import assert_linear
@@ -23,6 +23,16 @@ from .growth import assert_linear
         # libxml2 knows HTML 4's named references: no others, and `&lang;` as U+2329.
         ("&AMP; &check; &lang; &apos;", "&amp;AMP; &amp;check; \u2329 '"),
         ('<p title="&AMP; &lang;">x</p>', '<p title="&amp;AMP; \u2329">x</p>'),
+        # A numeric one as the character it numbers, 128 to 159 too, or nothing where XML
+        # does not allow that character.
+        (
+            "&#128;&#x9F; &#0;&#00;&#x0;&#1;&#12;&#xD800;&#xFFFE;&#x110000;&#99999999;x",
+            "\x80\x9f x",
+        ),
+        (
+            '<p title="&#150;&#x7F;&#xFDD0;&#x10FFFF;">x</p>',
+            '<p title="\x96\x7f\ufdd0\U0010ffff">x</p>',
+        ),
         ('<input type=checkbox checked="checked">', '<input type="checkbox" checked="">'),
         ('<a href=" a b" name="x y">l</a>', '<a href="a%20b" name="x%20y">l</a>'),
         ('<p class="a" class="b">x</p>', '<p class="a">x</p>'),
@@ -36,6 +46,15 @@ from .growth import assert_linear
 )
 def test_markup_undoes_bookstacks_rewrites_only(text: str, expected: str) -> None:
     assert markup(text) == expected
+
+
+def test_page_with_a_reference_from_128_to_159_is_the_page_bookstack_stores() -> None:
+    sent = '<h2>X&#128;Y</h2><p><a href="#bkmrk-h" title="t&#128;">to</a></p>'
+    stored = (
+        '<h2 id="bkmrk-x%C2%80y">X\x80Y</h2>'
+        '<p id="bkmrk-to"><a href="#bkmrk-h" title="t\x80">to</a></p>'
+    )
+    assert same_page(stored, sent)
 
 
 @pytest.mark.parametrize(
@@ -306,3 +325,49 @@ def test_pages_are_compared_in_linear_time(page: Callable[[int], str]) -> None:
 )
 def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
     assert markup(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "end", "pieces"),
+    [
+        # The text pieces that reach into the span or touch it, and the start tags in it.
+        ("<p>a</p><p>x &lt;y&gt;  &amp; z</p>", 11, 12, [("x &lt;y> &amp; z", True)]),
+        ("<p>a</p><p>b</p>", 4, 4, [("a", True)]),
+        ("<p>a</p><p>b</p>", 8, 8, [("<p>", False)]),
+        ('<p id="bkmrk-x" class="c">a</p>', 0, 30, [('<p class="c">', False), ("a", True)]),
+        ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
+        # Start tags without what BookStack may change: ids and in-page links' targets.
+        ("<p class=c>a<br/></p>", 0, 17, [('<p class="c">', False), ("a", True), ("<br>", False)]),
+        (
+            '<p id="mine">a</p><a href="#top">b</a>',
+            0,
+            38,
+            [("<p>", False), ("a", True), ('<a href="#">', False), ("b", True)],
+        ),
+        # Not embedded images, whose source BookStack replaces, nor tags or text libxml2 may
+        # read otherwise.
+        ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, []),
+        ("<p title=it's>a</p>", 0, 19, [("a", True)]),
+        ('<p a="b"c>a</p>', 0, 15, [("a", True)]),
+        ("<p>a &#x</p>", 3, 8, []),
+        ("<p>b </ c</p>", 3, 9, []),
+        ("<p>  </p>", 3, 5, []),
+    ],
+)
+def test_pieces_around_a_change(
+    text: str, start: int, end: int, pieces: list[tuple[str, bool]]
+) -> None:
+    assert pieces_around(text, start, end) == pieces
+
+
+def test_start_tags_are_counted_without_what_bookstack_may_change() -> None:
+    tags = start_tags(
+        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z</p>'
+        '<a href=" #top" title=t>a</a><img src="/i.png" alt="x"/>'
+    )
+    assert tags == {
+        "<p>": 2,
+        '<p class="c">': 1,
+        '<a href="#" title="t">': 1,
+        '<img src="/i.png" alt="x">': 1,
+    }

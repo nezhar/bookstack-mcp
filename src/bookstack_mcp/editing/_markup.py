@@ -9,6 +9,7 @@ is text, ``<b>`` is a tag, and a no-break space is not a space.
 """
 
 import bisect
+import collections
 import functools
 import html
 import html.entities
@@ -91,6 +92,14 @@ _PCRE_SPACE = " \t\n\x0b\x0c\r"
 _PCRE_SPACES = re.compile(r"[ \t\n\x0b\x0c\r]+")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _ESCAPED = re.compile(r"&(?:amp|lt);")
+# A `&#` that starts no numeric character reference.
+_BAD_NUMERIC = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
+# A start tag written plainly: a name, then attributes with a value in quotes, one without
+# or none, and maybe the slash of an empty element.
+_PLAIN_TAG = re.compile(
+    r"<[A-Za-z][A-Za-z0-9]*"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*\s*/?>"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +167,74 @@ def shown_text(text: str) -> str:
         if isinstance(token, _Text)
     )
     return _SPACE.sub(" ", shown).strip()
+
+
+def pieces_around(text: str, start: int, end: int) -> list[tuple[str, bool]]:
+    """The whole pieces of ``text`` around ``start`` to ``end`` that read the same once
+    BookStack has stored ``text``: each text piece (from one tag, comment or declaration to
+    the next) that reaches into or touches that span, as text that shows what it shows
+    (``True``), and each start tag that reaches into it, as ``start_tags`` counts it
+    (``False``). Text libxml2 may read otherwise, text showing only whitespace, and start
+    tags BookStack or libxml2 may change are left out."""
+    forms, starts, ends = _pieces(text)
+    found: list[tuple[str, bool]] = []
+    index = bisect.bisect_left(ends, start)  # the first piece ending at `start` or later
+    while index < len(forms) and starts[index] <= end:
+        form = forms[index]
+        inside = starts[index] < max(end, start + 1) and ends[index] > start
+        if form is not None and (form[1] or inside):
+            found.append(form)
+        index += 1
+    return found
+
+
+@functools.lru_cache(maxsize=2)
+def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[int]]:
+    """``pieces_around``'s form of each token of ``text``, and where each starts and ends."""
+    spans: list[tuple[int, int]] = []
+    forms: list[tuple[str, bool] | None] = []
+    for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        raw = text[start:end]
+        form: tuple[str, bool] | None = None
+        # libxml2 reads the text after markup left open otherwise, and drops a `</` that
+        # starts no end tag and a `&#` that starts no character reference.
+        if isinstance(token, _Text) and not (
+            _MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw)
+        ):
+            shown = _SPACE.sub(" ", token.text).strip()
+            if shown:
+                form = (shown, True)
+        elif isinstance(token, _Start) and _kept_tag(token, raw):
+            form = (_tag_key(token), False)
+        forms.append(form)
+    return forms, [a for a, _ in spans], [b for _, b in spans]
+
+
+def _kept_tag(tag: _Start, raw: str) -> bool:
+    """Whether BookStack stores ``tag``, written as ``raw``, as ``start_tags`` counts it: it
+    is plain (a name, then attributes with a value in quotes, one without or none), no tag
+    of the page's structure and no embedded image, whose source BookStack replaces with the
+    upload's URL or empties."""
+    if _PLAIN_TAG.fullmatch(raw) is None or tag.name in ("html", "head", "body"):
+        return False
+    return not _embedded_image(tag)
+
+
+@functools.lru_cache(maxsize=4)
+def start_tags(text: str) -> collections.Counter[str]:
+    """How often ``text`` has each start tag, as ``markup`` writes it, without what BookStack
+    may change: its id and an in-page link's target."""
+    return collections.Counter(_tag_key(t) for t in _tokens(text) if isinstance(t, _Start))
+
+
+def _tag_key(tag: _Start) -> str:
+    in_page = (tag.href or "").lstrip().startswith("#")
+    attributes = tuple(
+        (name, "#" if name == "href" and in_page else value)
+        for name, value in tag.attributes
+        if name != "id"
+    )
+    return _serialise(_Start(tag.name, attributes))
 
 
 def given_ids(text: str) -> frozenset[str]:
@@ -416,23 +493,27 @@ def _without_src(tag: _Start) -> _Start:
     return _Start(tag.name, tuple((n, v) for n, v in tag.attributes if n != "src"), tag.closed)
 
 
-def _tokens(text: str) -> list[_Token]:
+def _tokens(text: str, spans: list[tuple[int, int]] | None = None) -> list[_Token]:
     """Split ``text`` into tags, comments, declarations, raw text and text, in one pass.
 
     Markup left open at the end (a tag without its ``>``, a quoted value without its quote)
     turns the rest of the text into text: no later ``<`` is tried, so the pass stays linear.
+    With ``spans``, where each token starts and ends in ``text`` is added to it.
     """
+    spans = [] if spans is None else spans
     tokens: list[_Token] = []
     at = 0
     while (start := _MARKUP_START.search(text, at)) is not None:
         lt = start.start()
         if lt > at:
             tokens.append(_Text(_text(text[at:lt])))
+            spans.append((at, lt))
         at = lt
         if text.startswith("<!--", lt):
             close = text.find("-->", lt + 4)
             at = len(text) if close == -1 else close + 3
             tokens.append(_Verbatim(text[lt:at]))
+            spans.append((lt, at))
             continue
         if text[lt + 1] in "!?":
             close = text.find(">", lt + 2)
@@ -440,11 +521,13 @@ def _tokens(text: str) -> list[_Token]:
                 break
             at = close + 1
             tokens.append(_Verbatim(text[lt:at]))
+            spans.append((lt, at))
             continue
         tag = _TAG.match(text, lt)
         if tag is None:
             break
         at = tag.end()
+        spans.append((lt, at))
         name = tag["name"].lower()
         if tag["end"]:
             tokens.append(_End(name))
@@ -456,9 +539,11 @@ def _tokens(text: str) -> list[_Token]:
             content_end = len(text) if close_tag is None else close_tag.start()
             if content_end > at:
                 tokens.append(_Verbatim(text[at:content_end]))
+                spans.append((at, content_end))
             at = content_end
     if at < len(text):
         tokens.append(_Text(_text(text[at:])))
+        spans.append((at, len(text)))
     return tokens
 
 
@@ -507,9 +592,28 @@ def references_decoded(text: str) -> str:
 def _decoded(reference: re.Match[str]) -> str:
     text = reference.group(0)
     if text[1] == "#":
-        return html.unescape(text)
+        # libxml2 up to 2.13 decodes the character the reference numbers, from 128 to 159 too
+        # (HTML5 maps those to others), and drops one XML does not allow, such as NUL, a
+        # surrogate or one past U+10FFFF.
+        digits = text[2:].rstrip(";")
+        hexadecimal = digits[0] in "xX"
+        digits = digits[1:] if hexadecimal else digits
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 7:  # past U+10FFFF
+            return ""
+        number = int(digits, 16 if hexadecimal else 10)
+        return chr(number) if _xml_character(number) else ""
     code = _NAMED_REFERENCES.get(text[1:-1])
     return text if code is None else chr(code)
+
+
+def _xml_character(code: int) -> bool:
+    return (
+        code in (0x9, 0xA, 0xD)
+        or 0x20 <= code <= 0xD7FF
+        or 0xE000 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0x10FFFF
+    )
 
 
 def _bookstack_id(name: str, value: str) -> bool:

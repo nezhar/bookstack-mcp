@@ -327,6 +327,60 @@ def test_find_section_unique_substring() -> None:
     assert find_section(_outline(), "linux").text == "Install on Linux"
 
 
+def test_find_section_reads_a_heading_s_other_spaces_as_spaces() -> None:
+    outline = build_outline(
+        "# Setup\u3000guide\n## Step\u2003one\n## Step one\n# Step\u2002two\n", "markdown"
+    )
+    assert [h.text for h in outline] == [
+        "Setup\u3000guide",
+        "Step\u2003one",
+        "Step one",
+        "Step\u2002two",
+    ]
+    assert find_section(outline, "setup guide").text == "Setup\u3000guide"
+    assert find_section(outline, "Step\u2003one").offset == outline[1].offset
+    assert find_section(outline, "Step one").offset == outline[2].offset
+    assert find_section(outline, "step  two").text == "Step\u2002two"
+    assert find_section(outline, "two").text == "Step\u2002two"
+    assert find_section(outline, "Setup\u3000guide>step one").offset == outline[2].offset
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "step  one")
+    # Each listed path finds its heading.
+    found = [find_section(outline, path) for path in err.value.candidates]
+    assert [h.offset for h in found] == [outline[1].offset, outline[2].offset]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "name", "found"),
+    [
+        ("# x `a  b` y\n# x a b y\n", "a  b", "x a  b y"),
+        ("# x `a  b` y\n# x a b y\n", "a b", "x a b y"),
+        ("# Run `ls  -l` now\n# Run ls -l later\n", "ls  -l", "Run ls  -l now"),
+        ("# Step\u2003one\n# Other\n", "step one", "Step\u2003one"),
+        # Two headings match with single spaces, one as written.
+        ("# `x  Install`\n# x Install\u3000\n", "x Install", "x Install\u3000"),
+    ],
+)
+def test_find_section_matches_as_written_before_reading_runs_of_spaces_as_one(
+    markdown: str, name: str, found: str
+) -> None:
+    assert find_section(build_outline(markdown, "markdown"), name).text == found
+
+
+def test_find_section_tells_headings_apart_by_their_spaces_at_the_ends() -> None:
+    outline = build_outline("# Setup\n## \u2003Deploy\n## Deploy\n# Deploy\u3000\n", "markdown")
+    assert [h.text for h in outline] == ["Setup", "\u2003Deploy", "Deploy", "Deploy\u3000"]
+    # Each heading's text, as the outline lists it, finds that heading.
+    assert [find_section(outline, h.text) for h in outline] == outline
+    assert find_section(outline, " \u2003Deploy ") == outline[1]
+    assert find_section(outline, "  deploy ") == outline[2]
+    assert find_section(outline, "Setup > \u2003Deploy") == outline[1]
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "Deplo")
+    # Each listed path finds its heading.
+    assert [find_section(outline, path) for path in err.value.candidates] == outline[1:]
+
+
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")
@@ -786,6 +840,10 @@ def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
         ("## `a  b`", "a  b"),
         ("## x  `a\tb`  y", "x a\tb y"),
         ("## `a\u00a0\u00a0b`", "a  b"),
+        # Other spaces show as they are, at the ends too: only ASCII whitespace and no-break
+        # spaces are trimmed.
+        ("## \u2003a\u2002\u2002b&emsp; \u3000", "\u2003a\u2002\u2002b\u2003 \u3000"),
+        ("## &nbsp; a\u00a0\t\u00a0b &nbsp;", "a b"),
         ("`a  \nb`\n===", "a   b"),
         # A backslash at the end of a line is a hard break; before spaces, it is text.
         ("Step 1\\\nInstall\n===", "Step 1 Install"),
@@ -839,6 +897,17 @@ def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -
     # tag and attributes in lower case only.
     rules = Features.from_version(version).markdown
     outline = build_outline("## A <B>x</B> <b CLASS=y>z</b>\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"), [("26.09.3", "a b c d"), ("26.12", "a\ufffdb c\ufffdd")]
+)
+def test_decimal_reference_of_zeros_is_a_space_before_26_12(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.9 (BookStack 26.12) "&#00;" stands for NUL, which libxml2
+    # reads as a space in a run of text. "&#0;" and "&#x00;" stand for U+FFFD.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## a&#00;b c&#000;d\n", "markdown", rules=rules)
     assert [h.text for h in outline] == [text]
 
 
