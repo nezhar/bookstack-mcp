@@ -43,6 +43,7 @@ from bookstack_mcp.editing._markup import (
     element_ids,
     exact_markup,
     given_ids,
+    ids_around,
     kept_ids,
     kept_ids_around,
     markup,
@@ -243,12 +244,13 @@ def checks_for_edits(
 
     On HTML, new text without tags that is in ``after``'s text must be in the stored text's
     text, so text that another edit of the chain put in an attribute does not stand in for
-    it. And each ``bkmrk`` id that ``before`` or an edit holds, and BookStack does not give
-    ``after``, must be off the stored page: an edit that takes an id away, or sets one that a
-    later edit takes away, may show nowhere else. Likewise each ``bkmrk`` id that BookStack
-    keeps on a start tag written at a change must be on it.
+    it. And each ``bkmrk`` id that ``before`` or an edit holds, or a start tag held once an
+    edit wrote text into it, and that BookStack does not give ``after``, must be off the
+    stored page: an edit that takes an id away, or sets one (whole or by cutting into a tag)
+    that a later edit takes away, may show nowhere else. Likewise each ``bkmrk`` id that
+    BookStack keeps on a start tag written at a change must be on it.
     """
-    steps, places = _replay(before, after, edits)
+    steps, places, met = _replay(before, after, edits, html=field == "html")
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_show: list[str] = []
     ids_gone: frozenset[str] = frozenset()
@@ -258,6 +260,10 @@ def checks_for_edits(
         must_contain = [f for f in must_contain if not _in_text(f, text)]
         named = {i for e in edits for i in _BOOKMARK.findall(f"{e.old_string} {e.new_string}")}
         ids_gone = (bookstack_ids(before) | named) - given_ids(after)
+        # Of the ids only the pages between the edits held: those on ``after``'s tags are
+        # kept or replaced as ``given_ids`` has it.
+        if between := met - ids_gone - given_ids(after):
+            ids_gone |= between - bookstack_ids(after)
     must_not_contain: list[Removed] = []
     must_grow: list[Added] = []
     proofs: dict[str, None] = {}
@@ -352,29 +358,62 @@ def _in_kept_ids(after: str, fragments: list[str]) -> dict[str, Added]:
 
 
 def _replay(
-    before: str, after: str, edits: Sequence[EditLike]
-) -> tuple[list[tuple[bool, bool]], list[tuple[int, int, int, int]]]:
+    before: str, after: str, edits: Sequence[EditLike], *, html: bool = False
+) -> tuple[list[tuple[bool, bool]], list[tuple[int, int, int, int]], frozenset[str]]:
     """Apply ``edits`` to ``before`` again, following which text each one wrote.
 
     Returns, for each edit, whether the text holds more of its new text after it than
-    before it, and less of its old text; and where ``after`` differs from ``before``: the
+    before it, and less of its old text; where ``after`` differs from ``before``: the
     start and end of the text written at each change (or the place of a deletion), and of
-    the text of ``before`` it replaced (or the place of an insertion), in page order.
+    the text of ``before`` it replaced (or the place of an insertion), in page order; and
+    with ``html``, the ``bkmrk`` ids on the start tags that reach into the text each edit
+    but the last wrote where that may be in a tag, in the page as that edit left it
+    (``ids_around``).
     """
     text = before
     # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
     runs = [(0, len(before))] if before else []
     steps: list[tuple[bool, bool]] = []
-    for edit in edits:
+    met: set[str] = set()
+    for index, edit in enumerate(edits):
         old, new = edit.old_string, edit.new_string
         starts = _places(text, old, edit.replace_all)
         kept = [0, *(start + len(old) for start in starts)]
         changed = new.join(text[a:b] for a, b in zip(kept, [*starts, len(text)], strict=True))
         wrote = bool(new) and _gained(text, changed, starts, len(old), len(new), new)
         steps.append((wrote, _gained(changed, text, starts, len(new), len(old), old)))
+        if html and index < len(edits) - 1:
+            # Where written text ends up in a start tag, its id may be one that no other text
+            # holds, and that a lost later edit leaves on the page.
+            shift = len(new) - len(old)
+            written = [(a + k * shift, a + k * shift + len(new)) for k, a in enumerate(starts)]
+            for begin, start, end in _in_tags(changed, written):
+                met |= ids_around(changed, begin, start, end)
         runs = _rerun(runs, starts, len(old), len(new), len(text))
         text = changed
-    return steps, _changed(runs, len(before)) if text == after else []
+    return steps, _changed(runs, len(before)) if text == after else [], frozenset(met)
+
+
+def _in_tags(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """The ``spans`` of ``text`` (in order, apart) that may reach into a tag, where the last
+    angle bracket before their start or their end opens one: each with the last ``<``
+    before it, and joined to the one before when that is the same, in one pass over
+    ``text``."""
+    found: list[tuple[int, int, int]] = []
+    lt = gt = -1  # the last `<` and `>` before `at`
+    at = 0
+    for start, end in spans:
+        lt, gt = max(lt, text.rfind("<", at, start)), max(gt, text.rfind(">", at, start))
+        begin, opened = lt, lt > gt
+        lt, gt = max(lt, text.rfind("<", start, end)), max(gt, text.rfind(">", start, end))
+        at = end
+        if not (opened or lt > gt):
+            continue
+        if found and found[-1][0] == begin:
+            found[-1] = (begin, found[-1][1], end)
+        else:
+            found.append((begin, start, end))
+    return found
 
 
 def _places(text: str, old: str, every: bool) -> list[int]:

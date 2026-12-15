@@ -1118,6 +1118,23 @@ def test_chained_html_edits_in_an_id_are_checked() -> None:
     assert _lost_edits_verified(before, edits, "html") == []
 
 
+def test_chained_html_edit_lost_that_cuts_an_id_an_edit_left_open_is_unverified() -> None:
+    before = (
+        '<h2 id="bkmrk-intro">Intro</h2><ul id="bkmrk-item"><li>item</li></ul>'
+        '<p id="bkmrk-end">end</p>'
+    )
+    # The first edit leaves the heading's id open, to the next quote; the second cuts its
+    # "bkmrk" short, and BookStack gives the heading a new id.
+    edits = [Edit('ro">Intro</', "ro-<em>"), Edit("mrk-intro-<em>", "")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    rest = '</h2><li id="bkmrk-item">item</li><p id="bkmrk-end">end</p>'
+    assert verify(f'<h2 id="bkmrk-" bkmrk-item>{rest}', "html", checks).verified
+    # The second edit was not stored: the id the first left is all that shows it.
+    lost = '<h2 id="bkmrk-intro-&lt;em&gt;h2&gt;&lt;ul id=" bkmrk-item>'
+    assert not verify(lost + rest, "html", checks).verified
+
+
 # libxml2 up to 2.13 drops an id after a slash, and BookStack gives the paragraph one; 2.14
 # keeps it.
 @pytest.mark.parametrize("given", ["bkmrk-new", "bkmrk-n1"])

@@ -426,6 +426,22 @@ def kept_ids_around(text: str, start: int, end: int) -> frozenset[str]:
     return frozenset(found)
 
 
+def ids_around(text: str, begin: int, start: int, end: int) -> frozenset[str]:
+    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``start`` to ``end``, as
+    ``pieces_around`` finds them, but read from ``begin`` on, a ``<`` before ``start``: where
+    that starts no markup, as in a comment or an attribute, they may be no tags' ids."""
+    reach = max(end, start + 1)
+    spans: list[tuple[int, int]] = []
+    tokens = _tokens(text, spans, max(begin, 0), reach)
+    return frozenset(
+        value
+        for token, (a, b) in zip(tokens, spans, strict=True)
+        if isinstance(token, _Start) and b > start and a < reach
+        for name, value in token.attributes
+        if _bookstack_id(name, value)
+    )
+
+
 @functools.lru_cache(maxsize=2)
 def _tag_ids(text: str) -> tuple[list[int], list[int], list[str], list[bool]]:
     """Where each start tag of ``text`` with a ``bkmrk`` id starts and ends, the id, and
@@ -752,17 +768,20 @@ def _without_src(tag: _Start) -> _Start:
     return _Start(tag.name, tuple((n, v) for n, v in tag.attributes if n != "src"), tag.closed)
 
 
-def _tokens(text: str, spans: list[tuple[int, int]] | None = None) -> list[_Token]:
+def _tokens(
+    text: str, spans: list[tuple[int, int]] | None = None, begin: int = 0, stop: int = -1
+) -> list[_Token]:
     """Split ``text`` into tags, comments, declarations, raw text and text, in one pass.
 
     Markup left open at the end (a tag without its ``>``, a quoted value without its quote)
     turns the rest of the text into text: no later ``<`` is tried, so the pass stays linear.
-    With ``spans``, where each token starts and ends in ``text`` is added to it.
+    With ``spans``, where each token starts and ends in ``text`` is added to it. From
+    ``begin`` on, and with ``stop``, up to the first token that starts there or later.
     """
     spans = [] if spans is None else spans
     tokens: list[_Token] = []
-    at = 0
-    while (start := _MARKUP_START.search(text, at)) is not None:
+    at = begin
+    while (stop < 0 or at < stop) and (start := _MARKUP_START.search(text, at)) is not None:
         lt = start.start()
         if lt > at:
             tokens.append(_Text(_text(text[at:lt])))
@@ -800,7 +819,7 @@ def _tokens(text: str, spans: list[tuple[int, int]] | None = None) -> list[_Toke
                 tokens.append(_Verbatim(text[at:content_end]))
                 spans.append((at, content_end))
             at = content_end
-    if at < len(text):
+    if at < len(text) and (stop < 0 or at < stop):
         tokens.append(_Text(_text(text[at:])))
         spans.append((at, len(text)))
     return tokens
