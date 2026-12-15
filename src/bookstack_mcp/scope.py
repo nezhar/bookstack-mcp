@@ -5,8 +5,9 @@ each mode includes the ones before it. A book entry covers that book. A shelf en
 books on the shelf, as `GET /api/shelves/{id}` lists them; shelves are read at startup and again
 on the first check after `SHELF_REFRESH_S`, so a book added to a shelf is covered after the next
 refresh. A shelf this server changes itself is refreshed right after the change
-(`refresh_shelf`), and one it deletes covers no books from then on (`shelf_deleted`). A book's
-mode:
+(`refresh_shelf`), and one it deletes covers no books from then on (`shelf_deleted`). Before a
+real delete, the `delete` shelf entries holding the book are read again (`require(fresh=True)`).
+A book's mode:
 
 1. A book entry decides for its book, whatever shelves the book is on.
 2. Otherwise the book gets the widest mode of the shelf entries it is on: `delete` over `write`
@@ -298,6 +299,29 @@ class Scope:
             books.pop(shelf_id, None)
             self._shelf_books = books
 
+    async def _reread_delete_shelves(self, book: int) -> None:
+        """Read again the `delete` shelf entries whose cached list holds book `book`, before a
+        real delete: those lists alone can make the book deletable, and they may be minutes
+        old. A shelf that cannot be read covers no books, as in `refresh`; when the lists are
+        due anyway, all shelves are read."""
+        async with self._lock:
+            if self._clock() >= self._next_refresh:
+                await self._refresh()
+                return
+            books = dict(self._shelf_books)
+            for shelf_id, held in self._shelf_books.items():
+                if self._shelves[shelf_id] != "delete" or book not in held:
+                    continue
+                try:
+                    books[shelf_id] = _shelf_book_ids(
+                        shelf_id, await self._client.get_json(SHELVES_READ.path(shelf_id))
+                    )
+                except BookStackError as exc:
+                    _log_unreadable(shelf_id, exc)
+                    books.pop(shelf_id)
+                    self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
+            self._shelf_books = books
+
     async def _current_shelf_books(self) -> Mapping[int, frozenset[int]]:
         """The books on each shelf entry, read again first when the lists are too old."""
         if self._shelves and self._clock() >= self._next_refresh:
@@ -346,9 +370,14 @@ class Scope:
         write: bool = False,
         delete: bool = False,
         via: ItemKind | None = None,
+        fresh: bool = False,
     ) -> None:
         """Pass when the scope allows reading book `book_id`, with `write` writing it, with
         `delete` deleting it or items in it (which includes writing).
+
+        `fresh` with `delete`, before a real delete: unless a book entry decides for the book,
+        first read again the `delete` shelf entries it is on, so a grant does not come from a
+        list minutes old.
 
         - `via` names the item `book_id` was read from (a page or chapter), or `book` for the
           book itself. Outside the scope that item looks missing: this raises the error
@@ -359,6 +388,9 @@ class Scope:
         - A write to a `read` book raises `ScopeError` saying it is read-only; a delete in a book
           without `delete` raises `ScopeError` saying it allows no deletes.
         """
+        book = _id(book_id)
+        if fresh and delete and self._active and book is not None and book not in self._books:
+            await self._reread_delete_shelves(book)
         mode = await self.mode(book_id)
         if mode is None:
             if (write or delete) and via is None:
@@ -467,21 +499,23 @@ class Scope:
         )
 
     async def page(
-        self, page_id: int, *, write: bool = False, delete: bool = False
+        self, page_id: int, *, write: bool = False, delete: bool = False, fresh: bool = False
     ) -> Mapping[str, Any]:
         """`GET /pages/{page_id}`, then `require` its book (`write` for a write, `delete` for a
-        delete)."""
+        delete, `fresh` before a real one)."""
         page = await self._client.get_json(PAGES_READ.path(page_id))
-        await self.require(_book_id(page), write=write, delete=delete, via="page")
+        await self.require(_book_id(page), write=write, delete=delete, via="page", fresh=fresh)
         return page if isinstance(page, Mapping) else {}
 
     async def chapter(
-        self, chapter_id: int, *, write: bool = False, delete: bool = False
+        self, chapter_id: int, *, write: bool = False, delete: bool = False, fresh: bool = False
     ) -> Mapping[str, Any]:
         """`GET /chapters/{chapter_id}`, then `require` its book (`write` for a write, `delete`
-        for a delete)."""
+        for a delete, `fresh` before a real one)."""
         chapter = await self._client.get_json(CHAPTERS_READ.path(chapter_id))
-        await self.require(_book_id(chapter), write=write, delete=delete, via="chapter")
+        await self.require(
+            _book_id(chapter), write=write, delete=delete, via="chapter", fresh=fresh
+        )
         return chapter if isinstance(chapter, Mapping) else {}
 
     def search_hit_in_scope(self, hit: Mapping[str, Any], readable: frozenset[int]) -> bool:

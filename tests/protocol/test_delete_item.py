@@ -18,7 +18,8 @@ from .conftest import FakeBookStack, MakeServer
 
 STRUCTURE = "structure"
 MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
-MISSING_MODEL = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MODEL_NOT_FOUND = "The requested resource could not be found."
+MISSING_MODEL = {"error": {"code": 404, "message": MODEL_NOT_FOUND}}
 MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
 SECRET = "Payroll"  # noqa: S105 - a name outside the scope that must not leak
 
@@ -369,18 +370,61 @@ async def test_books_on_a_delete_shelf_can_be_deleted(
     assert _deleted(library) == ["/api/pages/40", "/api/books/4"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "item_id", "missing"),
+    [("book", 5, MODEL_NOT_FOUND), ("chapter", 51, MODEL_NOT_FOUND), ("page", 50, "Page not")],
+)
 async def test_a_real_delete_reads_the_shelves_again_first(
-    make_server: MakeServer, library: FakeBookStack
+    make_server: MakeServer, library: FakeBookStack, kind: str, item_id: int, missing: str
 ) -> None:
     library.add("GET", "/api/books/5", {"id": 5, "name": "Book 5", "slug": "b5", "contents": []})
+    library.add("GET", "/api/chapters/51", {"id": 51, "name": "Ch", "book_id": 5, "pages": []})
+    library.add("GET", "/api/pages/50", _page(50, 5))
     server = _server(make_server, scope=SCOPE)
-    assert (await _ok(server, kind="book", id=5))["deleted"] is False
+    assert (await _ok(server, kind=kind, id=item_id))["deleted"] is False
 
     # Someone takes book 5 off shelf 7 while the scope's list of it is cached.
     library.add("GET", "/api/shelves/7", _shelf(7, [4]))
-    error = await _error(server, kind="book", id=5, dry_run=False, confirm=True)
-    assert error.startswith("BookStack error (HTTP 404): The requested resource could not be")
+    error = await _error(server, kind=kind, id=item_id, dry_run=False, confirm=True)
+    assert error.startswith(f"BookStack error (HTTP 404): {missing}")
     assert _deleted(library) == []
+
+
+def _shelf_reads(fake: FakeBookStack) -> list[str]:
+    return [r for r in _requests(fake) if r.startswith("GET /api/shelves/")]
+
+
+async def test_a_real_delete_reads_again_only_the_delete_shelves_holding_the_book(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/books/4", {"id": 4, "name": "Book 4", "slug": "b4", "contents": []})
+    library.add("GET", "/api/shelves/9", _shelf(9, [6]))
+    server = _server(make_server, scope=SCOPE + ",shelf:9=delete")
+    assert (await _ok(server, kind="book", id=4))["deleted"] is False
+    assert sorted(_shelf_reads(library)) == [f"GET /api/shelves/{s}" for s in (6, 7, 9)]
+
+    # Book 4 is on delete shelf 7 only: that list decides, the others do not.
+    for kind, item_id in (("page", 40), ("book", 4)):
+        assert (await _ok(server, kind=kind, id=item_id, dry_run=False, confirm=True))["deleted"]
+    assert _shelf_reads(library)[3:] == ["GET /api/shelves/7"] * 2
+
+
+@pytest.mark.parametrize(("kind", "item_id"), [("book", 3), ("page", 30), ("chapter", 31)])
+async def test_a_real_delete_reads_no_shelves_for_a_book_with_its_own_entry(
+    make_server: MakeServer, library: FakeBookStack, kind: str, item_id: int
+) -> None:
+    library.add("GET", "/api/books/3", {"id": 3, "name": "Book 3", "slug": "b3", "contents": []})
+    server = _server(make_server, scope=SCOPE)
+    assert (await _ok(server, kind=kind, id=item_id, dry_run=False, confirm=True))["deleted"]
+    assert _shelf_reads(library) == []
+
+
+async def test_a_real_shelf_delete_reads_only_that_shelf(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    server = _server(make_server, scope=SCOPE)
+    assert (await _ok(server, kind="shelf", id=7, dry_run=False, confirm=True))["deleted"]
+    assert _shelf_reads(library) == ["GET /api/shelves/7"]
 
 
 async def test_deleting_a_shelf_entry_takes_its_books_out_of_the_scope(

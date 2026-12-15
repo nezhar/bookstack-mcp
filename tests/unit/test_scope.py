@@ -502,6 +502,36 @@ async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: 
     await unscoped.require_move("page", 10, 1, 2)
 
 
+async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
+    make_scope: Any,
+) -> None:
+    shelves = Shelves(s6=[1, 2], s7=[1], s8=[2], s9=[1])
+    clock = Clock()
+    raw = "shelf:6=delete,shelf:7=delete,shelf:8=delete,shelf:9=write,book:3=delete"
+    scope = make_scope(raw, shelves, clock=clock)
+    # Due lists are read once, all of them, not once more for the delete.
+    await scope.require(1, delete=True, fresh=True)
+    assert sorted(shelves.requests) == [f"/api/shelves/{s}" for s in (6, 7, 8, 9)]
+    shelves.requests.clear()
+    await scope.require(1, delete=True)  # a dry run reads nothing
+    await scope.require(3, delete=True, fresh=True)  # nor a book entry's delete
+    assert shelves.requests == []
+    await scope.require(1, delete=True, fresh=True)
+    assert shelves.requests == ["/api/shelves/6", "/api/shelves/7"]
+
+    # A list that cannot be read covers no books: book 2 had shelf 6 and 8, now only 8.
+    shelves.requests.clear()
+    shelves.shelves[6] = 500
+    shelves.shelves[8] = [5]
+    with pytest.raises(BookStackNotFound):
+        await scope.require(2, delete=True, fresh=True, via="book")
+    assert shelves.requests == ["/api/shelves/6", "/api/shelves/8"]
+    assert await scope.mode(1) == "delete"  # still on shelf 7, which was not read again
+    clock.now += SHELF_RETRY_S
+    assert await scope.mode(1) == "delete"
+    assert len(shelves.requests) == 6  # retried soon: all four shelves
+
+
 async def test_require_write_on_a_read_book(make_scope: Any) -> None:
     scope = make_scope("book:1=read,book:2=write")
     await scope.require(1)

@@ -136,9 +136,10 @@ async def rename_page(
   - Entries are `read`, `write` or `delete`, each including the ones before; a book gets
     its book entry's mode, or else the widest of the shelf entries it is on.
   - After reading an item, check its book: `await deps.scope.require(page["book_id"],
-    via="page")`, with `write=True` before a write and `delete=True` before a delete. With
-    only an id, `await deps.scope.page(page_id, write=..., delete=...)` or
-    `deps.scope.chapter(...)` reads the item, checks it and returns it. For a book id the
+    via="page")`, with `write=True` before a write and `delete=True` before a delete (plus
+    `fresh=True` before a real one, see "Writing a destructive tool"). With only an id,
+    `await deps.scope.page(page_id, write=..., delete=...)` or `deps.scope.chapter(...)`
+    reads the item, checks it and returns it. For a book id the
     caller gave, `await deps.scope.require(book_id, write=...)`; for a shelf,
     `deps.scope.require_shelf(shelf_id, write=..., delete=...)`. After changing a shelf, pass
     its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting one, call
@@ -204,8 +205,10 @@ possible; `delete_item` is the pattern.
   once. Outside the scope the item looks missing, as for reads: pass `via=<kind>` to
   `require` for a book named by id, and call `require_shelf(shelf_id)` before
   `require_shelf(shelf_id, delete=True)` for a shelf.
-- Before a real delete under a scope, read the shelves again (`deps.scope.refresh()`): a grant
-  through a shelf may come from a book list minutes old.
+- Before a real delete, add `fresh=True` to the `delete=True` check (`require`, `page`,
+  `chapter`): a grant through a shelf may come from a book list minutes old, so the scope reads
+  again the `delete` shelf entries holding the book. A book entry or a shelf's own entry
+  decides without any list, so then nothing is read.
 - Say in the result how to undo it: deleted pages, chapters, books and shelves go to
   BookStack's recycle bin.
 
