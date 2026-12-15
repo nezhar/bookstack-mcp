@@ -1,7 +1,9 @@
 import itertools
+from collections.abc import Sequence
 
 import pytest
 
+from bookstack_mcp.editing import verify as verify_module
 from bookstack_mcp.editing._markup import exact_markup, markup
 from bookstack_mcp.editing.append import insert, prepare_content
 from bookstack_mcp.editing.errors import AnchorNotFound
@@ -9,11 +11,15 @@ from bookstack_mcp.editing.replace import Edit, apply_edits
 from bookstack_mcp.editing.source import SourceField
 from bookstack_mcp.editing.verify import (
     _MARKER,
+    Added,
     Checks,
     Removed,
     Verification,
     _around_embedded_images,
+    _counted,
+    _counts,
     _embedded_image_uris,
+    _grown,
     _overlapping,
     checks_for_edits,
     checks_for_insert,
@@ -845,6 +851,66 @@ def test_chained_edits_that_meet_are_checked_after_many_other_changes(
     assert _lost_edits_verified(before, edits, field) == []
 
 
+def _long_page(field: SourceField, last: str, count: int = 120) -> str:
+    lines = [f"Item {n} text" for n in range(count)] + [last]
+    if field == "html":
+        return "".join(f'<p id="bkmrk-{n}">{line}</p>' for n, line in enumerate(lines))
+    return "\n\n".join(lines)
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+@pytest.mark.parametrize(
+    ("last", "edits"),
+    [
+        # Two edits that do not meet, after a change to every paragraph.
+        (
+            "|~~~|~~~|",
+            [
+                Edit("text", "words", replace_all=True),
+                Edit("~", "~~", replace_all=True),
+                Edit("|", "  ", replace_all=True),
+            ],
+        ),
+        # More places where edits meet than were ever counted, then a pair that meets.
+        (
+            "x y a and b z",
+            [
+                Edit("text", "wordsZ", replace_all=True),
+                Edit("Z", "Y", replace_all=True),
+                Edit("a and b", "QxR"),
+                Edit("R", "QxR"),
+            ],
+        ),
+    ],
+)
+def test_chained_edits_far_down_a_long_page_are_checked(
+    field: SourceField, last: str, edits: list[Edit]
+) -> None:
+    assert _lost_edits_verified(_long_page(field, last), edits, field) == []
+
+
+@pytest.mark.parametrize("field", ["markdown", "html"])
+def test_chained_edits_far_down_a_long_page_are_checked_in_linear_time(field: SourceField) -> None:
+    edits = [
+        Edit("text", "words", replace_all=True),
+        Edit("~", "~~", replace_all=True),
+        Edit("|", "  ", replace_all=True),
+    ]
+
+    def page(count: int) -> tuple[str, str]:
+        before = _long_page(field, "|~~~|~~~|", count)
+        return before, apply_edits(before, edits).text
+
+    def verified(before_and_after: tuple[str, str]) -> bool:
+        before, after = before_and_after
+        checks = checks_for_edits(before, after, edits, field)
+        lost = apply_edits(before, [edits[0], edits[2]]).text
+        return verify(after, field, checks).verified and not verify(lost, field, checks).verified
+
+    assert verified(page(150))
+    assert_linear(page, verified, size=150, max_size=100_000, base_seconds=0.02)
+
+
 def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took() -> None:
     before = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="t">QQ</a></h3>'
     # The second edit's new text is on the page already, and its old text holds markup.
@@ -854,6 +920,182 @@ def test_chained_html_edit_that_cuts_through_tags_is_checked_on_the_text_it_took
     stored = '<p id="bkmrk-x">x</p><h3 id="bkmrk-intro">Intro <a href="#a" title="x" x></a></h3>'
     assert verify(stored, "html", checks).verified
     assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize(
+    ("before", "edit", "stored"),
+    [
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">b</p>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-z"'),
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-b">b</p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">b</p>',
+            Edit("bkmrk-a", "bkmrk-z"),
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-b">b</p>',
+        ),
+        (
+            '<p id="bkmrk-a-s">a <span id="bkmrk-t">s</span></p>',
+            Edit('bkmrk-t"', 'bkmrk-u"'),
+            '<p id="bkmrk-a-s">a <span id="bkmrk-u">s</span></p>',
+        ),
+        # An id an earlier element has: BookStack gives the element an id from its text.
+        (
+            '<h2 id="bkmrk-x">Y</h2><h3 id="bkmrk-a">B</h3>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-x"'),
+            '<h2 id="bkmrk-x">Y</h2><h3 id="bkmrk-b">B</h3>',
+        ),
+        # An id a later element has: that one gets an id from its text.
+        (
+            '<h3 id="bkmrk-a">B</h3><h2 id="bkmrk-x">Y</h2>',
+            Edit('id="bkmrk-a"', 'id="bkmrk-x"'),
+            '<h3 id="bkmrk-x">B</h3><h2 id="bkmrk-y">Y</h2>',
+        ),
+    ],
+)
+def test_html_edit_that_renames_a_bkmrk_id_as_text_is_verified(
+    before: str, edit: Edit, stored: str
+) -> None:
+    after = apply_edits(before, [edit]).text
+    checks = checks_for_edits(before, after, [edit], "html")
+    assert verify(stored, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "edits", "stored"),
+    [
+        (
+            '<p>a <span id="bkmrk-t">s</span></p>',
+            [Edit('bkmrk-t"', 'bkmrk-QxR"'), Edit('R"', 'QxR"')],
+            '<p id="bkmrk-a-s">a <span id="bkmrk-QxQxR">s</span></p>',
+        ),
+        (
+            '<h2 id="bkmrk-a">A</h2><p>b</p>',
+            [Edit('id="bkmrk-a"', 'id="bkmrk-z"'), Edit(">b</p>", ">c</p>")],
+            '<h2 id="bkmrk-z">A</h2><p id="bkmrk-c">c</p>',
+        ),
+        # The heading takes its span's id: BookStack gives the span the heading's old one,
+        # so only where each id is tells the rename from a lost one.
+        (
+            '<h2 id="bkmrk-x-x"><span id="bkmrk-x">x x</span></h2><p id="bkmrk-b">b</p>',
+            [Edit('id="bkmrk-x-x"', 'id="bkmrk-x"'), Edit("b</p>", "c</p>")],
+            '<h2 id="bkmrk-x"><span id="bkmrk-x-x">x x</span></h2><p id="bkmrk-b">c</p>',
+        ),
+        # The id the span loses is the one the div gets: kept, BookStack would give the span
+        # an id from its text.
+        (
+            '<div id="bkmrk-d"><p>a <span id="bkmrk-x">gamma</span></p></div>',
+            [Edit(' id="bkmrk-x"', ""), Edit('id="bkmrk-d"', 'id="bkmrk-x"')],
+            '<div id="bkmrk-x"><p>a <span>gamma</span></p></div>',
+        ),
+    ],
+)
+def test_chained_html_edits_that_rename_a_bkmrk_id_as_text_are_verified(
+    before: str, edits: list[Edit], stored: str
+) -> None:
+    after = apply_edits(before, edits).text
+    assert verify(stored, "html", checks_for_edits(before, after, edits, "html")).verified
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+def test_chained_html_edits_that_set_an_id_bookstack_makes_from_the_text_prove_nothing() -> None:
+    before = '<div id="bkmrk-intro"><h3 id="bkmrk-intro-1"><a href="#top">Intro</a></h3></div>'
+    edits = [
+        Edit('id="bkmrk-intro"', 'id="top" class="c"'),
+        Edit('id="top"', 'id="bkmrk-intro" class="c"'),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The second edit lost: BookStack gives the div the same id from its text, and points
+    # the link at it.
+    stored = (
+        '<div id="bkmrk-intro" class="c"><h3 id="bkmrk-intro-1">'
+        '<a href="#bkmrk-intro">Intro</a></h3></div>'
+    )
+    assert not verify(stored, "html", checks).verified
+
+
+def test_chained_html_edits_in_ids_next_to_a_tag_libxml2_may_read_otherwise_prove_nothing() -> None:
+    link = '<p><a href="#mine" title="x">beta Intro</a></p>'
+    before = link + '<h2 id="bkmrk-one-two"><span id="bkmrk-intro">one two</span></h2>'
+    edits = [
+        Edit('id="bkmrk-intro"', 'id="bkmrk-x" class="c"'),
+        Edit('id="bkmrk-one-two"', 'id="bkmrk-intro" class="c"'),
+        Edit('kmrk-intro" c', "x"),  # leaves <h2 id="bxlass="c">
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # Only the first edit stored: the heading as it was, without the stray attribute.
+    stored = link + '<h2 id="bkmrk-one-two"><span id="bkmrk-x" class="c">one two</span></h2>'
+    assert not verify(stored, "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    "block", ["<ul><li>one</li></ul>", "<table><tr><td>cell</td></tr></table>"]
+)
+def test_chained_html_edits_of_a_paragraph_libxml2_closes_early_verify(block: str) -> None:
+    before = '<p id="bkmrk-x">Check the logs</p><p id="bkmrk-y">Intro</p>'
+    edits = [
+        Edit("Check the logs", f"Check {block}the logs"),
+        Edit("the logs", 'the <a href="#">link</a> logs'),
+        Edit("Intro</p>", "Intro</p><p>New</p>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # libxml2 closes the paragraph where the block starts: the link is right in the body,
+    # where BookStack keeps its target.
+    stored = (
+        f'<p id="bkmrk-x">Check </p>{block}the <a href="#" id="bkmrk-link">link</a> logs'
+        '<p id="bkmrk-y">Intro</p><p id="bkmrk-new">New</p>'
+    )
+    stored = stored.replace("<ul>", '<ul id="bkmrk-one">').replace(
+        "<table>", '<table id="bkmrk-cell">'
+    )
+    assert verify(stored, "html", checks).verified
+
+
+def test_html_edit_of_an_id_on_a_page_libxml2_builds_otherwise_is_not_checked_by_ids() -> None:
+    before = '<p id="bkmrk-a">Some words</p><p id="bkmrk-b">More</p>'
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", "Some <ul><li>one</li></ul>words")]
+    after = apply_edits(before, edits).text
+    # Where libxml2 closes the paragraph, the elements and the ids BookStack gives them are
+    # not those written.
+    assert checks_for_edits(before, after, edits, "html").ids_given is None
+
+
+@pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
+def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
+    before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'
+    edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize(
+    ("link", "stored"),
+    [
+        ('<a href="#intro" title="a">', '<a href="#bkmrk-intro" title="t">'),
+        ('<a href="intro" title="a">', '<a href="#bkmrk-intro" title="t">'),
+        ('<a href="#" title="a">', '<a href="#bkmrk-read-the-intro-today" title="t">'),
+        ('<a href="" title="a">', '<a href="#bkmrk-read-the-intro-today" title="t">'),
+    ],
+)
+def test_chained_html_edits_by_a_link_bookstack_points_at_a_new_id_verify(
+    link: str, stored: str
+) -> None:
+    before = f'<h2 id="intro">Intro</h2><p>See {link}the intro</a> now</p>'
+    edits = [Edit('title="a"', 'title="t"'), Edit("See", "Read"), Edit("now", "today")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # BookStack points a nested link at the new id of the element it names, or of the last
+    # element it gives an id to without one for a link to "" or "#".
+    page = (
+        '<h2 id="bkmrk-intro">Intro</h2>'
+        '<p id="bkmrk-read-the-intro-today">Read {}the intro</a> today</p>'
+    )
+    assert verify(page.format(stored), "html", checks).verified
+    assert not verify(page.format(stored.replace('"t"', '"a"')), "html", checks).verified
 
 
 @pytest.mark.parametrize(
@@ -900,6 +1142,46 @@ def test_chained_markdown_edits_by_an_embedded_image_verify_with_its_upload(
     assert verify(after.replace(DOT, UPLOAD), "markdown", checks).verified
 
 
+@pytest.mark.parametrize(
+    ("before", "edits", "lost", "upload"),
+    [
+        # The last edit runs from the line where two edits met into an image's line.
+        *[
+            (
+                "x y a and b z\n![pic](data:image/png;base64,AAAA)",
+                [Edit("a and b", "QxR"), Edit("R", "QxR"), Edit("\n![pic", "\n![photo")],
+                1,
+                upload,
+            )
+            for upload in (False, True)
+        ],
+        # The first edit writes an image on a line and runs into the one where two edits meet.
+        (
+            "Title\n\nstart\nmiddle words here\nend",
+            [
+                Edit("start\nmiddle", f"![i]({DOT}) start\nmiddle"),
+                Edit("words", "QxZ"),
+                Edit("Z", "QxZ"),
+            ],
+            2,
+            False,
+        ),
+    ],
+)
+def test_chained_markdown_edits_next_to_an_embedded_image_are_checked(
+    before: str, edits: list[Edit], lost: int, upload: bool
+) -> None:
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "markdown")
+    stored = apply_edits(before, edits[:lost] + edits[lost + 1 :]).text
+    if upload:
+        uri = "data:image/png;base64,AAAA"
+        after, stored = after.replace(uri, UPLOAD), stored.replace(uri, UPLOAD)
+    assert verify(after, "markdown", checks).verified
+    # The lines without the image are checked still.
+    assert not verify(stored, "markdown", checks).verified
+
+
 def test_chained_markdown_edit_is_checked_on_whole_lines() -> None:
     before = "Draft: see notes\n\nBody"
     edits = [Edit("Draft: see notes", "notes"), Edit("notes", "Summary")]
@@ -938,14 +1220,57 @@ def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceFi
     assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
-def test_overlapping_copies_are_each_counted() -> None:
-    def strings(longest: int) -> list[str]:
-        return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
+def _strings(longest: int) -> list[str]:
+    return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
 
-    for needle in strings(5)[1:]:
-        for haystack in strings(10):
+
+def test_overlapping_copies_are_each_counted() -> None:
+    for needle in _strings(5)[1:]:
+        for haystack in _strings(10):
             expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
             assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+def test_many_fragments_are_each_counted_in_one_pass() -> None:
+    needles = _strings(5)  # more than are counted one by one, the empty one too
+    haystacks = _strings(10)
+    expected = [[_overlapping(haystack, needle) for needle in needles] for haystack in haystacks]
+    assert _counted(haystacks, needles) == expected
+
+
+@pytest.mark.parametrize("field", ["html", "markdown"])
+def test_a_long_fragment_among_many_is_counted_on_its_own(
+    field: SourceField, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In one pass, each of its characters would take room of its own.
+    long = "log line text " * 100 + "MARK"
+    page = "\n".join([long, *(f"Para {k} words" for k in range(40))])
+    texts = [page, page.replace("MARK", "MARKED")]
+    lines = field == "markdown"
+    pieces = [Added(t, 0, shown=not lines, lines=lines) for t in page.split("\n")]
+    together: list[Sequence[str]] = []
+
+    def counted(
+        haystacks: Sequence[Sequence[str]], needles: Sequence[Sequence[str]]
+    ) -> list[list[int]]:
+        together.extend(needles)
+        return _counted(haystacks, needles)
+
+    monkeypatch.setattr(verify_module, "_counted", counted)
+    expected = [[_grown(text, piece, field) for piece in pieces] for text in texts]
+    assert _counts(texts, pieces, field) == expected
+    assert len(together) == len(pieces) - 1  # all but the long one
+
+
+def test_many_runs_of_whole_lines_are_each_counted_in_one_pass() -> None:
+    texts = [
+        "\n".join(run)
+        for n in range(1, 5)
+        for run in itertools.product(["", "a", "a  b"], repeat=n)
+    ]
+    pieces = [Added(text, 0, lines=True) for text in texts]  # more than are counted one by one
+    expected = [[_grown(page, piece, "markdown") for piece in pieces] for page in texts]
+    assert _counts(texts, pieces, "markdown") == expected
 
 
 @pytest.mark.parametrize("field", ["markdown", "html"])

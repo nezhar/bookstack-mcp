@@ -85,11 +85,83 @@ _BOOLEAN = frozenset(
 _URI = frozenset({"href", "src", "action"})
 _URI_KEPT = "@/:=?;#%&,+<>" + "!~*'()"
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+# libxml2's (2.9 to 2.14) rank of an end tag, ``htmlEndPriority``: one closes the elements
+# open in its own only when none ranks higher, and else is left out.
+_END_PRIORITY = {
+    "div": 150,
+    "td": 160,
+    "th": 160,
+    "tr": 170,
+    "thead": 180,
+    "tbody": 180,
+    "tfoot": 180,
+    "table": 190,
+    "head": 200,
+    "body": 200,
+    "html": 220,
+}
+# The elements libxml2 (``htmlStartClose``) closes when another starts right in them, each
+# with the names of the elements that close it.
+_CLOSED_BY = {
+    name: frozenset(closers.split())
+    for name, closers in {
+        "a": "a fieldset table td th",
+        "address": "dd dl dt form li ul",
+        "b": "center p td th",
+        "big": "p",
+        "caption": "col colgroup tbody tfoot thead tr",
+        "col": "col colgroup tbody tfoot thead tr",
+        "colgroup": "colgroup tbody tfoot thead tr",
+        "dd": "dt",
+        "dir": "dd dl dt form ul",
+        "dl": "form li",
+        "dt": "dd dl",
+        "font": "center td th",
+        "form": "form",
+        **dict.fromkeys(_HEADINGS, "fieldset form li p table"),
+        "head": "a abbr acronym address b bdo big blockquote body br center cite code dd dfn "
+        "dir div dl dt em fieldset font form frameset h1 h2 h3 h4 h5 h6 hr i iframe img kbd li "
+        "listing map menu ol p pre q s samp small span strike strong sub sup table tt u ul var "
+        "xmp",
+        "hr": "form",
+        "i": "center p td th",
+        "legend": "fieldset",
+        "li": "li",
+        "link": "body frameset",
+        "listing": "dd dl dt fieldset form li table ul",
+        "menu": "dd dl dt form ul",
+        "ol": "form ul",
+        "option": "optgroup option",
+        "p": "address blockquote body caption center col colgroup dd dir div dl dt fieldset "
+        "form frameset h1 h2 h3 h4 h5 h6 head hr li listing menu ol p pre table tbody td tfoot "
+        "th title tr ul xmp",
+        "pre": "dd dl dt fieldset form li table ul",
+        "s": "p",
+        "script": "noscript",
+        "small": "p",
+        "span": "td th",
+        "strike": "p",
+        "style": "body frameset",
+        "tbody": "tbody tfoot",
+        "td": "tbody td tfoot th tr",
+        "tfoot": "tbody",
+        "th": "tbody td tfoot th tr",
+        "thead": "tbody tfoot",
+        "title": "body frameset",
+        "tr": "tbody tfoot tr",
+        "tt": "p",
+        "u": "p td th",
+        "ul": "address form menu ol pre",
+        "xmp": "dd dl dt fieldset form li table ul",
+    }.items()
+}
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 # What PHP's trim() takes off, and what PCRE's \s matches (ASCII only, without the u flag).
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
 _PCRE_SPACE = " \t\n\x0b\x0c\r"
 _PCRE_SPACES = re.compile(r"[ \t\n\x0b\x0c\r]+")
+# The number BookStack puts after an id made from text when that is taken.
+_NUMBER = re.compile(r"[1-9][0-9]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _ESCAPED = re.compile(r"&(?:amp|lt);")
 # A `&#` that starts no numeric character reference.
@@ -129,13 +201,14 @@ _Token = _Text | _Verbatim | _Start | _End
 
 
 @functools.lru_cache(maxsize=8)
-def markup(text: str) -> str:
-    """``text`` as BookStack stores it, ``bkmrk`` ids left out and whitespace collapsed.
+def markup(text: str, ids: frozenset[str] = frozenset()) -> str:
+    """``text`` as BookStack stores it, ``bkmrk`` ids left out and whitespace collapsed; with
+    ``ids``, those kept where they first occur.
 
     For comparing fragments: a fragment may start or end inside a tag, so what is not a
     whole tag is kept as text, and attribute quoting is evened out there too.
     """
-    return _SPACE.sub(" ", _markup(text, frozenset())).strip()
+    return _SPACE.sub(" ", _markup(text, ids)).strip()
 
 
 @functools.lru_cache(maxsize=8)
@@ -161,6 +234,8 @@ def bookstack_ids(text: str) -> frozenset[str]:
 def shown_text(text: str) -> str:
     """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
     declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    if "<" not in text and "&" not in text:  # text only, as it reads
+        return _SPACE.sub(" ", text).strip()
     shown = "".join(
         _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
         for token in _tokens(text)
@@ -169,14 +244,16 @@ def shown_text(text: str) -> str:
     return _SPACE.sub(" ", shown).strip()
 
 
-def pieces_around(text: str, start: int, end: int) -> list[tuple[str, bool]]:
+def pieces_around(
+    text: str, start: int, end: int, *, loose: bool = False
+) -> list[tuple[str, bool]]:
     """The whole pieces of ``text`` around ``start`` to ``end`` that read the same once
     BookStack has stored ``text``: each text piece (from one tag, comment or declaration to
     the next) that reaches into or touches that span, as text that shows what it shows
-    (``True``), and each start tag that reaches into it, as ``start_tags`` counts it
-    (``False``). Text libxml2 may read otherwise, text showing only whitespace, and start
-    tags BookStack or libxml2 may change are left out."""
-    forms, starts, ends = _pieces(text)
+    (``True``), and each start tag that reaches into it, as ``start_tags`` counts it, with
+    ``loose`` too (``False``). Text libxml2 may read otherwise, text showing only whitespace,
+    and start tags BookStack or libxml2 may change are left out."""
+    forms, starts, ends = _pieces(text, loose)
     found: list[tuple[str, bool]] = []
     index = bisect.bisect_left(ends, start)  # the first piece ending at `start` or later
     while index < len(forms) and starts[index] <= end:
@@ -189,25 +266,45 @@ def pieces_around(text: str, start: int, end: int) -> list[tuple[str, bool]]:
 
 
 @functools.lru_cache(maxsize=2)
-def _pieces(text: str) -> tuple[list[tuple[str, bool] | None], list[int], list[int]]:
+def _pieces(text: str, loose: bool) -> tuple[list[tuple[str, bool] | None], list[int], list[int]]:
     """``pieces_around``'s form of each token of ``text``, and where each starts and ends."""
     spans: list[tuple[int, int]] = []
     forms: list[tuple[str, bool] | None] = []
+    hrefs = {} if loose else _page(text).hrefs
+    place = -1  # among the start tags
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        place += isinstance(token, _Start)
         raw = text[start:end]
         form: tuple[str, bool] | None = None
-        # libxml2 reads the text after markup left open otherwise, and drops a `</` that
-        # starts no end tag and a `&#` that starts no character reference.
-        if isinstance(token, _Text) and not (
-            _MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw)
-        ):
+        if isinstance(token, _Text) and not _unsure_text(raw):
             shown = _SPACE.sub(" ", token.text).strip()
             if shown:
                 form = (shown, True)
         elif isinstance(token, _Start) and _kept_tag(token, raw):
-            form = (_tag_key(token), False)
+            form = (_tag_key(token, hrefs.get(place), loose=loose), False)
         forms.append(form)
     return forms, [a for a, _ in spans], [b for _, b in spans]
+
+
+@functools.lru_cache(maxsize=2)
+def well_formed(text: str) -> bool:
+    """Whether libxml2 surely reads ``text`` as it is split here: its start tags are plain,
+    and no text holds markup left open, a `</` that starts no end tag or a `&#` that starts
+    no character reference."""
+    spans: list[tuple[int, int]] = []
+    for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        raw = text[start:end]
+        if isinstance(token, _Start) and _PLAIN_TAG.fullmatch(raw) is None:
+            return False
+        if isinstance(token, _Text) and _unsure_text(raw):
+            return False
+    return True
+
+
+def _unsure_text(raw: str) -> bool:
+    """Whether libxml2 may read text written as ``raw`` otherwise: after markup left open,
+    and dropping a `</` that starts no end tag and a `&#` that starts no reference."""
+    return bool(_MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw))
 
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
@@ -221,16 +318,27 @@ def _kept_tag(tag: _Start, raw: str) -> bool:
 
 
 @functools.lru_cache(maxsize=4)
-def start_tags(text: str) -> collections.Counter[str]:
-    """How often ``text`` has each start tag, as ``markup`` writes it, without what BookStack
-    may change: its id and an in-page link's target."""
-    return collections.Counter(_tag_key(t) for t in _tokens(text) if isinstance(t, _Start))
+def start_tags(text: str, loose: bool = False) -> collections.Counter[str]:
+    """How often ``text`` has each start tag, as ``markup`` writes it once BookStack has
+    stored ``text``, without its id, which BookStack may change: a link BookStack points at
+    an element's new id with that target, any other as written.
+
+    ``loose`` is for pages libxml2 may build otherwise than written (``well_nested``), where
+    which links BookStack points elsewhere is not known: every in-page link has the target
+    ``#``."""
+    hrefs = {} if loose else _page(text).hrefs
+    tags = (token for token in _tokens(text) if isinstance(token, _Start))
+    return collections.Counter(
+        _tag_key(tag, hrefs.get(place), loose=loose) for place, tag in enumerate(tags)
+    )
 
 
-def _tag_key(tag: _Start) -> str:
-    in_page = (tag.href or "").lstrip().startswith("#")
+def _tag_key(tag: _Start, href: str | None, *, loose: bool = False) -> str:
+    """``tag`` as ``start_tags`` counts it, with ``href``, unless ``None``, as its target."""
+    if loose and (tag.href or "").lstrip().startswith("#"):
+        href = "#"
     attributes = tuple(
-        (name, "#" if name == "href" and in_page else value)
+        (name, href if name == "href" and href is not None else value)
         for name, value in tag.attributes
         if name != "id"
     )
@@ -240,6 +348,27 @@ def _tag_key(tag: _Start) -> str:
 def given_ids(text: str) -> frozenset[str]:
     """The ``bkmrk`` ids BookStack gives the elements of ``text`` when it stores it."""
     return frozenset(i for i in _page(text).new_ids if i is not None and i.startswith("bkmrk"))
+
+
+def well_nested(text: str) -> bool:
+    """Whether libxml2 builds the elements of ``text`` as they are written, as ``_page``
+    reads them: no element starts right in one libxml2 closes for it, such as a list in a
+    paragraph or a link in a link, and no end tag is left out for closing an element that
+    ranks above it, such as a cell's for a ``</div>``."""
+    return _page(text).nested
+
+
+def element_ids(text: str) -> tuple[str | None, ...]:
+    """The id each element of ``text`` has once BookStack has stored it, in page order
+    (``None`` for none)."""
+    return _page(text).new_ids
+
+
+def kept_ids(text: str) -> frozenset[str]:
+    """The ``bkmrk`` ids of ``text``'s elements that BookStack keeps when it stores ``text``
+    and could not have made from the element's text itself: on a stored page, ids that
+    were sent so."""
+    return _page(text).kept
 
 
 def _markup(text: str, ids: frozenset[str]) -> str:
@@ -308,13 +437,17 @@ def uploaded_image(url: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class _Page:
     """A page's tokens without ids; each start tag's id as it is (``None`` for none) and as
-    BookStack sets it; and the links BookStack points at a new id: by token index, the place
-    (among the start tags) of the element whose new id the link gets."""
+    BookStack sets it; the links BookStack points at a new id: by token index, the place
+    (among the start tags) of the element whose new id the link gets; and by the link's
+    place among the start tags, the target BookStack stores for it, as ``markup`` writes it."""
 
     tokens: tuple[_Token, ...]
     ids: tuple[str | None, ...]
     new_ids: tuple[str | None, ...]
     links: dict[int, int]
+    hrefs: dict[int, str]
+    kept: frozenset[str]  # ``kept_ids``
+    nested: bool  # ``well_nested``
 
 
 @functools.lru_cache(maxsize=4)
@@ -335,15 +468,18 @@ def _page(text: str) -> _Page:
     named: list[tuple[int, str, int]] = []  # place, id and text start of each element named
     ends: list[int] = []  # where the text of each named element ends
     replaced: dict[str, int] = {}  # old id -> place of the last element that had it
-    linked: list[tuple[int, str]] = []  # token index and href of the links BookStack follows
+    # Token index, place among the start tags and href of the links BookStack follows.
+    linked: list[tuple[int, int, str]] = []
     open_elements: list[tuple[str, int]] = []  # name, and index in `named` or -1
     open_names: dict[str, int] = {}  # how many of each name are open, to look up at once
     texts: list[str] = []  # the text as the DOM reads it
     length = 0
+    nested = True
     for token in _tokens(_NEWLINE.sub("\n", text).strip()):
         if isinstance(token, _End):
             if token.name not in _VOID:
                 page.append(token)
+                rank = _END_PRIORITY.get(token.name, 100)
                 while open_names.get(token.name):
                     closed, entry = open_elements.pop()
                     open_names[closed] -= 1
@@ -351,6 +487,8 @@ def _page(text: str) -> _Page:
                         ends[entry] = length
                     if closed == token.name:
                         break
+                    if _END_PRIORITY.get(closed, 100) > rank:
+                        nested = False  # libxml2 leaves the end tag out instead
             continue
         if not isinstance(token, _Start):
             page.append(token)
@@ -363,6 +501,8 @@ def _page(text: str) -> _Page:
             texts.append(piece)
             length += len(piece)
             continue
+        if open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+            nested = False
         attribute = dict(token.attributes).get("id")
         element_id = attribute or ""
         entry = -1
@@ -372,9 +512,9 @@ def _page(text: str) -> _Page:
             entry = len(named)
             named.append((len(ids), element_id, length))
             ends.append(length)
-        ids.append(attribute)
         if token.href is not None and open_elements:
-            linked.append((len(page), token.href))
+            linked.append((len(page), len(ids), token.href))
+        ids.append(attribute)
         kept = sorted((name, value) for name, value in token.attributes if name != "id")
         page.append(_Start(token.name, tuple(kept)))
         if token.name in _VOID:
@@ -387,11 +527,13 @@ def _page(text: str) -> _Page:
     for _, entry in open_elements:
         if entry >= 0:
             ends[entry] = length
-    links = {
-        index: replaced[href.lstrip("#")] for index, href in linked if href.lstrip("#") in replaced
-    }
-    new_ids = _new_ids(ids, named, ends, "".join(texts))
-    return _Page(tuple(page), tuple(ids), new_ids, links)
+    followed = [
+        (i, place, replaced[h.lstrip("#")]) for i, place, h in linked if h.lstrip("#") in replaced
+    ]
+    new_ids, own = _new_ids(ids, named, ends, "".join(texts))
+    links = {index: target for index, _, target in followed}
+    hrefs = {place: _escape_uri("#" + (new_ids[target] or "")) for _, place, target in followed}
+    return _Page(tuple(page), tuple(ids), new_ids, links, hrefs, own, nested)
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,8 +565,9 @@ def _runs(pattern: re.Pattern[str], text: str) -> _Runs:
 
 def _new_ids(
     ids: list[str | None], named: list[tuple[int, str, int]], ends: list[int], content: str
-) -> tuple[str | None, ...]:
-    """``ids`` with the ones ``PageContent::setUniqueId`` gives the named elements.
+) -> tuple[tuple[str | None, ...], frozenset[str]]:
+    """``ids`` with the ones ``PageContent::setUniqueId`` gives the named elements, and the
+    ``bkmrk`` ids it keeps that it could not have made from the element's text.
 
     A ``bkmrk`` id no earlier element has stays. Any other becomes ``bkmrk-`` and the first
     20 characters of the element's text, trimmed, with each run of whitespace a ``-`` and
@@ -434,13 +577,17 @@ def _new_ids(
     trimmed = _runs(_TRIMMED, content)
     spaces = _runs(_PCRE_SPACES, content)
     new_ids = list(ids)
+    kept: set[str] = set()
     taken: set[str] = set()
     numbered: dict[str, int] = {}  # the last number given after each id made from text
     for (place, old, start), end in zip(named, ends, strict=True):
+        base = _urlencode("bkmrk-" + _id_text(content, start, end, trimmed, spaces))
         if old.startswith("bkmrk") and old not in taken:
             new = old
+            if not _made_from(old, base):
+                kept.add(old)
         else:
-            new = base = _urlencode("bkmrk-" + _id_text(content, start, end, trimmed, spaces))
+            new = base
             if new in taken:
                 # Taken ids stay taken, so the search goes on from the last number given.
                 number = numbered.get(base, 0)
@@ -450,7 +597,16 @@ def _new_ids(
                 numbered[base] = number
         taken.add(new)
         new_ids[place] = new
-    return tuple(new_ids)
+    return tuple(new_ids), frozenset(kept)
+
+
+def _made_from(id_: str, base: str) -> bool:
+    """Whether BookStack may give ``id_`` to an element whose text makes the id ``base``."""
+    if not id_.startswith(base):
+        return False
+    return id_ == base or (
+        id_[len(base)] == "-" and _NUMBER.fullmatch(id_, len(base) + 1) is not None
+    )
 
 
 def _id_text(content: str, start: int, end: int, trimmed: _Runs, spaces: _Runs) -> str:

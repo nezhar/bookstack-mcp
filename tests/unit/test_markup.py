@@ -5,7 +5,14 @@ from collections.abc import Callable
 
 import pytest
 
-from bookstack_mcp.editing._markup import _page, markup, pieces_around, same_page, start_tags
+from bookstack_mcp.editing._markup import (
+    _page,
+    markup,
+    pieces_around,
+    same_page,
+    start_tags,
+    well_nested,
+)
 from bookstack_mcp.editing.verify import Checks, verify
 
 from .growth import assert_linear
@@ -338,11 +345,25 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ("<style>p {}</style><p>a</p>", 0, 22, [("<style>", False), ("<p>", False), ("a", True)]),
         # Start tags without what BookStack may change: ids and in-page links' targets.
         ("<p class=c>a<br/></p>", 0, 17, [('<p class="c">', False), ("a", True), ("<br>", False)]),
+        # A link with the target BookStack stores: the new id of an element it renamed, if
+        # the link is nested and points at one, else as written.
         (
-            '<p id="mine">a</p><a href="#top">b</a>',
+            '<p id="mine">a</p><a href="#mine">b</a>',
             0,
-            38,
-            [("<p>", False), ("a", True), ('<a href="#">', False), ("b", True)],
+            39,
+            [("<p>", False), ("a", True), ('<a href="#mine">', False), ("b", True)],
+        ),
+        (
+            '<p id="mine">a</p><p><a href="#mine">b</a></p>',
+            0,
+            46,
+            [
+                ("<p>", False),
+                ("a", True),
+                ("<p>", False),
+                ('<a href="#bkmrk-a">', False),
+                ("b", True),
+            ],
         ),
         # Not embedded images, whose source BookStack replaces, nor tags or text libxml2 may
         # read otherwise.
@@ -360,14 +381,58 @@ def test_pieces_around_a_change(
     assert pieces_around(text, start, end) == pieces
 
 
-def test_start_tags_are_counted_without_what_bookstack_may_change() -> None:
-    tags = start_tags(
-        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z</p>'
+@pytest.mark.parametrize(
+    ("text", "nested"),
+    [
+        ("<p>a <b>b</b></p><ul><li>c</li></ul><table><tr><td><p>d</p></td></tr></table>", True),
+        ('<div><h2>a</h2><p>b <a href="#x">c</a></p></div><p>d', True),  # one left open
+        ('<p id="x">a<ul><li>b</li></ul>c</p>', False),  # libxml2 closes the paragraph
+        ("<h2>a<table><tr><td>b</td></tr></table></h2>", False),
+        ('<p><a href="#x">a <a href="#y">b</a></a></p>', False),  # and a link in a link
+        ("<ul><li>a<li>b</li></ul>", False),
+        ("<ul><li>a</ul><p><b>b</p>", True),  # end tags that close the elements left open
+        ("<div><table><tr><td>a</div>", False),  # libxml2 leaves out the end tag of the div
+    ],
+)
+def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
+    assert well_nested(text) is nested
+
+
+def test_start_tags_of_pages_libxml2_builds_otherwise_can_count_in_page_links_loosely() -> None:
+    sent = '<p id="bkmrk-x">a <ul><li>b</li></ul>c <a href="#">d</a></p><p>e</p>'
+    # libxml2 closes the paragraph at the list: the link is right in the body, and keeps
+    # its target, though written in the paragraph.
+    stored = (
+        '<p id="bkmrk-x">a </p><ul id="bkmrk-b"><li>b</li></ul>c <a href="#" id="bkmrk-d">d</a>'
+        '<p id="bkmrk-e">e</p>'
+    )
+    assert start_tags(sent) != start_tags(stored)
+    assert start_tags(sent, True) == start_tags(stored, True)
+
+
+def test_start_tags_are_counted_as_bookstack_stores_them_without_ids() -> None:
+    sent = (
+        '<p id="bkmrk-a">x</p><P ID="mine">y</P><p class=\'c\'>z <a href="#mine">m</a> '
+        '<a href="mine">n</a> <a href="#bkmrk-a">o</a> <a href="#nowhere">p</a></p>'
         '<a href=" #top" title=t>a</a><img src="/i.png" alt="x"/>'
     )
-    assert tags == {
-        "<p>": 2,
-        '<p class="c">': 1,
-        '<a href="#" title="t">': 1,
-        '<img src="/i.png" alt="x">': 1,
-    }
+    # BookStack points the nested links to "mine" at its new id; it keeps the others.
+    stored = (
+        '<p id="bkmrk-a">x</p><p id="bkmrk-y">y</p><p class="c" id="bkmrk-z-m-n-o-p">z '
+        '<a href="#bkmrk-y">m</a> <a href="#bkmrk-y">n</a> <a href="#bkmrk-a">o</a> '
+        '<a href="#nowhere">p</a></p><a href="#top" title="t" id="bkmrk-a-1">a</a>'
+        '<img src="/i.png" alt="x" id="bkmrk-">'
+    )
+    assert (
+        start_tags(sent)
+        == start_tags(stored)
+        == {
+            "<p>": 2,
+            '<p class="c">': 1,
+            '<a href="#bkmrk-y">': 2,
+            '<a href="#bkmrk-a">': 1,
+            '<a href="#nowhere">': 1,
+            '<a href="#top" title="t">': 1,
+            '<img src="/i.png" alt="x">': 1,
+        }
+    )
