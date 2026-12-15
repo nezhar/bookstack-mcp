@@ -763,6 +763,11 @@ def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
         ("## `a\\`b`", "a\\b`"),
         # Entities are decoded, named ones only with their semicolon, not in a code span.
         ("## caf&eacute; &#233; &#x41; &AMP; &copy &foo;", "café é A & &copy &foo;"),
+        # A named one only when HTML5 knows its whole name, not just the start of it.
+        ("## &copycat; &notit; &notin; &ampx;", "&copycat; &notit; \u2209 &ampx;"),
+        # A numeric one stands for U+FFFD where there is no such character; one XML does not
+        # allow does not show.
+        ("## a &#0; b &#1;&#xFFFE; c &#128;", "a \ufffd b c \x80"),
         ("## \\&amp; &amp;amp; `&amp;`", "&amp; &amp; &amp;"),
         # What starts first wins: a code span, an autolink or raw HTML.
         ("## <https://e.x/`a`> t", "https://e.x/`a` t"),
@@ -803,6 +808,8 @@ def test_heading_text_reads_code_spans_escapes_and_entities_as_bookstack_shows_t
         ("Title <span\nclass=x> z\n---", "Title z"),
         # A browser ends a processing instruction or CDATA section at its first ">".
         ("## a <? x > b ?> c <![CDATA[ y > z ]]>", "a b ?> c z ]]>"),
+        # What follows is HTML, whose references libxml2 decodes: HTML 4's named ones only.
+        ("## a <? x > &copy; &lang; &check; ?>", "a \u00a9 \u2329 &check; ?>"),
     ],
 )
 def test_heading_text_is_the_text_bookstack_shows(heading: str, text: str) -> None:
@@ -819,6 +826,18 @@ def test_raw_html_names_upper_case_letters_from_26_09(version: str, text: str) -
     # tag and attributes in lower case only.
     rules = Features.from_version(version).markdown
     outline = build_outline("## A <B>x</B> <b CLASS=y>z</b>\n", "markdown", rules=rules)
+    assert [h.text for h in outline] == [text]
+
+
+@pytest.mark.parametrize(
+    ("version", "text"),
+    [("26.09.3", "a \ufffd b c"), ("26.12", "a \U00030000 b \ufffd c")],
+)
+def test_numeric_reference_names_any_character_from_26_12(version: str, text: str) -> None:
+    # Before league/commonmark 2.10.9 (BookStack 26.12) one past U+2FFFF stands for U+FFFD,
+    # and one for a surrogate is written out as bytes that are no UTF-8, which libxml2 drops.
+    rules = Features.from_version(version).markdown
+    outline = build_outline("## a &#x30000; b &#xD800; c\n", "markdown", rules=rules)
     assert [h.text for h in outline] == [text]
 
 

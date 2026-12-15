@@ -65,6 +65,7 @@ def test_features_26_12() -> None:
             definitions_interrupt=True,
             long_definitions=True,
             any_case_tags=True,
+            astral_references=True,
         ),
     )
 

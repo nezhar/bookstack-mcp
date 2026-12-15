@@ -25,11 +25,13 @@
 
 import bisect
 import html
+import html.entities
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+from bookstack_mcp.editing._markup import references_decoded
 from bookstack_mcp.editing._text import plain_text, without_tags
 from bookstack_mcp.editing.errors import InvalidArgument, SectionAmbiguous, SectionNotFound
 from bookstack_mcp.editing.source import SourceField
@@ -98,6 +100,8 @@ _MD_ANY_ESCAPED = re.compile(r"\\.")
 _MD_TITLE_DELIMITERS = {'"': '"', "'": "'", "(": ")"}
 _MD_ESCAPED = re.compile(rf"\\({_MD_ESCAPABLE})")
 _MD_ENTITY = re.compile(r"&(?>#x[a-f0-9]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});", re.IGNORECASE)
+# The named references league/commonmark decodes: HTML5's, each with its semicolon.
+_MD_NAMED = {name: text for name, text in html.entities.html5.items() if name.endswith(";")}
 # CommonMark's raw HTML blocks: what opens one (after up to three spaces), and what closes it
 # (None: a blank line). Their lines are HTML, never headings.
 _MD_BLOCK_TAGS = (
@@ -188,6 +192,10 @@ class MarkdownRules:
     """Whether raw HTML in a line of text, such as a heading's, may name its tag and its
     attributes in upper case ("<B>"), as CommonMark has it (from 2.10.3, BookStack 26.09).
     Before, only lower case names make a tag: "<B>" is text."""
+    astral_references: bool = False
+    """Whether a numeric character reference may stand for any character up to U+10FFFF,
+    and one for a surrogate for U+FFFD (from 2.10.9, BookStack 26.12). Before, one past
+    U+2FFFF stands for U+FFFD, and one for a surrogate shows nothing."""
 
 
 OLDEST_RULES = MarkdownRules()
@@ -1108,7 +1116,6 @@ def _heading_text(source: str, rules: MarkdownRules) -> str:
     """Markdown heading text as BookStack shows it: a code span as its content, an escaped
     character as itself, an autolink as its address, raw HTML left out and entities decoded.
     Other inline markup, such as emphasis or a link, stays as it is written."""
-    tag = _MD_INLINE_TAGS[rules.any_case_tags]
     last: dict[str, int] = {}  # where each terminator of raw HTML last occurs
     runs: dict[int, list[int]] = {}  # where the runs of backticks of each length start
     for run in _MD_BACKTICKS.finditer(source):
@@ -1117,7 +1124,7 @@ def _heading_text(source: str, rules: MarkdownRules) -> str:
     copied = at = 0
     while (found := _MD_INLINE.search(source, at)) is not None:
         start = found.start()
-        shown, at = _inline(source, start, tag, last, runs)
+        shown, at = _inline(source, start, rules, last, runs)
         if shown is not None:
             pieces += [source[copied:start], shown]
             copied = at
@@ -1128,7 +1135,7 @@ def _heading_text(source: str, rules: MarkdownRules) -> str:
 def _inline(
     source: str,
     start: int,
-    tag: re.Pattern[str],
+    rules: MarkdownRules,
     last: dict[str, int],
     runs: dict[int, list[int]],
 ) -> tuple[str | None, int]:
@@ -1154,13 +1161,32 @@ def _inline(
     if char == "<":
         if link := _MD_AUTOLINK.match(source, start):
             return link.group(1), link.end()
+        tag = _MD_INLINE_TAGS[rules.any_case_tags]
         if (raw := _raw_html(source, start, tag, last)) is not None:
             end, shown = raw
             return shown, end
         return None, start + 1
     if entity := _MD_ENTITY.match(source, start):
-        return html.unescape(entity.group()), entity.end()
+        return _entity_text(entity.group(), rules), entity.end()
     return None, start + 1
+
+
+def _entity_text(entity: str, rules: MarkdownRules) -> str:
+    """What a character reference shows: league/commonmark decodes a named one only when
+    HTML5 knows its whole name, and a numeric one as its character or U+FFFD; libxml2 then
+    drops a character XML does not allow."""
+    if entity[1] != "#":
+        return _MD_NAMED.get(entity[1:], entity)
+    digits = entity[2:-1]
+    code = int(digits[1:], 16) if digits[0] in "xX" else int(digits)
+    if 0xD800 <= code <= 0xDFFF:
+        # Before 2.10.9 league/commonmark writes a surrogate as bytes that are no UTF-8.
+        return "\ufffd" if rules.astral_references else ""
+    if not 0 < code <= (0x10FFFF if rules.astral_references else 0x2FFFF):
+        return "\ufffd"
+    if (code < 0x20 and code not in (0x9, 0xA, 0xD)) or code in (0xFFFE, 0xFFFF):
+        return ""
+    return chr(code)
 
 
 def _code_span_text(content: str) -> str:
@@ -1209,7 +1235,7 @@ def _raw_html(
         return end, ""
     # In HTML a browser ends a processing instruction or CDATA section at its first ">",
     # and reads the rest as HTML: its tags are not shown, its text is.
-    return end, html.unescape(without_tags(text[text.find(">", start) + 1 : end]))
+    return end, references_decoded(without_tags(text[text.find(">", start) + 1 : end]))
 
 
 def _html_headings(text: str) -> list[_RawHeading]:

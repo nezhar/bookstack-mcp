@@ -475,7 +475,7 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         value = match[2] or ""
         if value[:1] in ("'", '"'):
             value = value[1:-1]
-        value = _decode(value)
+        value = references_decoded(value)
         if name == "href":
             href = value
         if name in _BOOLEAN:
@@ -494,10 +494,13 @@ def _text(raw: str) -> str:
     if "&" not in raw and "<" not in raw:
         return raw
     pieces = _MARKUP_OPEN.split(raw)
-    return "<".join(_decode(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces)
+    return "<".join(
+        references_decoded(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
+    )
 
 
-def _decode(text: str) -> str:
+def references_decoded(text: str) -> str:
+    """``text`` with its character references decoded as libxml2 decodes them."""
     return _REFERENCE.sub(_decoded, text)
 
 
