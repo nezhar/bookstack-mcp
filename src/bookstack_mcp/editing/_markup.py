@@ -11,6 +11,7 @@ is text, ``<b>`` is a tag, and a no-break space is not a space.
 import bisect
 import functools
 import html
+import html.entities
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -27,6 +28,9 @@ _MARKUP_START = re.compile(r"<(?:[A-Za-z]|/[A-Za-z]|!|\?)")
 _ATTRIBUTE = re.compile(r"([^\s/>\"'=][^\s/>\"'=]*)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))?")
 # Character references as libxml2 decodes them: named ones only with their semicolon.
 _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# The named references libxml2 knows up to 2.13, HTML 4's and `apos`; it keeps others, such
+# as `&AMP;` or `&check;`, as text.
+_NAMED_REFERENCES = {**html.entities.name2codepoint, "apos": 39}
 # A `<` that starts markup; any other `<` is text.
 _MARKUP_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
 _SINGLE_QUOTED = re.compile(r"=\s*'([^']*)'")
@@ -494,7 +498,15 @@ def _text(raw: str) -> str:
 
 
 def _decode(text: str) -> str:
-    return _REFERENCE.sub(lambda m: html.unescape(m.group(0)), text)
+    return _REFERENCE.sub(_decoded, text)
+
+
+def _decoded(reference: re.Match[str]) -> str:
+    text = reference.group(0)
+    if text[1] == "#":
+        return html.unescape(text)
+    code = _NAMED_REFERENCES.get(text[1:-1])
+    return text if code is None else chr(code)
 
 
 def _bookstack_id(name: str, value: str) -> bool:

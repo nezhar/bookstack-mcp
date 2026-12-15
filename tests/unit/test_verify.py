@@ -724,6 +724,26 @@ def test_chained_html_edit_that_writes_a_processing_instruction_is_counted_on_th
     assert not verify(apply_edits(before, edits[1:]).text, "html", checks).verified
 
 
+@pytest.mark.parametrize(
+    ("new", "stored"),
+    [
+        # libxml2 keeps a named reference it does not know as text, and reads HTML 4's.
+        ("A &AMP; b", "A &amp;AMP; b"),
+        ('<a href="#x" title="&check;">A</a> b', '<a href="#x" title="&amp;check;">A</a> b'),
+        ("&lang;A&rang; b", "\u2329A\u232a b"),
+    ],
+)
+def test_html_edit_that_writes_a_reference_is_read_as_bookstack_stores_it(
+    new: str, stored: str
+) -> None:
+    before = '<p id="bkmrk-hello-world">Hello world</p><p id="bkmrk-other">Other</p>'
+    edits = [Edit("Hello world", new)]
+    checks = checks_for_edits(before, apply_edits(before, edits).text, edits, "html")
+    stored_page = f'<p id="bkmrk-hello-world">{stored}</p><p id="bkmrk-other">Other</p>'
+    assert verify(stored_page, "html", checks).verified
+    assert not verify(before, "html", checks).verified
+
+
 def test_chained_html_edit_of_an_attribute_an_earlier_edit_wrote_is_counted_on_the_markup() -> None:
     before = '<p id="bkmrk-a"><a href="#one">a</a></p><p id="bkmrk-b"><a href="#three">b</a></p>'
     edits = [Edit('href="#one"', 'href="#two"'), Edit('href="#two"', 'href="#three"')]
