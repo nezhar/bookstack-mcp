@@ -9,7 +9,7 @@ import contextlib
 import io
 import logging
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import httpx2
@@ -28,6 +28,25 @@ from bookstack_mcp.client.retry import RetryPolicy
 from .virtual_time import on_virtual_time, stall
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
+
+
+@pytest.fixture(autouse=True)
+async def ends_in_time() -> AsyncIterator[None]:
+    """Fail a test that would wait for good, as on a sleep whose waiter is never told it
+    ended: the fake clocks here take no real time, so after 10 s every task of the test's
+    loop is cancelled. (A test on its own virtual-time loop fails as that loop would wait.)"""
+    loop = asyncio.get_running_loop()
+    stuck: list[bool] = []
+
+    def cancel_all() -> None:
+        stuck.append(True)
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+
+    watchdog = loop.call_later(10, cancel_all)
+    yield
+    watchdog.cancel()
+    assert not stuck, "the test did not end within 10 s"
 
 
 class FakeTime:
