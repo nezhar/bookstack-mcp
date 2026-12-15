@@ -327,6 +327,29 @@ def test_find_section_unique_substring() -> None:
     assert find_section(_outline(), "linux").text == "Install on Linux"
 
 
+def test_find_section_reads_a_heading_s_other_spaces_as_spaces() -> None:
+    outline = build_outline(
+        "# Setup\u3000guide\n## Step\u2003one\n## Step one\n# Step\u2002two\n", "markdown"
+    )
+    assert [h.text for h in outline] == [
+        "Setup\u3000guide",
+        "Step\u2003one",
+        "Step one",
+        "Step\u2002two",
+    ]
+    assert find_section(outline, "setup guide").text == "Setup\u3000guide"
+    assert find_section(outline, "Step\u2003one").offset == outline[1].offset
+    assert find_section(outline, "Step one").offset == outline[2].offset
+    assert find_section(outline, "step  two").text == "Step\u2002two"
+    assert find_section(outline, "two").text == "Step\u2002two"
+    assert find_section(outline, "Setup\u3000guide>step one").offset == outline[2].offset
+    with pytest.raises(SectionAmbiguous) as err:
+        find_section(outline, "step  one")
+    # Each listed path finds its heading.
+    found = [find_section(outline, path) for path in err.value.candidates]
+    assert [h.offset for h in found] == [outline[1].offset, outline[2].offset]
+
+
 def test_find_section_ambiguous() -> None:
     with pytest.raises(SectionAmbiguous) as err:
         find_section(_outline(), "install on")
@@ -786,6 +809,10 @@ def test_code_span_in_heading_shows_its_content_as_it_is() -> None:
         ("## `a  b`", "a  b"),
         ("## x  `a\tb`  y", "x a\tb y"),
         ("## `a\u00a0\u00a0b`", "a  b"),
+        # Other spaces show as they are, at the ends too: only ASCII whitespace and no-break
+        # spaces are trimmed.
+        ("## \u2003a\u2002\u2002b&emsp; \u3000", "\u2003a\u2002\u2002b\u2003 \u3000"),
+        ("## &nbsp; a\u00a0\t\u00a0b &nbsp;", "a b"),
         ("`a  \nb`\n===", "a   b"),
         # A backslash at the end of a line is a hard break; before spaces, it is text.
         ("Step 1\\\nInstall\n===", "Step 1 Install"),

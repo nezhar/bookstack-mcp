@@ -27,7 +27,7 @@ import bisect
 import html
 import html.entities
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -50,7 +50,11 @@ _MD_QUOTE = re.compile(r" {0,3}> ?")
 # run to their end. A "<" that starts neither is text.
 _MD_INLINE = re.compile(r"[\\`<&]")
 _MD_BACKTICKS = re.compile(r"`+")
-_MD_SPACES = re.compile(r"\s+")
+# The whitespace a markdown heading's text shows as one space: ASCII whitespace, and the
+# no-break space, which BookStack's navigation shows as a space. Other spaces, such as U+2003
+# or U+3000, show as they are, and only PHP's `trim` set is taken off its ends.
+_MD_SPACES = re.compile(r"[ \t\n\r\f\xa0]+")
+_MD_TRIMMED = " \t\n\r\x00\x0b"
 _MD_AUTOLINK = re.compile(
     r"<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]++@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
     r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*+"
@@ -273,22 +277,22 @@ def find_section(outline: Sequence[Heading], name: str) -> Heading:
         raise InvalidArgument("The section name must not be blank.")
     paths = _paths(outline)
     exact = [i for i, h in enumerate(outline) if h.text.casefold() == wanted]
+    if not exact:
+        # A heading shows spaces other than ASCII ones as they are ("a\u2003b"), which a
+        # name may give as spaces.
+        wanted = _spaced(wanted)
+        exact = [i for i, h in enumerate(outline) if _spaced(h.text.casefold()) == wanted]
     if len(exact) == 1:
         return outline[exact[0]]
     if exact:
         raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in exact])
     if ">" in name:
-        wanted_path = _path_key(name)
-        by_path = [
-            i
-            for i, path in enumerate(paths)
-            if any(_path_key(">".join(path[-k:])) == wanted_path for k in range(1, len(path) + 1))
-        ]
+        by_path = _on_path(paths, name, str.strip) or _on_path(paths, name, _spaced)
         if len(by_path) == 1:
             return outline[by_path[0]]
         if by_path:
             raise SectionAmbiguous(name, [_PATH_SEP.join(paths[i]) for i in by_path])
-    partial = [i for i, h in enumerate(outline) if wanted in h.text.casefold()]
+    partial = [i for i, h in enumerate(outline) if wanted in _spaced(h.text.casefold())]
     if not partial:
         raise SectionNotFound(name, [h.text for h in outline])
     if len(partial) > 1:
@@ -311,9 +315,24 @@ def _paths(outline: Sequence[Heading]) -> list[list[str]]:
     return paths
 
 
-def _path_key(path: str) -> str:
-    """A path compared case-insensitively, whatever the spacing around its '>'."""
-    return _PATH_SEP.join(part.strip() for part in path.split(">")).casefold()
+def _on_path(paths: list[list[str]], name: str, spaced: Callable[[str], str]) -> list[int]:
+    """Which ``paths`` end in the path ``name``, compared case-insensitively, whatever the
+    spacing around its '>', and with each heading text read by ``spaced``."""
+    wanted = _path_key(name, spaced)
+    return [
+        i
+        for i, path in enumerate(paths)
+        if any(_path_key(">".join(path[-k:]), spaced) == wanted for k in range(1, len(path) + 1))
+    ]
+
+
+def _path_key(path: str, spaced: Callable[[str], str]) -> str:
+    return _PATH_SEP.join(spaced(part) for part in path.split(">")).casefold()
+
+
+def _spaced(text: str) -> str:
+    """``text`` with each run of whitespace as one space, none at its ends."""
+    return " ".join(text.split())
 
 
 # (level, text, anchor, offset, end, list items): where the heading starts and where it
@@ -1115,8 +1134,9 @@ def _heading_text(source: str, rules: MarkdownRules) -> str:
     character as itself, an autolink as its address, raw HTML left out and entities decoded.
     Other inline markup, such as emphasis or a link, stays as it is written.
 
-    Runs of whitespace show as one space, but in a code span, whose spaces BookStack shows
-    as they are (a no-break space as a space)."""
+    Runs of ASCII whitespace and no-break spaces show as one space, but in a code span,
+    whose spaces BookStack shows as they are (a no-break space as a space). Other spaces
+    show as they are, as BookStack's navigation shows them."""
     last: dict[str, int] = {}  # where each terminator of raw HTML last occurs
     runs: dict[int, list[int]] = {}  # where the runs of backticks of each length start
     for run in _MD_BACKTICKS.finditer(source):
@@ -1138,7 +1158,7 @@ def _heading_text(source: str, rules: MarkdownRules) -> str:
         copied = at
     pieces.append(source[copied:])
     parts.append(_MD_SPACES.sub(" ", "".join(pieces)))
-    return "".join(parts).strip()
+    return "".join(parts).strip(_MD_TRIMMED)
 
 
 def _inline(
