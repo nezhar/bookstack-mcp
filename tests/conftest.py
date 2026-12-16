@@ -32,6 +32,10 @@ from integration.conftest import (
     api,
 )
 
+# Before tests/protocol/conftest.py imports fastmcp, as in the server: importing the package
+# first keeps FastMCP from reading `.env` in the working directory.
+import bookstack_mcp  # noqa: F401
+
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if os.environ.get("RUN_INTEGRATION") == "1":
