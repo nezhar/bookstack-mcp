@@ -563,6 +563,15 @@ async def test_list_images_reads_the_instance_pages_newest_first_for_many_books(
     assert set(page_lists(gallery)) == {(None, "-id")}
 
 
+async def test_list_images_reads_ten_books_one_by_one(
+    make_server: MakeServer, gallery: Gallery
+) -> None:
+    scope = ",".join(f"book:{book}=read" for book in range(1, 11))  # 10 books: 1 to 10
+    result = await call(server(make_server, scope=scope), "list_images")
+    assert [row["id"] for row in result.structured_content["images"]] == [91, 21, 11]
+    assert page_lists(gallery) == [(str(book), "-id") for book in range(1, 11)]
+
+
 async def test_list_images_says_when_the_images_were_too_many_to_check(
     make_server: MakeServer, gallery: Gallery
 ) -> None:
@@ -638,12 +647,20 @@ async def test_upload_outside_fails_like_a_missing_page_without_fetching(
     assert sent(gallery, "POST") == []
 
 
+@pytest.mark.parametrize(
+    ("book_id", "expected"),
+    [
+        (9, "BookStack error (HTTP 404): Page not found."),
+        (1, "Book 1 is read-only for this server"),
+    ],
+    ids=["page-out-of-the-scope", "page-into-a-read-book"],
+)
 async def test_upload_from_a_url_checks_the_scope_again_after_the_fetch(
-    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches, book_id: int, expected: str
 ) -> None:
-    fetches.during = lambda: gallery.move_page(20, 9)  # out of the scope while fetching
+    fetches.during = lambda: gallery.move_page(20, book_id)  # moved while fetching
     message = await error(server(make_server, scope=SCOPE), "upload_image", page_id=20, source=URL)
-    assert message.startswith("BookStack error (HTTP 404): Page not found.")
+    assert message.startswith(expected)
     assert fetches.urls == [URL]
     assert sent(gallery, "POST") == []
 
