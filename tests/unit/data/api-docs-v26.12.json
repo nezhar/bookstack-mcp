@@ -65,6 +65,13 @@
     {"name": "image-gallery-update", "uri": "api/image-gallery/{id}", "method": "PUT", "body_params": {"name": ["string", "max:180"], "image": ["file", "image_extension", "mimes:jpeg,png,apng,gif,webp,avif", "max:50000"]}},
     {"name": "image-gallery-delete", "uri": "api/image-gallery/{id}", "method": "DELETE", "body_params": null}
   ],
+  "revisions": [
+    {"name": "revisions-list", "uri": "api/revisions", "method": "GET", "body_params": null},
+    {"name": "revisions-read", "uri": "api/revisions/{id}", "method": "GET", "body_params": null},
+    {"name": "revisions-restore", "uri": "api/revisions/{id}", "method": "PUT", "body_params": null},
+    {"name": "revisions-changes", "uri": "api/revisions/{id}/changes", "method": "GET", "body_params": null},
+    {"name": "revisions-delete", "uri": "api/revisions/{id}", "method": "DELETE", "body_params": null}
+  ],
   "search": [
     {"name": "search-all", "uri": "api/search", "method": "GET", "body_params": {"query": ["required"], "page": ["integer", "min:1"], "count": ["integer", "min:1", "max:100"]}},
     {"name": "search-book", "uri": "api/search/book/{id}", "method": "GET", "body_params": {"query": ["required"], "page": ["integer", "min:1"], "count": ["integer", "min:1", "max:100"]}},

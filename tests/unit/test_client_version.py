@@ -34,6 +34,7 @@ def test_features_26_09() -> None:
         image_data=True,
         imports_api=True,
         unique_revision_numbers=False,
+        revisions_api=False,
         markdown=MarkdownRules(tables="pipe", matched_header=True, any_case_tags=True),
     )
 
@@ -55,6 +56,7 @@ def test_features_26_12() -> None:
     assert Features.from_version("v26.12") == replace(
         Features.from_version("v26.09.3"),
         unique_revision_numbers=True,
+        revisions_api=True,
         markdown=MarkdownRules(
             tables="no_block",
             padded_one=True,
@@ -91,7 +93,7 @@ def test_features_25_07() -> None:
 
 def test_features_25_02() -> None:
     f = Features.from_version("v25.02")
-    assert f == Features(False, False, False, False, False, False, False, MarkdownRules())
+    assert f == Features(False, False, False, False, False, False, False, False, MarkdownRules())
 
 
 def test_links() -> None:

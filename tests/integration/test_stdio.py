@@ -20,6 +20,9 @@ pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TIMEOUT_S = 60.0
+LINE_LIMIT = 16 * 1024 * 1024
+"""Longest stdout line this test reads. Each message is one line, and `tools/list` with every
+toolset is larger than asyncio's default limit of 64 KiB."""
 
 
 async def _send(process: asyncio.subprocess.Process, message: dict[str, Any]) -> None:
@@ -61,6 +64,7 @@ async def test_stdout_carries_only_json_rpc(bookstack: BookStackInstance) -> Non
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        limit=LINE_LIMIT,
     )
     lines: list[bytes] = []
     try:
