@@ -167,7 +167,7 @@ def test_image_holds_the_package_but_no_dev_tools_compilers_or_uv_cache() -> Non
         "find / -xdev -type d \\( -path '*/.cache/uv' -o -name 'archive-v[0-9]*' \\) -print; "
         "find /app ! -type l -perm -o+w -print; "
         "test -e /app/src && echo /app/src; "
-        "test -e /usr/local/lib/python3.12/__pycache__/os.cpython-312.pyc || echo no stdlib .pyc; "
+        "test -e \"$(python -c 'import json; print(json.__cached__)')\" || echo no stdlib .pyc; "
         "python -c 'import bookstack_mcp; print(bookstack_mcp.__file__)'; "
         "bookstack-mcp --version"
     )

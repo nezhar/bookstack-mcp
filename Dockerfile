@@ -46,7 +46,8 @@ LABEL org.opencontainers.image.title="bookstack-mcp" \
 
 # The base image ships the standard library without .pyc files, and the read-only root keeps
 # Python from writing them, so every start would compile it again: compile it once here.
-RUN python -m compileall -q -j 0 /usr/local/lib/python3.12 \
+RUN stdlib="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+    && python -m compileall -q -j 0 "$stdlib" \
     && groupadd --gid 10001 bookstack-mcp \
     && useradd --no-log-init --uid 10001 --gid 10001 \
        --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin bookstack-mcp
