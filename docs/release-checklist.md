@@ -37,7 +37,7 @@ BOOKSTACK_URL=… BOOKSTACK_TOKEN_ID=… BOOKSTACK_TOKEN_SECRET=… \
 Install the server from the release commit, as the README says, in:
 
 - each stdio client the README documents;
-- one MCP client over HTTP, against a server run with `BOOKSTACK_MCP_TRANSPORT=http` behind TLS that signs in through our Keycloak realm.
+- one MCP client over HTTP that signs in through our Keycloak realm, against a server run with `BOOKSTACK_MCP_TRANSPORT=http` behind TLS.
 
 In each:
 
@@ -53,7 +53,7 @@ Over HTTP also:
 
 ## 5. Read-only mode
 
-- [ ] With `BOOKSTACK_MCP_READ_ONLY=true`, `bookstack-mcp check` and the stdio client list no write tool (no `create_page`, `edit_page`, `append_to_page`, `update_page`, `delete_item` or other tool that writes), and the read from step 4 still works.
+- [ ] With `BOOKSTACK_MCP_READ_ONLY=true`, `bookstack-mcp check` and a stdio client list no write tool (no `create_page`, `edit_page`, `append_to_page`, `update_page`, `delete_item` or other tool that writes), and the read from step 4 still works.
 
 ## 6. Scope and deletes
 
