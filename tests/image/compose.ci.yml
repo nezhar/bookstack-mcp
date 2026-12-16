@@ -1,0 +1,20 @@
+# On top of deploy/compose.yml in the image job of the integration workflow (its "Start the
+# compose example" step):
+#
+#   docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml up -d --wait
+#
+# Caddy serves https://localhost with a certificate from its own CA, and the server reaches the
+# BookStack fixture through the host. The issuer is never asked: no check there sends a token.
+# Paths are relative to deploy/, the first file's directory.
+services:
+  bookstack-mcp:
+    environment:
+      BOOKSTACK_URL: http://host.docker.internal:6875
+      BOOKSTACK_MCP_PUBLIC_URL: https://localhost
+      BOOKSTACK_MCP_OAUTH_ISSUER: https://keycloak.invalid/realms/bsmcp-ci
+    extra_hosts:
+      - host.docker.internal:host-gateway
+
+  caddy:
+    volumes:
+      - ../tests/image/Caddyfile:/etc/caddy/Caddyfile:ro

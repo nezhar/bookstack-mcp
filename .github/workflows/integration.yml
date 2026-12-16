@@ -94,7 +94,8 @@ jobs:
 
   # The Docker image, smoke-tested (tests/image) against the BookStack fixture and the Keycloak
   # test realm. It runs on the host network, so that Keycloak (localhost:8080) and its public URL
-  # (http://localhost:8000) are loopback, where the server accepts plain http.
+  # (http://localhost:8000) are loopback, where the server accepts plain http. Then the compose
+  # example (deploy/compose.yml), started as the README says, checked through its Caddy.
   image:
     name: Docker image
     runs-on: ubuntu-latest
@@ -118,12 +119,6 @@ jobs:
       - name: Build the image
         run: docker build -t bookstack-mcp:ci .
 
-      - name: Check the compose example
-        run: |
-          mkdir -p deploy/secrets
-          touch deploy/secrets/bookstack_token_id deploy/secrets/bookstack_token_secret
-          docker compose -f deploy/compose.yml config --quiet
-
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Install dependencies
@@ -142,7 +137,7 @@ jobs:
           printf '%s' bsmcp-it-admin-0000000000000000 > "$secrets/bookstack_token_id"
           printf '%s' bsmcp-it-admin-secret-000000000 > "$secrets/bookstack_token_secret"
           docker run -d --name bsmcp-image --network host \
-            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges:true \
             -v "$secrets:/run/secrets:ro" \
             -e BOOKSTACK_URL=http://localhost:6875 \
             -e BOOKSTACK_TOKEN_ID_FILE=/run/secrets/bookstack_token_id \
@@ -152,7 +147,26 @@ jobs:
             -e BOOKSTACK_MCP_OAUTH_AUDIENCE=https://mcp.bsmcp.test \
             bookstack-mcp:ci
 
-      - name: Image smoke test
+      # The README's steps: the secret files written with its commands (the token on standard
+      # input here), build, check, up. tests/image/compose.ci.yml goes on top: Caddy serves
+      # https://localhost with its own CA, and the server reaches the fixture through the host.
+      - name: Start the compose example
+        run: |
+          printf '%s\n' bsmcp-it-admin-0000000000000000 bsmcp-it-admin-secret-000000000 | {
+            install -d -m 700 deploy/secrets
+            (
+              umask 077
+              printf 'Token ID: '; read -rs id; echo; printf '%s\n' "$id" > deploy/secrets/bookstack_token_id
+              printf 'Token secret: '; read -rs secret; echo; printf '%s\n' "$secret" > deploy/secrets/bookstack_token_secret
+            )
+          }
+          chmod 400 deploy/secrets/* && sudo chown 10001:10001 deploy/secrets/*
+          compose="docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml"
+          $compose build
+          $compose run --rm bookstack-mcp check
+          $compose up -d --wait --wait-timeout 180
+
+      - name: Image and compose smoke tests
         run: RUN_IMAGE=1 uv run pytest tests/image
 
       - name: Logs
@@ -160,10 +174,12 @@ jobs:
         run: |
           docker logs bsmcp-image || true
           docker logs bsmcp-keycloak || true
+          docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml logs || true
           docker compose -f tests/integration/compose.yml -p bsmcp-it logs bookstack || true
 
       - name: Remove the containers
         if: always()
         run: |
           docker rm -f bsmcp-image bsmcp-keycloak || true
+          docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml down -v || true
           docker compose -f tests/integration/compose.yml -p bsmcp-it down -v
