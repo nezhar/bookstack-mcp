@@ -91,3 +91,97 @@ jobs:
       - name: Remove Keycloak
         if: always()
         run: docker rm -f bsmcp-keycloak
+
+  # The Docker image, smoke-tested (tests/image) against the BookStack fixture and the Keycloak
+  # test realm. It runs on the host network, so that Keycloak (localhost:8080) and its public URL
+  # (http://localhost:8000) are loopback, where the server accepts plain http. Then the compose
+  # example (deploy/compose.yml), started as the README says, checked through its Caddy.
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Both started first, so they boot while the image builds; the fixture and the tests wait.
+      - name: Start Keycloak
+        run: >-
+          docker run -d --name bsmcp-keycloak -p 8080:8080
+          -v "$GITHUB_WORKSPACE/tests/keycloak/realms:/opt/keycloak/data/import:ro"
+          quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+          start-dev --import-realm
+
+      - name: Start BookStack
+        run: docker compose -f tests/integration/compose.yml -p bsmcp-it up -d
+
+      - name: Build the image
+        run: docker build -t bookstack-mcp:ci .
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.15"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      # The fixture waits for BookStack and provisions the API tokens; the stack stays up.
+      - name: Provision BookStack
+        run: RUN_INTEGRATION=1 uv run pytest tests/integration/test_fixture.py -m integration -k test_admin_token_lists_books
+
+      # As deploy/compose.yml runs it: read-only, a tmpfs at /tmp, no capabilities, and the
+      # fixture's admin token (test-only values from tests/integration/conftest.py) from files.
+      - name: Start the image
+        run: |
+          secrets="$RUNNER_TEMP/secrets"
+          mkdir -p "$secrets"
+          printf '%s' bsmcp-it-admin-0000000000000000 > "$secrets/bookstack_token_id"
+          printf '%s' bsmcp-it-admin-secret-000000000 > "$secrets/bookstack_token_secret"
+          docker run -d --name bsmcp-image --network host \
+            --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$secrets:/run/secrets:ro" \
+            -e BOOKSTACK_URL=http://localhost:6875 \
+            -e BOOKSTACK_TOKEN_ID_FILE=/run/secrets/bookstack_token_id \
+            -e BOOKSTACK_TOKEN_SECRET_FILE=/run/secrets/bookstack_token_secret \
+            -e BOOKSTACK_MCP_PUBLIC_URL=http://localhost:8000 \
+            -e BOOKSTACK_MCP_OAUTH_ISSUER=http://localhost:8080/realms/bsmcp-it \
+            -e BOOKSTACK_MCP_OAUTH_AUDIENCE=https://mcp.bsmcp.test \
+            bookstack-mcp:ci
+
+      # The README's steps: the secret files written with its commands (the token on standard
+      # input here), build, check, up. tests/image/compose.ci.yml goes on top: Caddy serves
+      # https://localhost with its own CA, and the server reaches the fixture through the host.
+      - name: Start the compose example
+        run: |
+          printf '%s\n' bsmcp-it-admin-0000000000000000 bsmcp-it-admin-secret-000000000 | {
+            install -d -m 700 deploy/secrets
+            (
+              umask 077
+              printf 'Token ID: '; read -rs id; echo; printf '%s\n' "$id" > deploy/secrets/bookstack_token_id
+              printf 'Token secret: '; read -rs secret; echo; printf '%s\n' "$secret" > deploy/secrets/bookstack_token_secret
+            )
+          }
+          chmod 400 deploy/secrets/* && sudo chown 10001:10001 deploy/secrets/*
+          compose="docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml"
+          $compose build
+          $compose run --rm bookstack-mcp check
+          $compose up -d --wait --wait-timeout 180
+
+      - name: Image and compose smoke tests
+        run: RUN_IMAGE=1 uv run pytest tests/image
+
+      - name: Logs
+        if: failure()
+        run: |
+          docker logs bsmcp-image || true
+          docker logs bsmcp-keycloak || true
+          docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml logs || true
+          docker compose -f tests/integration/compose.yml -p bsmcp-it logs bookstack || true
+
+      - name: Remove the containers
+        if: always()
+        run: |
+          docker rm -f bsmcp-image bsmcp-keycloak || true
+          docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml down -v || true
+          docker compose -f tests/integration/compose.yml -p bsmcp-it down -v

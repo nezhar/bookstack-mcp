@@ -25,6 +25,8 @@ All code lives under `src/bookstack_mcp/`:
 
 Outside the package: `scripts/gen_tool_docs.py` generates `docs/tools.md`, the tool reference,
 from the server itself.
+`Dockerfile` builds the HTTP transport's image (non-root, read-only root filesystem);
+`deploy/` holds an example compose file that runs it behind Caddy.
 
 Tests:
 
@@ -34,6 +36,7 @@ Tests:
   The `bookstack` fixture starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875) and provisions admin and viewer API tokens. `bookstack` and `admin_client` are in `tests/conftest.py`, shared with `tests/contract/`; `viewer_client`, `sandbox_book`, `tinker` and the helpers are in `tests/integration/conftest.py`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
 - `tests/contract/` checks `client/endpoints.py` against the API docs of a real BookStack (`GET /api/docs.json`), on the same fixture.
 - `tests/keycloak/` checks the HTTP transport's token checks against a real Keycloak (`RUN_KEYCLOAK=1`, with Keycloak on `localhost:8080` and the realms in `tests/keycloak/realms` imported; see the Keycloak job in `.github/workflows/integration.yml`). `tests/protocol/test_http.py` covers the same with tokens signed by a local key.
+- `tests/image/` smoke-tests the Docker image as a running container, and `deploy/compose.yml` through its Caddy (`RUN_IMAGE=1`; see the image job in `.github/workflows/integration.yml`, which starts both with the BookStack fixture, the image also with the Keycloak test realm).
 
 ## Commands
 
@@ -49,9 +52,10 @@ uv run bookstack-mcp                            # run the server over stdio
 BOOKSTACK_MCP_TRANSPORT=http uv run bookstack-mcp  # over HTTP; needs the OAuth settings (README)
 uv run bookstack-mcp check                      # test the configuration against BookStack
 uv run python scripts/gen_tool_docs.py          # regenerate docs/tools.md
+docker build -t bookstack-mcp .                 # the HTTP transport's image (Dockerfile)
 ```
 
-CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance, and the Keycloak tests against a Keycloak container. The nightly workflow runs the contract and integration tests against every BookStack version in its matrix, and opens an issue when Docker Hub has a newer BookStack release.
+CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog secret scan on every pull request, and fails when `docs/tools.md` differs from what `scripts/gen_tool_docs.py` generates. The integration workflow runs the integration tests against every supported BookStack version, then the README's quick start (`bookstack-mcp check`) against the same instance, and the Keycloak tests against a Keycloak container; it also builds the Docker image and smoke-tests it against BookStack and Keycloak. The nightly workflow runs the contract and integration tests against every BookStack version in its matrix, and opens an issue when Docker Hub has a newer BookStack release.
 
 ## Conventions
 

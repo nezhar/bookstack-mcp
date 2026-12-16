@@ -1,0 +1,20 @@
+# Keeps the pinned digests and versions current: the base images in the Dockerfile, Caddy in the
+# compose example, and the actions in the workflows.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    # New python:3.12-slim digests only (patches, Debian fixes); 3.13 is a change of its own.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -15,6 +15,7 @@ wheels/
 
 # Environments
 .env
+deploy/secrets/
 .venv/
 venv/
 env/

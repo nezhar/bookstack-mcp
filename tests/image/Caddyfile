@@ -1,0 +1,12 @@
+# deploy/Caddyfile for CI (tests/image/compose.ci.yml): localhost with Caddy's own CA.
+{
+	skip_install_trust
+}
+
+localhost {
+	tls internal
+	request_body {
+		max_size 15MB
+	}
+	reverse_proxy bookstack-mcp:8000
+}

@@ -1,0 +1,12 @@
+# The image needs only the package and what building it reads. Everything else stays out of the
+# build context: tests, caches, virtual environments, .env files, deploy/secrets and .git.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*

@@ -113,7 +113,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_MCP_REQUESTS_PER_MINUTE` | `150` | Most API requests the server sends in any 60 seconds (1 to 10000); up to 10 of them may go at once. Keep it under BookStack's `API_REQUESTS_PER_MIN` (default 180), which counts per user. |
 | `BOOKSTACK_MCP_TIMEOUT_SECONDS` | `30` | Timeout of one API request, in seconds (1 to 600). Retries of a failed request stop 30 seconds after it was first sent, so with the default a request that timed out is not sent again. |
 | `BOOKSTACK_MCP_MAX_READ_CHARS` | `20000` | Characters `read_page` returns per call unless the model passes `max_chars` (1000 to 200000, used up to 100000); longer pages come in chunks. |
-| `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` | `10000000` | Largest file `add_attachment`, `upload_image` or `update_image` uploads, in bytes (1 to 1000000000); a larger file is refused before anything is sent. BookStack has its own limit, `FILE_UPLOAD_SIZE_LIMIT` (in MB, default 50). |
+| `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` | `10000000` | Largest file `add_attachment`, `upload_image` or `update_image` uploads, in bytes (1 to 1000000000); a larger file is refused before anything is sent. BookStack has its own limit, `FILE_UPLOAD_SIZE_LIMIT` (in MB, default 50). Over HTTP, the file comes base64-encoded in JSON, 4/3 of its size: a proxy's body limit must fit that, as the 15 MB of `deploy/Caddyfile` fits 10 MB. |
 | `BOOKSTACK_MCP_MAX_BINARY_BYTES` | `10485760` | Largest PDF `export` returns, in bytes (1 to 104857600); a larger one fails with a link to download it in BookStack. |
 | `BOOKSTACK_MCP_URL_FETCH` | `true` | `false` stops the server from fetching images from URLs. It fetches only `http` and `https` URLs on port 80 or 443 whose host resolves to public addresses only: never loopback, private or link-local ones (such as cloud metadata at `169.254.169.254`) or other internal ranges. It connects to the address it checked, follows at most 3 redirects, each checked the same way and none from `https` to `http`, ignores `HTTP_PROXY` and `HTTPS_PROXY`, and takes JPEG, PNG, GIF, WebP and AVIF images only, judged by their content. Certificates are checked against the system's CAs, or those named by `SSL_CERT_FILE` or `SSL_CERT_DIR` when set; `BOOKSTACK_MCP_VERIFY_TLS` and `BOOKSTACK_MCP_CA_BUNDLE` apply to BookStack only. |
 | `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
@@ -182,6 +182,8 @@ BOOKSTACK_MCP_OAUTH_ISSUER=https://keycloak.example.com/realms/example \
   uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 ```
 
+To run it in Docker instead, see [Deploy with Docker](#deploy-with-docker).
+
 The server speaks plain HTTP on `BOOKSTACK_MCP_HOST` and `BOOKSTACK_MCP_PORT` (`127.0.0.1:8000`). Put a reverse proxy in front of it that terminates TLS for the public URL and passes the `Host` header on, or name the host the proxy sends in `BOOKSTACK_MCP_ALLOWED_HOSTS`. Serve it at the root of a host name of its own: the OAuth metadata lives at `/.well-known/oauth-protected-resource/mcp` on that host. The server trusts `X-Forwarded-Proto` and `X-Forwarded-For` only from the addresses in `FORWARDED_ALLOW_IPS` (uvicorn's setting, `127.0.0.1,::1` by default); when the proxy runs elsewhere, set it to the proxy's address. Otherwise the one redirect the server sends, from `/mcp/` to `/mcp` (307), points at `http://`; clients should use the URL without a trailing slash either way.
 
 `GET /health` answers without a token: `200 {"status": "ok"}` when BookStack answered `/api/system` at the last check, `503 {"status": "unavailable"}` otherwise. It asks BookStack at most once every 10 seconds, however often it is called, and says nothing else. Those requests count towards BookStack's `API_REQUESTS_PER_MIN` for the token's user, but not towards `BOOKSTACK_MCP_REQUESTS_PER_MINUTE`.
@@ -194,6 +196,39 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 2. **`openid` and `sub`.** Clients ask for the `openid` scope, which the server requires. It does not bring the user: in Keycloak 26 the realm's built-in `basic` client scope adds `sub` to access tokens. Keep `basic` as a default scope; the server refuses tokens without `sub`.
 3. **Clients.** MCP clients that register themselves need Keycloak 26.6 or later (dynamic client registration with the fix for MCP clients). Under Clients, Client registration, the anonymous access policies decide who may register: "Trusted Hosts" lists the hosts registration requests may come from and the redirect URIs clients may use, and "Allowed Client Scopes" must allow the audience scope when it is not a realm default. Keep the "Consent Required" policy, so that each user confirms a self-registered client before it gets a token, and narrow "Trusted Hosts" to the hosts and redirect URIs of the clients you expect: with the audience scope as a realm default, any client that registers itself gets tokens for the server, and with them the shared BookStack account, once one user consents. Without dynamic registration, create an OpenID Connect client for each MCP client that lets you enter a client id, with the standard flow and the client's redirect URI.
 4. **Users.** Every user who can sign in to the realm through one of those clients can use the server. Use a realm of its own for the server, or restrict sign-in for its clients in Keycloak, to narrow that.
+
+### Deploy with Docker
+
+The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
+
+1. **BookStack.** Create the service account, its role and an API token as in [Prepare BookStack](#1-prepare-bookstack). Everyone who signs in acts as this one account (see the [security model](#security-model)).
+2. **Secrets.** Write the token ID and secret to files in `deploy/secrets/` (it is git-ignored) that only the container's user, uid 10001, may read. In bash or zsh, from the repository's root:
+
+   ```bash
+   install -d -m 700 deploy/secrets
+   (
+     umask 077
+     printf 'Token ID: '; read -rs id; echo; printf '%s\n' "$id" > deploy/secrets/bookstack_token_id
+     printf 'Token secret: '; read -rs secret; echo; printf '%s\n' "$secret" > deploy/secrets/bookstack_token_secret
+   )
+   chmod 400 deploy/secrets/* && sudo chown 10001:10001 deploy/secrets/*
+   ```
+
+   Under rootless Docker, with `userns-remap` or in Docker Desktop, uid 10001 on the host is not uid 10001 in the container: in place of the last line, run `chmod 444 deploy/secrets/*`. The directory, mode 700, still keeps other users of the host out.
+
+   To rotate the token, run `rm -f deploy/secrets/*`, the block again, then `docker compose -f deploy/compose.yml up -d --force-recreate bookstack-mcp`: the server reads the token only when it starts.
+
+3. **Keycloak.** Set up the realm as in [Set up the Keycloak realm](#set-up-the-keycloak-realm), with the public URL as the audience.
+4. **Configure.** In `deploy/compose.yml`, set `BOOKSTACK_URL`, `BOOKSTACK_MCP_PUBLIC_URL`, `BOOKSTACK_MCP_OAUTH_ISSUER` and any other [setting](#configuration). In `deploy/Caddyfile`, put the public URL's host name in place of `mcp.example.com`, and point that name at the Docker host, with ports 80 and 443 open. Its `request_body` limit, 15 MB, fits an upload of the default `BOOKSTACK_MCP_MAX_UPLOAD_BYTES`: raise both together.
+5. **Start it** from the repository's root: build the image, test the BookStack settings with `check`, then start the server and Caddy.
+
+   ```sh
+   docker compose -f deploy/compose.yml build
+   docker compose -f deploy/compose.yml run --rm bookstack-mcp check
+   docker compose -f deploy/compose.yml up -d
+   ```
+
+   `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers, and `docker compose -f deploy/compose.yml logs bookstack-mcp` shows its log. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
 
 ### Security model
 
