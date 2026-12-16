@@ -21,8 +21,9 @@ from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 from bookstack_mcp.tools.page_revisions import PERMISSION_HINT
 
-from .conftest import ADMIN_EMAIL, VIEWER_ROLE, BookStackInstance, Credentials, _expect, api
+from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _expect, api
 from .test_create_page import INITIAL_REVISION, _version
+from .test_update_page import UPDATER_EMAIL, updater  # noqa: F401 - a fixture used below
 
 pytestmark = pytest.mark.integration
 
@@ -105,11 +106,15 @@ def _revision_ids(admin: httpx2.Client, page_id: int) -> list[int]:
     return [row["id"] for row in listed["data"]]
 
 
-@pytest.fixture
-def admin_user(admin_client: httpx2.Client) -> dict[str, Any]:
-    users = _expect(api(admin_client, "GET", "/users", params={"filter[email]": ADMIN_EMAIL}), 200)
+def _user(admin: httpx2.Client, email: str) -> dict[str, Any]:
+    users = _expect(api(admin, "GET", "/users", params={"filter[email]": email}), 200)
     user: dict[str, Any] = users["data"][0]
     return user
+
+
+@pytest.fixture
+def admin_user(admin_client: httpx2.Client) -> dict[str, Any]:
+    return _user(admin_client, ADMIN_EMAIL)
 
 
 @pytest.fixture
@@ -207,6 +212,43 @@ async def test_a_page_saved_three_times_lists_and_reads_each_revision(
     assert f"{{{{@{included['id']}}}}}" in reads[1]["content"]
 
 
+async def test_an_author_the_page_does_not_name_is_named_from_their_revision(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    sandbox_book: int,
+    admin_user: dict[str, Any],
+    updater: Credentials,  # noqa: F811 - the fixture imported above
+) -> None:
+    _require_revisions(admin_client)
+    page = _create(admin_client, "/pages", book_id=sandbox_book, name="Shared", markdown="Admin.")
+    with bookstack.client(updater) as as_updater:
+        body = {"markdown": "Updater."}
+        _expect(api(as_updater, "PUT", f"/pages/{page['id']}", json=body), 200)
+    updater_source = _source(admin_client, page["id"])
+    _save(admin_client, page["id"], markdown="Admin again.")
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)
+    updater_user = _user(admin_client, UPDATER_EMAIL)
+    # The page names only the admin, as its creator, owner and last updater.
+    page_users = {stored[key]["id"] for key in ("created_by", "updated_by", "owned_by")}
+    assert page_users == {admin_user["id"]}
+
+    async with _mcp(bookstack, bookstack.admin) as mcp:
+        listed = await call(mcp, "list_page_revisions", page_id=page["id"])
+        middle = listed["revisions"][1]
+        read = await call(mcp, "read_page_revision", page_id=page["id"], revision_id=middle["id"])
+
+    admin = (admin_user["name"], admin_user["id"])
+    by_updater = (updater_user["name"], updater_user["id"])
+    assert [(r["author"], r["author_id"]) for r in listed["revisions"]] == [
+        admin,
+        by_updater,
+        admin,
+    ]
+    assert listed["notes"] == []
+    assert (read["author"], read["author_id"]) == by_updater
+    assert (read["source_field"], read["content"]) == updater_source
+
+
 async def test_a_revision_of_another_page_is_refused(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
@@ -278,11 +320,8 @@ async def test_a_role_that_may_not_view_revisions_is_told_so(
     bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
 ) -> None:
     _require_revisions(admin_client)
-    params = {"filter[display_name]": VIEWER_ROLE}
-    [role] = _expect(api(admin_client, "GET", "/roles", params=params), 200)["data"]
-    permissions = _expect(api(admin_client, "GET", f"/roles/{role['id']}"), 200)["permissions"]
-    if "revision-view-all" in permissions:
-        pytest.skip("the viewer role got revision-view-all from an upgrade to 26.12")
+    # The fixture creates the viewer's role with its own permissions, `revision-view-all` not
+    # among them (BookStack 26.05 gave it only to the roles that existed then).
     page = _create(admin_client, "/pages", book_id=sandbox_book, name="Viewed", markdown="Text.")
     [revision_id] = _revision_ids(admin_client, page["id"])
 
