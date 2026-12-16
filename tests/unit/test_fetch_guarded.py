@@ -496,6 +496,24 @@ async def test_connect_cap_covers_tcp_and_tls_together(monkeypatch: pytest.Monke
     assert started[1] - started[0] < 0.5  # 0.36 s here; 0.72 s with the cap for each phase
 
 
+async def test_time_left_recomputed_for_each_address() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == PUBLIC_V6:
+            await asyncio.sleep(0.3)
+            raise httpx2.ConnectError("Network is unreachable")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    await fetch_image(
+        "https://img.example/cat.png", timeout_s=5, resolver=resolver, transport_factory=transport
+    )
+    first, second = (r.extensions["timeout"] for r in transport.requests)
+    assert first["read"] > 4.9
+    assert second["read"] < 4.75  # what is left after the first address's 0.3 s
+    assert second["connect"] == second["read"]  # the last address may take all that is left
+
+
 async def test_connect_timeout_on_every_address() -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectTimeout("timed out")
@@ -781,6 +799,29 @@ async def test_smaller_max_bytes() -> None:
         transport_factory=FakeTransport(png),
     )
     assert message == "Refused the response from img.example: it is larger than 10 bytes."
+
+
+async def test_streamed_body_of_max_bytes_fetched_and_one_byte_more_refused() -> None:
+    # No Content-Length: the limit is checked while streaming.
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    at_limit = PNG + bytes(64 - len(PNG))
+    fetched = await fetch_image(
+        "https://img.example/cat.png",
+        max_bytes=64,
+        resolver=resolver,
+        transport_factory=FakeTransport(lambda r: httpx2.Response(200, stream=Body([at_limit]))),
+    )
+    assert fetched.content == at_limit
+    for chunks in ([at_limit + b"\x00"], [at_limit, b"\x00"]):
+        message = await refused(
+            "https://img.example/cat.png",
+            max_bytes=64,
+            resolver=resolver,
+            transport_factory=FakeTransport(
+                lambda r, c=chunks: httpx2.Response(200, stream=Body(c))
+            ),
+        )
+        assert message == "Refused the response from img.example: it is larger than 64 bytes."
 
 
 async def test_html_served_as_png_refused_without_echoing_it() -> None:
