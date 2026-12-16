@@ -310,6 +310,29 @@ def test_http_transport_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.allowed_hosts == ("bookstack-mcp", "*.internal.example", "[::1]")
 
 
+@pytest.mark.usefixtures("http_env")
+@pytest.mark.parametrize(
+    "url",
+    ["http://localhost:8080", "http://127.0.0.1:8080", "http://127.8.9.10", "http://[::1]:8080"],
+)
+def test_plain_http_is_allowed_on_loopback_only(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Over http, anyone on the path could hand out the realm's keys; on loopback no one is."""
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", url)
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", f"{url}/realms/team")
+    settings = Settings.load()
+    assert settings.public_url == url
+    assert settings.oauth_issuer == f"{url}/realms/team"
+
+
+@pytest.mark.usefixtures("http_env")
+def test_allowed_hosts_take_names_addresses_and_one_leading_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hosts = "bookstack-mcp, mcp.internal.example, *.internal.example, 10.0.0.5, [2001:db8::1]"
+    monkeypatch.setenv("BOOKSTACK_MCP_ALLOWED_HOSTS", hosts)
+    assert Settings.load().allowed_hosts == tuple(name.strip() for name in hosts.split(","))
+
+
 @pytest.mark.usefixtures("base_env")
 def test_http_transport_needs_an_issuer_and_a_public_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
@@ -339,7 +362,24 @@ def test_http_transport_needs_an_issuer_and_a_public_url(monkeypatch: pytest.Mon
         ("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team#x"),
         ("BOOKSTACK_MCP_OAUTH_AUDIENCE", " "),
         ("BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES", 'a"b'),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://mcp.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://10.0.0.5:8000"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://localhost.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://*"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://*.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp[1].example.com"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "http://keycloak.example.com/realms/team"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "http://192.168.1.10:8080/realms/team"),
         ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "**"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*a*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.example"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp?.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "[a-z]*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "[evil]"),
         ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.example.com:8443"),
         ("BOOKSTACK_MCP_ALLOWED_HOSTS", "https://mcp.example.com"),
         ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.example.com/mcp"),

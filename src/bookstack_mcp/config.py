@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
@@ -159,9 +160,37 @@ Transport = Literal["stdio", "http"]
 
 _SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 """An OAuth scope name (RFC 6749, section 3.3)."""
-_HOST_NAME = re.compile(r"[a-z0-9*](?:[a-z0-9.*-]*[a-z0-9*])?|\[[0-9a-f:.]+\]")
-"""A host name for `BOOKSTACK_MCP_ALLOWED_HOSTS`: letters, digits, dots, dashes and `*`
-wildcards, or an IPv6 address in brackets."""
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_PLAIN_HOST = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
+"""A host name of letters, digits, dashes and dots (an IDN in its `xn--` form), or an IPv4
+address."""
+_WILDCARD_HOST = re.compile(rf"\*(?:\.{_LABEL}){{2,}}")
+"""`*.` and at least two labels, such as `*.internal.example`: any subdomain of one domain."""
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_loopback(host: str) -> bool:
+    """`localhost`, 127.0.0.0/8 or ::1: a host no request to leaves the machine for."""
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _allowed_host(name: str) -> bool:
+    if name.startswith("[") and name.endswith("]"):
+        return ":" in name and _is_ip(name[1:-1])
+    return bool(_PLAIN_HOST.fullmatch(name) or _WILDCARD_HOST.fullmatch(name))
+
 
 # Secrets that also accept a `<NAME>_FILE` variable holding a path (Docker secrets).
 _SECRET_VARS = ("BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET")
@@ -374,12 +403,34 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("public_url", "oauth_issuer")
+    @classmethod
+    def _check_tls(cls, value: str | None) -> str | None:
+        # Over plain http, whoever is on the path could answer the JWKS request with a key of
+        # their own and sign tokens for any user; on loopback no one else is on the path.
+        if value is None:
+            return None
+        if value.startswith("http://") and not _is_loopback(urlsplit(value).hostname or ""):
+            raise ValueError(
+                "must start with https:// (http:// only for localhost, 127.0.0.0/8 or ::1)"
+            )
+        return value
+
     @field_validator("public_url")
     @classmethod
     def _check_public_url(cls, value: str | None) -> str | None:
-        if value is not None and urlsplit(value).path:
+        if value is None:
+            return None
+        parts = urlsplit(value)
+        if parts.path:
             raise ValueError(
                 "must be the server's base URL without a path, such as https://mcp.example.com"
+            )
+        host = parts.hostname or ""
+        if not (_PLAIN_HOST.fullmatch(host) or _is_ip(host)):
+            raise ValueError(
+                "must name a plain host: letters, digits, dashes and dots (an IDN in its xn-- "
+                "form), or an IP address"
             )
         return value
 
@@ -412,10 +463,11 @@ class Settings(BaseSettings):
             names = [name.strip().lower() for name in value.split(",")]
             value = tuple(dict.fromkeys(name for name in names if name))
             for name in value:
-                if name == "*" or not _HOST_NAME.fullmatch(name):
+                if not _allowed_host(name):
                     raise ValueError(
-                        "must be host names without scheme, port or path, separated by commas "
-                        "(* is not allowed: it would turn the Host check off)"
+                        "must be host names without scheme, port or path, separated by commas; "
+                        "a * only as a whole first label before two more, as in "
+                        "*.internal.example"
                     )
         return value
 
