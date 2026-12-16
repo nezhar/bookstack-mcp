@@ -160,12 +160,11 @@ def test_docker_healthcheck_turns_healthy() -> None:
 def test_image_holds_the_package_but_no_dev_tools_compilers_or_uv_cache() -> None:
     """In a fresh container of the image, as root with Docker's default capabilities, so that
     nothing is hidden by file permissions. Printed only when something is wrong: a tool found,
-    a uv cache (it holds `archive-v0`, unpacked wheels), a file under /app anyone may write,
-    the project's sources, the standard library without bytecode."""
+    a uv cache (it holds `archive-v0`, unpacked wheels), the project's sources, the standard
+    library without bytecode."""
     script = (
         "for tool in gcc cc c++ g++ clang make uv uvx pytest ruff mypy; do command -v $tool; done; "
         "find / -xdev -type d \\( -path '*/.cache/uv' -o -name 'archive-v[0-9]*' \\) -print; "
-        "find /app ! -type l -perm -o+w -print; "
         "test -e /app/src && echo /app/src; "
         "test -e \"$(python -c 'import json; print(json.__cached__)')\" || echo no stdlib .pyc; "
         "python -c 'import bookstack_mcp; print(bookstack_mcp.__file__)'; "
@@ -178,3 +177,14 @@ def test_image_holds_the_package_but_no_dev_tools_compilers_or_uv_cache() -> Non
     package = "/app/.venv/lib/python3.12/site-packages/bookstack_mcp/__init__.py"
     assert run.stdout.splitlines() == [package], run.stdout
     assert run.stderr.splitlines()[-1:] == [f"bookstack-mcp {__version__}"], run.stderr
+
+
+def test_the_server_user_can_change_nothing_in_the_code_even_on_a_writable_root() -> None:
+    """A fresh container of the image without --read-only, as the server's user: no file or
+    directory of the environment or of Python is writable for it, whatever its mode or owner."""
+    run = docker(
+        "run", "--rm", "--network", "none", "--user", f"{UID}:{UID}", "--entrypoint", "find",
+        IMAGE, "/app", "/usr/local", "-xdev", "!", "-type", "l", "-writable", "-print",
+    )  # fmt: skip
+
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
