@@ -62,6 +62,8 @@ def test_entries_print_as_ids_and_modes() -> None:
         ("book:12", "entry 1 is not of the form"),
         ("book:-1=read", "entry 1 is not of the form"),
         ("book:1.5=read", "entry 1 is not of the form"),
+        ("book:handbook=read", "entry 1 is not of the form"),
+        ("shelf:12-team-docs=read", "entry 1 is not of the form"),
         ("book:12=write,page:4=read", "entry 2 must start with shelf or book"),
         ("bookshelf:4=read", "entry 1 must start with shelf or book"),
         ("book:0=read", "entry 1 needs an id that is a whole number from 1 up"),
