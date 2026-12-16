@@ -19,7 +19,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -45,6 +45,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 KEYCLOAK_URL = os.environ.get("KEYCLOAK_URL", "http://localhost:8080")
+OTHER_HOST_URL = os.environ.get(
+    "KEYCLOAK_OTHER_HOST_URL", KEYCLOAK_URL.replace("://localhost", "://127.0.0.1", 1)
+)
+"""The same Keycloak under another host name. In development mode Keycloak takes the issuer
+from the request's host, so tokens fetched here carry another `iss`."""
 REALM = "bsmcp-it"
 OTHER_REALM = "bsmcp-it-other"
 ISSUER = f"{KEYCLOAK_URL}/realms/{REALM}"
@@ -88,11 +93,14 @@ def keycloak() -> None:
             time.sleep(2)
 
 
-def keycloak_token(realm: str = REALM, client_id: str = AGENT) -> str:
-    """An access token for the test user, from Keycloak's token endpoint."""
+def keycloak_tokens(
+    realm: str = REALM, client_id: str = AGENT, *, keycloak_url: str = KEYCLOAK_URL
+) -> dict[str, Any]:
+    """The test user's token response from Keycloak's token endpoint: `access_token`,
+    `id_token` and `refresh_token`."""
     with httpx2.Client(trust_env=False, timeout=30) as http:
         response = http.post(
-            f"{KEYCLOAK_URL}/realms/{realm}/protocol/openid-connect/token",
+            f"{keycloak_url}/realms/{realm}/protocol/openid-connect/token",
             data={
                 "grant_type": "password",
                 "client_id": client_id,
@@ -102,13 +110,43 @@ def keycloak_token(realm: str = REALM, client_id: str = AGENT) -> str:
             },
         )
     assert response.status_code == 200, response.text
-    return str(response.json()["access_token"])
+    return dict(response.json())
+
+
+def keycloak_token(realm: str = REALM, client_id: str = AGENT) -> str:
+    """An access token for the test user."""
+    return str(keycloak_tokens(realm, client_id)["access_token"])
+
+
+def _decode(part: str) -> dict[str, Any]:
+    return dict(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))))
 
 
 def claims(token: str) -> dict[str, Any]:
     """The token's claims, unchecked."""
-    payload = token.split(".")[1]
-    return dict(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))))
+    return _decode(token.split(".")[1])
+
+
+def header(token: str) -> dict[str, Any]:
+    """The token's header, unchecked."""
+    return _decode(token.split(".")[0])
+
+
+@pytest.fixture
+def refusals(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], list[str]]:
+    """Call the result for why tokens were refused so far: the warnings of FastMCP's verifier
+    and of `AccessTokenVerifier`, and FastMCP's debug lines for tokens it could not check."""
+    monkeypatch.setattr(logging.getLogger("fastmcp"), "propagate", True)
+    caplog.set_level(logging.DEBUG, logger="fastmcp")
+    caplog.set_level(logging.DEBUG, logger="bookstack_mcp.http_transport")
+
+    def read() -> list[str]:
+        reasons = ("Bearer token rejected", "Token validation failed")
+        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(reasons)]
+
+    return read
 
 
 @asynccontextmanager
@@ -167,9 +205,10 @@ async def test_keycloak_token_lists_and_calls_tools(caplog: pytest.LogCaptureFix
     assert call.sub == claims(token)["sub"]  # type: ignore[attr-defined]
     assert call.azp == AGENT  # type: ignore[attr-defined]
     assert claims(token)["iss"] == ISSUER
+    assert claims(token)["typ"] == "Bearer"
 
 
-async def test_token_without_the_audience_is_refused() -> None:
+async def test_token_without_the_audience_is_refused(refusals: Callable[[], list[str]]) -> None:
     token = keycloak_token(client_id=STRANGER)
     assert PUBLIC_URL not in json.dumps(claims(token).get("aud"))
 
@@ -177,9 +216,13 @@ async def test_token_without_the_audience_is_refused() -> None:
         response = await initialize(server, token)
 
     assert response.status_code == 401
+    [reason] = refusals()
+    assert reason.startswith(f"Bearer token rejected for client {STRANGER}: audience mismatch")
 
 
-async def test_token_from_another_realm_is_refused() -> None:
+async def test_token_from_another_realm_is_refused(refusals: Callable[[], list[str]]) -> None:
+    """Another realm signs with keys of its own, so its token fails on the key lookup, before
+    the issuer is compared (see the next test for that)."""
     token = keycloak_token(realm=OTHER_REALM)
     assert PUBLIC_URL in json.dumps(claims(token)["aud"])
 
@@ -187,9 +230,58 @@ async def test_token_from_another_realm_is_refused() -> None:
         response = await initialize(server, token)
 
     assert response.status_code == 401
+    [reason] = refusals()
+    assert reason.startswith("Token validation failed: ")
+    assert f"Key ID '{header(token)['kid']}' not found in JWKS" in reason
 
 
-async def test_token_without_a_required_scope_is_refused() -> None:
+async def test_token_of_the_realm_under_another_host_name_is_refused(
+    refusals: Callable[[], list[str]],
+) -> None:
+    """The same realm and keys, but the issuer is the realm under another host name."""
+    if OTHER_HOST_URL == KEYCLOAK_URL:
+        pytest.skip("set KEYCLOAK_OTHER_HOST_URL to Keycloak under another host name")
+    token = str(keycloak_tokens(keycloak_url=OTHER_HOST_URL)["access_token"])
+    other_issuer = f"{OTHER_HOST_URL}/realms/{REALM}"
+    assert claims(token)["iss"] == other_issuer
+
+    async with serve(FakeBookStack()) as server:
+        response = await initialize(server, token)
+
+    assert response.status_code == 401
+    [reason] = refusals()
+    assert reason == (
+        f"Bearer token rejected for client {AGENT}: issuer mismatch "
+        f"(got {other_issuer!r}, expected {ISSUER!r})"
+    )
+
+
+async def test_id_and_refresh_tokens_are_refused(refusals: Callable[[], list[str]]) -> None:
+    """The ID token carries the audience (the realm's mapper adds it there too) but no scope,
+    and is no access token; Keycloak signs the refresh token with an HMAC key it does not
+    publish."""
+    tokens = keycloak_tokens()
+    id_token, refresh_token = str(tokens["id_token"]), str(tokens["refresh_token"])
+    assert (claims(id_token)["typ"], claims(refresh_token)["typ"]) == ("ID", "Refresh")
+    assert PUBLIC_URL in json.dumps(claims(id_token)["aud"])
+    assert header(refresh_token)["alg"].startswith("HS")
+
+    async with serve(FakeBookStack()) as server:
+        id_response = await initialize(server, id_token)
+        refresh_response = await initialize(server, refresh_token)
+
+    assert (id_response.status_code, refresh_response.status_code) == (401, 401)
+    [id_reason, refresh_reason] = refusals()
+    assert id_reason.startswith(
+        f"Bearer token rejected for client {AGENT}: missing required scopes (has []"
+    )
+    assert refresh_reason.startswith("Token validation failed: ")
+    assert "JWKS" in refresh_reason
+
+
+async def test_token_without_a_required_scope_is_refused(
+    refusals: Callable[[], list[str]],
+) -> None:
     token = keycloak_token()
 
     async with serve(FakeBookStack(), oauth_required_scopes=("bookstack-admin",)) as server:
@@ -199,3 +291,6 @@ async def test_token_without_a_required_scope_is_refused() -> None:
 
     assert refused.status_code == 401
     assert accepted.status_code == 200
+    [reason] = refusals()
+    assert reason.startswith(f"Bearer token rejected for client {AGENT}: missing required scopes")
+    assert "bookstack-admin" in reason

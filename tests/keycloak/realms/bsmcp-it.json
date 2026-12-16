@@ -38,7 +38,7 @@
           "consentRequired": false,
           "config": {
             "included.custom.audience": "https://mcp.bsmcp.test",
-            "id.token.claim": "false",
+            "id.token.claim": "true",
             "access.token.claim": "true",
             "introspection.token.claim": "true"
           }
