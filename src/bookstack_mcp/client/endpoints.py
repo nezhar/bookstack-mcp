@@ -160,6 +160,9 @@ COMMENTS_UPDATE = _add("PUT", "api/comments/{id}", ("archived",), needs="comment
 
 IMAGE_GALLERY_LIST = _add("GET", "api/image-gallery", listing=True)
 
+REVISIONS_LIST = _add("GET", "api/revisions", needs="revisions_api", listing=True)
+REVISIONS_READ = _add("GET", "api/revisions/{id}", needs="revisions_api")
+
 _SEARCH_FIELDS = ("query", "page", "count")
 SEARCH_ALL = _add("GET", "api/search", _SEARCH_FIELDS)
 SEARCH_BOOK = _add("GET", "api/search/book/{id}", _SEARCH_FIELDS, needs="scoped_search")
