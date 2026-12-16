@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -17,6 +18,7 @@ from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
+from bookstack_mcp.http_transport import HEALTH_TTL_S, Health
 
 from .virtual_time import on_virtual_time
 
@@ -781,6 +783,36 @@ async def test_serve_over_http_with_oauth_and_health(
     assert start.public_url == "https://mcp.example.com/mcp"  # type: ignore[attr-defined]
     assert start.issuer == HTTP_ENV["BOOKSTACK_MCP_OAUTH_ISSUER"]  # type: ignore[attr-defined]
     assert start.listen == "127.0.0.1:8123"  # type: ignore[attr-defined]
+
+
+def test_health_check_is_not_held_up_by_a_low_rate_limit(
+    env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With BOOKSTACK_MCP_REQUESTS_PER_MINUTE=1, the check 10 s after the first must not wait
+    for that limit (50 s more), time out and report a BookStack that answers as down."""
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_REQUESTS_PER_MINUTE", "1")
+
+    def loop_time() -> float:
+        return asyncio.get_running_loop().time()
+
+    transport = httpx2.MockTransport(scoped_handler())
+    client = functools.partial(BookStackClient, transport=transport, clock=loop_time)
+    monkeypatch.setattr(cli, "BookStackClient", client)
+    monkeypatch.setattr(cli, "Health", functools.partial(Health, clock=loop_time))
+    answers: list[bool] = []
+
+    async def check_twice(_mcp: FastMCP, _settings: Settings, health: Health) -> None:
+        answers.append(await health.available())
+        await asyncio.sleep(HEALTH_TTL_S)
+        answers.append(await health.available())
+
+    monkeypatch.setattr(cli, "run_http", check_twice)
+
+    on_virtual_time(lambda: cli.serve(Settings.load()))
+
+    assert answers == [True, True]
 
 
 def test_check_names_the_http_transport(

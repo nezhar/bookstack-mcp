@@ -34,7 +34,14 @@ from bookstack_mcp.client.errors import (
     BookStackUnavailable,
 )
 from bookstack_mcp.config import ConfigError, Settings
-from bookstack_mcp.http_transport import HEALTH_TIMEOUT_S, MCP_PATH, Health, build_auth, run_http
+from bookstack_mcp.http_transport import (
+    HEALTH_REQUESTS_PER_MINUTE,
+    HEALTH_TIMEOUT_S,
+    MCP_PATH,
+    Health,
+    build_auth,
+    run_http,
+)
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
@@ -101,7 +108,11 @@ def main(argv: list[str] | None = None) -> NoReturn:
 
 
 def make_client(
-    settings: Settings, *, timeout: float | None = None, retry: RetryPolicy | None = None
+    settings: Settings,
+    *,
+    timeout: float | None = None,
+    retry: RetryPolicy | None = None,
+    requests_per_minute: int | None = None,
 ) -> BookStackClient:
     return BookStackClient(
         settings.url,
@@ -109,7 +120,7 @@ def make_client(
         settings.token_secret,
         timeout=settings.timeout_seconds if timeout is None else timeout,
         verify=settings.ca_bundle or settings.verify_tls,
-        requests_per_minute=settings.requests_per_minute,
+        requests_per_minute=requests_per_minute or settings.requests_per_minute,
         retry=retry,
     )
 
@@ -349,8 +360,15 @@ async def serve(settings: Settings) -> None:
             "issuer": settings.oauth_issuer,
         }
         # The health check has a client of its own, so a busy server's rate limit cannot
-        # hold it up and it cannot use up the tools' share.
-        async with make_client(settings, timeout=HEALTH_TIMEOUT_S, retry=_NO_RETRY) as checker:
+        # hold it up and it cannot use up the tools' share. Its own limit fits its interval:
+        # a low BOOKSTACK_MCP_REQUESTS_PER_MINUTE would make a check wait past its timeout.
+        health_client = make_client(
+            settings,
+            timeout=HEALTH_TIMEOUT_S,
+            retry=_NO_RETRY,
+            requests_per_minute=HEALTH_REQUESTS_PER_MINUTE,
+        )
+        async with health_client as checker:
             logger.info("starting the MCP server over streamable HTTP", extra=extra)
             await run_http(mcp, settings, Health(checker))
 

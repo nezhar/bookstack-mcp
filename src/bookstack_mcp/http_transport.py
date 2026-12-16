@@ -48,6 +48,7 @@ from bookstack_mcp.logs import printable
 
 __all__ = [
     "HEALTH_PATH",
+    "HEALTH_REQUESTS_PER_MINUTE",
     "HEALTH_TIMEOUT_S",
     "HEALTH_TTL_S",
     "MCP_PATH",
@@ -70,6 +71,10 @@ HEALTH_TTL_S = 10.0
 """How long one answer to the health check's `/api/system` request counts."""
 HEALTH_TIMEOUT_S = 5.0
 """How long the health check waits for BookStack."""
+HEALTH_REQUESTS_PER_MINUTE = 12
+"""The rate limit of the health check's own BookStack client, whatever
+`BOOKSTACK_MCP_REQUESTS_PER_MINUTE` says: twice the six a minute that `HEALTH_TTL_S` lets
+through, so that the limiter never holds a check up past `HEALTH_TIMEOUT_S`."""
 REQUIRED_SCOPES = ("openid",)
 """Scopes every token needs, before `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`: `openid`, which
 FastMCP's Keycloak provider names in its 401 and its metadata. (It does not bring `sub`: in
