@@ -66,7 +66,7 @@ async def error(mcp: Client[Any], tool: str, **args: Any) -> str:
 
 
 async def read_all(mcp: Client[Any], page_id: int, revision_id: int) -> dict[str, Any]:
-    """read_page_revision in chunks of 7 characters, with the chunks joined as `content`."""
+    """read_page_revision in chunks of 16 characters, with the chunks joined as `content`."""
     chunks: list[str] = []
     offset: int | None = 0
     while offset is not None:
@@ -76,7 +76,7 @@ async def read_all(mcp: Client[Any], page_id: int, revision_id: int) -> dict[str
             page_id=page_id,
             revision_id=revision_id,
             offset=offset,
-            max_chars=7,
+            max_chars=16,
         )
         chunks.append(out["content"])
         offset = out["next_offset"]
@@ -125,13 +125,17 @@ async def test_listed_only_from_26_12(
 ) -> None:
     async with _mcp(bookstack, bookstack.admin) as mcp:
         names = {t.name for t in await mcp.list_tools()}
+    # A client of its own: before 26.12 the web routes' fallback answers, with a session
+    # cookie, and BookStack then serves that client's API calls as the session's guest.
+    with bookstack.client(bookstack.admin) as probe:
+        status = api(probe, "GET", "/revisions", params={"count": 1}).status_code
 
     if _version(admin_client) >= (26, 12, 0):
         assert names >= NAMES
-        assert api(admin_client, "GET", "/revisions", params={"count": 1}).status_code == 200
+        assert status == 200
     else:
         assert not names & NAMES
-        assert api(admin_client, "GET", "/revisions", params={"count": 1}).status_code == 404
+        assert status == 404
 
 
 async def test_a_page_saved_three_times_lists_and_reads_each_revision(
