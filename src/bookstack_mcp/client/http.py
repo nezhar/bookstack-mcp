@@ -56,6 +56,23 @@ MAX_COUNT = 500
 MAX_ERROR_BODY_BYTES = 64 * 1024
 """How much of an error response is read to find BookStack's message."""
 
+MAX_JSON_BYTES = 64 * 1024 * 1024
+"""The largest JSON answer the client reads. A larger one is refused by its Content-Length
+before any of it is read, or else as soon as the streamed body passes the ceiling.
+
+The largest answers hold a page: a page or revision read, and a page write, which answers with
+the page. They carry its content three times (rendered `html`, stored `raw_html`, `markdown`),
+and BookStack's JSON escapes every `/` and non-ASCII character (`\\u0436`: six bytes for
+two). Tools cut a page into chunks only after reading it whole, so the ceiling must stay above
+the largest page. 64 MiB is three times the 20 MiB a page's text export may have
+(`tools.export.MAX_TEXT_BYTES`); on MariaDB's default `max_allowed_packet` (16 MiB for the
+HTML, plain text and markdown of one save) BookStack cannot store a mostly-ASCII page whose
+answer comes near it. List pages (500 rows at most) and search results hold no page content
+and stay far below it. Text and binary reads (`get_text`, `get_bytes`: exports, files,
+attachments) have limits of their own."""
+
+_MIB = 1024 * 1024
+
 DEFAULT_TIMEOUT = 30.0
 
 NOT_CHARSETS = frozenset({"idna", "punycode", "unicode-escape", "raw-unicode-escape"})
@@ -221,7 +238,8 @@ class BookStackClient:
 
     ``requests_per_minute`` caps the requests in any 60 s (up to 10 may go at once);
     ``retry`` sets the retry policy. ``clock`` and ``sleep`` drive both and exist so tests
-    need not wait for real.
+    need not wait for real. ``max_json_bytes`` is the largest JSON answer read (see
+    ``MAX_JSON_BYTES``).
     """
 
     def __init__(
@@ -238,6 +256,7 @@ class BookStackClient:
         retry: RetryPolicy | None = None,
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
+        max_json_bytes: int = MAX_JSON_BYTES,
     ) -> None:
         secret = token_secret if isinstance(token_secret, str) else token_secret.get_secret_value()
         self.base_url = base_url.rstrip("/")
@@ -255,6 +274,7 @@ class BookStackClient:
             cookies=CookieJar(policy=_NoCookies()),
         )
         self._timeout = timeout
+        self._max_json_bytes = max_json_bytes
         self._retry = retry or RetryPolicy()
         self._clock = clock
         self._sleep = sleep
@@ -304,11 +324,13 @@ class BookStackClient:
         spent, and a retried read without its own ``timeout`` gets only what is left of it (a
         retried write keeps the full timeout, since it may be stored, and so does a call with
         its own ``timeout``). Logs one line per attempt
-        and one per retry. With ``max_bytes`` the body is streamed and the read stops with
-        ``BookStackResponseTooLarge`` past the limit. ``timeout`` replaces the client's timeout
-        for this request, retries included. With ``resend_slow=False`` a request that timed out
-        after it was sent, or got a 504 from a proxy, is not sent again: BookStack may still be
-        working on it, as on a large export.
+        and one per retry. The body is streamed and the read stops past a limit, or before it
+        starts when the Content-Length is larger: ``max_bytes`` raises
+        ``BookStackResponseTooLarge``; without it the limit is the JSON ceiling
+        (``max_json_bytes``), past which a ``BookStackError`` says so. ``timeout`` replaces the
+        client's timeout for this request, retries included. With ``resend_slow=False`` a
+        request that timed out after it was sent, or got a 504 from a proxy, is not sent again:
+        BookStack may still be working on it, as on a large export.
         """
         api_path = _api_path(path)
         file_positions = _file_positions(files)
@@ -401,7 +423,13 @@ class BookStackClient:
                     except httpx2.DecodingError:  # map the status without BookStack's message
                         body = b""
                     raise error_for_status(status, response.headers, body)
-                body = await _read_limited(response, max_bytes)
+                if max_bytes is not None:
+                    body = await _read_limited(response, max_bytes)
+                else:
+                    try:
+                        body = await _read_limited(response, self._max_json_bytes)
+                    except BookStackResponseTooLarge:
+                        raise _json_too_large(method, api_path, self._max_json_bytes) from None
                 return RawResponse(status, response.headers, body)
         except httpx2.DecodingError as exc:
             raise BookStackError(
@@ -606,12 +634,28 @@ def _rewind_files(
     return True
 
 
+def _json_too_large(method: str, api_path: str, limit: int) -> BookStackError:
+    size = f"{limit // _MIB} MiB" if limit % _MIB == 0 else f"{limit} bytes"
+    if method.upper() in IDEMPOTENT_METHODS:
+        return BookStackError(
+            f"BookStack's answer to {method} {api_path} is larger than {size}, the most the "
+            "server reads as JSON.",
+            hint="An item this large can only be read in BookStack itself. If no page there is "
+            "that large, check that BOOKSTACK_URL points at BookStack.",
+        )
+    return BookStackError(
+        f"BookStack accepted {method} {api_path}, but its answer is larger than {size}, the "
+        "most the server reads as JSON.",
+        hint="The change was made; check the result in BookStack before trying again.",
+    )
+
+
 async def _read_limited(
-    response: httpx2.Response, max_bytes: int | None, *, truncate: bool = False
+    response: httpx2.Response, max_bytes: int, *, truncate: bool = False
 ) -> bytes:
-    """Read the body, stopping past ``max_bytes``: truncate, or raise if not ``truncate``."""
-    if max_bytes is None:
-        return await response.aread()
+    """Read the body, stopping past ``max_bytes``: truncate, or raise if not ``truncate``.
+
+    Without ``truncate``, a Content-Length past ``max_bytes`` is refused before reading."""
     if not truncate:
         declared = response.headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > max_bytes:
