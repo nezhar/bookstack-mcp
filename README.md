@@ -210,6 +210,8 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 
    Under rootless Docker, with `userns-remap` or in Docker Desktop, uid 10001 on the host is not uid 10001 in the container: in place of the last line, run `chmod 444 deploy/secrets/*`. The directory, mode 700, still keeps other users of the host out.
 
+   To rotate the token, run `rm -f deploy/secrets/*`, the block again, then `docker compose -f deploy/compose.yml up -d --force-recreate bookstack-mcp`: the server reads the token only when it starts.
+
 3. **Keycloak.** Set up the realm as in [Set up the Keycloak realm](#set-up-the-keycloak-realm), with the public URL as the audience.
 4. **Configure.** In `deploy/compose.yml`, set `BOOKSTACK_URL`, `BOOKSTACK_MCP_PUBLIC_URL`, `BOOKSTACK_MCP_OAUTH_ISSUER` and any other [setting](#configuration). In `deploy/Caddyfile`, put the public URL's host name in place of `mcp.example.com`, and point that name at the Docker host, with ports 80 and 443 open. Its `request_body` limit, 15 MB, fits an upload of the default `BOOKSTACK_MCP_MAX_UPLOAD_BYTES`: raise both together.
 5. **Start it** from the repository's root: build the image, test the BookStack settings with `check`, then start the server and Caddy.
