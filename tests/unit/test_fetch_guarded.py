@@ -15,6 +15,7 @@ import httpx2
 import pytest
 
 from bookstack_mcp.config import Settings
+from bookstack_mcp.fetch import guarded
 from bookstack_mcp.fetch.guarded import (
     DEFAULT_MAX_BYTES,
     FetchedFile,
@@ -456,7 +457,14 @@ async def test_first_address_stalling_on_connect_falls_back_in_time() -> None:
     assert second.url.host == PUBLIC
 
 
-async def test_connect_time_kept_for_later_addresses() -> None:
+@pytest.mark.parametrize(
+    ("scheme", "connect"),
+    [
+        ("https", 2.5),  # 5 s each, half for the TCP connect and half for the TLS handshake
+        ("http", 5.0),  # 5 s each, all for the TCP connect
+    ],
+)
+async def test_connect_time_kept_for_later_addresses(scheme: str, connect: float) -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.host != PUBLIC:
             raise httpx2.ConnectError("Network is unreachable")
@@ -464,11 +472,54 @@ async def test_connect_time_kept_for_later_addresses() -> None:
 
     resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC_2, PUBLIC]})
     transport = FakeTransport(handler)
-    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    await fetch_image(
+        f"{scheme}://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     timeouts = [r.extensions["timeout"] for r in transport.requests]
-    assert [t["connect"] for t in timeouts[:2]] == [5, 5]  # a few seconds each to connect
+    assert [t["connect"] for t in timeouts[:2]] == [connect, connect]
     assert all(t["read"] > 29 for t in timeouts)
     assert timeouts[2]["connect"] > 29  # the last address may take all that is left
+
+
+async def test_connect_cap_covers_tcp_and_tls_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    # httpcore2 gives the TCP connect and the TLS handshake the connect timeout each: a TCP
+    # connect just within it, then a stalled handshake, must still leave the address in time.
+    monkeypatch.setattr(guarded, "CONNECT_TRY_S", 0.4)
+    loop = asyncio.get_running_loop()
+    started: list[float] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        started.append(loop.time())
+        if request.url.host == PUBLIC_V6:
+            connect = request.extensions["timeout"]["connect"]
+            await asyncio.sleep(connect * 0.8)  # TCP
+            await asyncio.sleep(connect)  # TLS, stalled
+            raise httpx2.ConnectTimeout("timed out")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    assert [r.url.host for r in transport.requests] == [PUBLIC_V6, PUBLIC]
+    assert started[1] - started[0] < 0.5  # 0.36 s here; 0.72 s with the cap for each phase
+
+
+async def test_time_left_recomputed_for_each_address() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == PUBLIC_V6:
+            await asyncio.sleep(0.3)
+            raise httpx2.ConnectError("Network is unreachable")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    await fetch_image(
+        "https://img.example/cat.png", timeout_s=5, resolver=resolver, transport_factory=transport
+    )
+    first, second = (r.extensions["timeout"] for r in transport.requests)
+    assert first["read"] > 4.9
+    assert second["read"] < 4.75  # what is left after the first address's 0.3 s
+    assert second["connect"] == second["read"]  # the last address may take all that is left
 
 
 async def test_connect_timeout_on_every_address() -> None:
@@ -756,6 +807,29 @@ async def test_smaller_max_bytes() -> None:
         transport_factory=FakeTransport(png),
     )
     assert message == "Refused the response from img.example: it is larger than 10 bytes."
+
+
+async def test_streamed_body_of_max_bytes_fetched_and_one_byte_more_refused() -> None:
+    # No Content-Length: the limit is checked while streaming.
+    resolver = FakeResolver({"img.example": [PUBLIC]})
+    at_limit = PNG + bytes(64 - len(PNG))
+    fetched = await fetch_image(
+        "https://img.example/cat.png",
+        max_bytes=64,
+        resolver=resolver,
+        transport_factory=FakeTransport(lambda r: httpx2.Response(200, stream=Body([at_limit]))),
+    )
+    assert fetched.content == at_limit
+    for chunks in ([at_limit + b"\x00"], [at_limit, b"\x00"]):
+        message = await refused(
+            "https://img.example/cat.png",
+            max_bytes=64,
+            resolver=resolver,
+            transport_factory=FakeTransport(
+                lambda r, c=chunks: httpx2.Response(200, stream=Body(c))
+            ),
+        )
+        assert message == "Refused the response from img.example: it is larger than 64 bytes."
 
 
 async def test_html_served_as_png_refused_without_echoing_it() -> None:

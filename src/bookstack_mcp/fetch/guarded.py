@@ -51,15 +51,18 @@ from bookstack_mcp.config import Settings
 __all__ = [
     "CONNECT_TRY_S",
     "DEFAULT_MAX_BYTES",
+    "IMAGE_TYPES",
     "MAX_REDIRECTS",
     "FetchError",
     "FetchedFile",
+    "ImageType",
     "Resolver",
     "TransportFactory",
     "fetch_image",
     "public_address_problem",
     "require_url_fetch",
     "resolve",
+    "sniff_image",
 ]
 
 DEFAULT_MAX_BYTES = 50_000 * 1024
@@ -69,8 +72,10 @@ as 50,000 KiB."""
 MAX_REDIRECTS = 3
 
 CONNECT_TRY_S = 5.0
-"""The longest one address may take to connect (TCP and TLS) while another is left to try; at
-most half of the time left, so that the later addresses get a share."""
+"""The longest one address may take to connect, TCP and TLS together, while another is left to
+try; at most half of the time left, so that the later addresses get a share. httpcore2 applies
+its connect timeout to the TCP connect and to the TLS handshake each, so for `https` each gets
+half; plain `http` has no handshake, and its TCP connect gets all of it."""
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -78,7 +83,9 @@ Resolver = Callable[[str, int], Awaitable[Sequence[str]]]
 """Resolves a host name and port to IP addresses, as text, in the order to try them."""
 
 TransportFactory = Callable[[], httpx2.AsyncBaseTransport]
-"""Makes the transport for one request; `fetch_image` closes it after the request."""
+"""Makes the transport for one request; `fetch_image` closes it after the request. It must
+return a new transport on every call: one handed out to several fetches is closed by the first
+to finish, and the others fail."""
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _PORTS = frozenset({None, 80, 443})
@@ -124,19 +131,22 @@ class FetchError(Exception):
 
 
 @dataclass(frozen=True)
-class _ImageType:
+class ImageType:
+    """An image type BookStack takes, as `sniff_image` tells it by magic bytes."""
+
     mime_type: str
     extensions: tuple[str, ...]
     """BookStack's extensions for the type; the first is the one added to a filename."""
 
 
-_JPEG = _ImageType("image/jpeg", ("jpg", "jpeg"))
-_PNG = _ImageType("image/png", ("png",))
-_GIF = _ImageType("image/gif", ("gif",))
-_WEBP = _ImageType("image/webp", ("webp",))
-_AVIF = _ImageType("image/avif", ("avif",))
+_JPEG = ImageType("image/jpeg", ("jpg", "jpeg"))
+_PNG = ImageType("image/png", ("png",))
+_GIF = ImageType("image/gif", ("gif",))
+_WEBP = ImageType("image/webp", ("webp",))
+_AVIF = ImageType("image/avif", ("avif",))
 
-_IMAGE_TYPES = "JPEG, PNG, GIF, WebP or AVIF"
+IMAGE_TYPES = "JPEG, PNG, GIF, WebP or AVIF"
+"""The image types `sniff_image` knows, for messages."""
 
 
 def require_url_fetch(settings: Settings) -> None:
@@ -202,7 +212,8 @@ async def fetch_image(
     `timeout_s` bounds the whole fetch, redirects included. `resolver` and `transport_factory`
     exist for tests. Each request gets a new transport, by default `httpx2.AsyncHTTPTransport()`,
     closed after it, so that no connection is ever reused: a connection is pooled by address,
-    and its certificate was checked for one host name only. Raises `FetchError`.
+    and its certificate was checked for one host name only. A `transport_factory` must
+    therefore return a new transport on every call, never a shared one. Raises `FetchError`.
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be at least 1")
@@ -360,8 +371,9 @@ async def _send(
         left = max(deadline - loop.time(), 0.001)
         last = index == len(addresses) - 1
         timeouts = dict.fromkeys(("connect", "read", "write", "pool"), left)
-        if not last:
-            timeouts["connect"] = min(CONNECT_TRY_S, left / 2)
+        if not last:  # for https halved: httpcore2 gives TCP and TLS this each
+            cap = min(CONNECT_TRY_S, left / 2)
+            timeouts["connect"] = cap / 2 if url.scheme == "https" else cap
         extensions: dict[str, object] = {"timeout": timeouts}
         if url.scheme == "https":
             extensions["sni_hostname"] = host
@@ -396,7 +408,7 @@ def _tls_verify_failed(exc: BaseException) -> bool:
 
 async def _read_image(
     response: httpx2.Response, url: httpx2.URL, max_bytes: int
-) -> tuple[bytes, _ImageType]:
+) -> tuple[bytes, ImageType]:
     refused = f"Refused the response from {_host(url)}"
     too_large = f"{refused}: it is larger than {max_bytes} bytes."
     declared = response.headers.get("content-length", "").strip()
@@ -405,12 +417,12 @@ async def _read_image(
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in ("", "identity"):
         raise FetchError(f"{refused}: it came compressed, though none was asked for.")
-    not_image = f"{refused}: it is not a {_IMAGE_TYPES} image (judged by its first bytes)."
+    not_image = f"{refused}: it is not a {IMAGE_TYPES} image (judged by its first bytes)."
     # One growing buffer, not a list of chunks: a chunked body may come a byte per chunk, and
     # `getvalue()` hands over the buffer without copying it.
     body = io.BytesIO()
     head = b""
-    kind: _ImageType | None = None
+    kind: ImageType | None = None
     async for chunk in response.aiter_bytes():
         if body.tell() + len(chunk) > max_bytes:
             raise FetchError(too_large)
@@ -418,17 +430,18 @@ async def _read_image(
         if kind is None:
             head += chunk[: _SNIFF_BYTES - len(head)]
             if len(head) == _SNIFF_BYTES:
-                kind = _sniff(head)
+                kind = sniff_image(head)
                 if kind is None:
                     raise FetchError(not_image)
-    kind = kind or _sniff(head)  # a body shorter than the sniffed bytes is all in `head`
+    kind = kind or sniff_image(head)  # a body shorter than the sniffed bytes is all in `head`
     if kind is None:
         raise FetchError(not_image)
     return body.getvalue(), kind
 
 
-def _sniff(head: bytes) -> _ImageType | None:
-    """The image type by magic bytes, from at least the first 12 bytes when there are."""
+def sniff_image(head: bytes) -> ImageType | None:
+    """The image type by magic bytes, from at least the first 12 bytes when there are; `None`
+    for anything but JPEG, PNG, GIF, WebP and AVIF."""
     if head.startswith(b"\xff\xd8\xff"):
         return _JPEG
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -442,7 +455,7 @@ def _sniff(head: bytes) -> _ImageType | None:
     return None
 
 
-def _filename(url: httpx2.URL, kind: _ImageType) -> str:
+def _filename(url: httpx2.URL, kind: ImageType) -> str:
     """The last path segment, with the type's extension in place of any other; else `image.<ext>`.
 
     BookStack refuses an image whose file name does not end in one of its image extensions,
