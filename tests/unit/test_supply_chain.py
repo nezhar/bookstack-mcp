@@ -325,7 +325,7 @@ def test_checkouts_keep_no_credentials() -> None:
     assert [checkout for checkout in checkouts if checkout[2] is not False] == []
 
 
-def test_every_workflow_uses_one_pinned_uv() -> None:
+def test_the_workflows_and_the_image_use_one_pinned_uv() -> None:
     versions = [
         (name, job_id, str((step.get("with") or {}).get("version", "")))
         for name, job_id, step, _, _ in _steps()
@@ -333,7 +333,15 @@ def test_every_workflow_uses_one_pinned_uv() -> None:
     ]
     assert versions
     assert [v for v in versions if not _UV_VERSION.fullmatch(v[2])] == []
-    assert len({version for _, _, version in versions}) == 1
+    # Dependabot updates the Dockerfile's uv image but not the workflows' version.
+    versions += [
+        (path.name, "", match.group(1))
+        for path in _dockerfiles()
+        for image in _dockerfile_images(path)
+        if (match := re.fullmatch(r"ghcr\.io/astral-sh/uv:([\d.]+)@\S+", image))
+    ]
+    assert any(name == "Dockerfile" for name, _, _ in versions)
+    assert len({version for _, _, version in versions}) == 1, versions
 
 
 def test_dependencies_install_from_the_lockfile_only() -> None:
