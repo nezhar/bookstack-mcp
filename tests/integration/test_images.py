@@ -160,9 +160,9 @@ async def test_upload_list_read_rename_and_replace(
 
 
 DATA = Path(__file__).parent / "data"
-"""`bookstack-*` are BookStack's own test images (tests/test-data at v26.05.5; MIT License,
-Copyright (c) 2015-2026, Dan Brown and the BookStack project contributors); `pixel.webp` is a
-lossless WebP of one pixel."""
+"""`bookstack-*` are BookStack's own test images (tests/test-data at v26.05.5), under the MIT
+License in `data/LICENSE.BookStack` (Copyright (c) 2015-2026, Dan Brown and the BookStack
+project contributors); `pixel.webp` is a lossless WebP of one pixel."""
 
 
 def _returned(result: CallToolResult) -> tuple[str, bytes]:
