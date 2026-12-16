@@ -44,6 +44,8 @@ class Features:
     """Revision numbers are unique per page (26.12+). The upgrade to 26.12 renumbers a page's
     duplicate numbers above its ``revision_count``, so the page's next save raises the count
     past them, by more than one (``Page::incrementRevisionCount``)."""
+    revisions_api: bool
+    """``/api/revisions`` (26.12+)."""
     markdown: MarkdownRules
     """How BookStack reads markdown, by the league/commonmark version it bundles
     (``editing.outline.MarkdownRules``, whose fields say from which version each rule
@@ -65,6 +67,7 @@ class Features:
             image_data=v >= (25, 11, 0),
             imports_api=v >= (25, 7, 0),
             unique_revision_numbers=v >= (26, 12, 0),
+            revisions_api=v >= (26, 12, 0),
             markdown=MarkdownRules(
                 tables=tables,
                 padded_one=v >= (26, 12, 0),

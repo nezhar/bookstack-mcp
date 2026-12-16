@@ -27,6 +27,8 @@ from bookstack_mcp.client.endpoints import (
     PAGES_LIST,
     PAGES_READ,
     PAGES_UPDATE,
+    REVISIONS_LIST,
+    REVISIONS_READ,
     SEARCH_BOOK,
     Endpoint,
     check_docs,
@@ -59,6 +61,8 @@ def test_the_samples_span_versions_with_and_without_the_newer_features() -> None
     assert not _features(OLDEST).changelog
     assert _features(NEWEST).scoped_search
     assert _features(NEWEST).changelog
+    assert _features(NEWEST).revisions_api
+    assert not _features(VERSIONS[-2]).revisions_api
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -207,6 +211,9 @@ def test_path_wants_one_id_per_placeholder(endpoint: Endpoint, ids: tuple[int, .
         ("put", "/api/pages/12", PAGES_UPDATE),
         ("GET", "/api/search/book/3", SEARCH_BOOK),
         ("DELETE", "/api/pages/12", PAGES_DELETE),
+        ("GET", "/api/revisions", REVISIONS_LIST),
+        ("GET", "/api/revisions/5", REVISIONS_READ),
+        ("PUT", "/api/revisions/5", None),
         ("DELETE", "/api/attachments/12", None),
         ("GET", "/api/pages/12/export/zip", None),
         ("GET", "/api/pages/12/", None),

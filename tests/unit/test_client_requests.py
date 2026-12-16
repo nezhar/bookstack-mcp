@@ -14,7 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client import BookStackClient, BookStackResponseTooLarge
+from bookstack_mcp.client import BookStackClient, BookStackNotFound, BookStackResponseTooLarge
 from bookstack_mcp.client.http import list_params
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
@@ -66,6 +66,16 @@ async def test_plain_string_secret_and_custom_user_agent() -> None:
     assert rec.last.url.path == "/api/pages"
     assert rec.last.headers["Authorization"] == "Token a:b"
     assert rec.last.headers["User-Agent"] == "x/1"
+
+
+async def test_keeps_no_cookies() -> None:
+    session = "bookstack_session=guest; path=/; httponly"
+    rec = Recorder(httpx2.Response(404, text="Not found", headers={"Set-Cookie": session}))
+    async with make_client(rec) as client:
+        for path in ("/no-such-route", "/pages/1"):
+            with pytest.raises(BookStackNotFound):
+                await client.get_json(path)
+    assert [r.headers.get("Cookie") for r in rec.requests] == [None, None]
 
 
 def test_repr_hides_token() -> None:
