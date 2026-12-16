@@ -74,7 +74,8 @@ MAX_REDIRECTS = 3
 CONNECT_TRY_S = 5.0
 """The longest one address may take to connect, TCP and TLS together, while another is left to
 try; at most half of the time left, so that the later addresses get a share. httpcore2 applies
-its connect timeout to the TCP connect and to the TLS handshake each, so each gets half."""
+its connect timeout to the TCP connect and to the TLS handshake each, so for `https` each gets
+half; plain `http` has no handshake, and its TCP connect gets all of it."""
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -370,8 +371,9 @@ async def _send(
         left = max(deadline - loop.time(), 0.001)
         last = index == len(addresses) - 1
         timeouts = dict.fromkeys(("connect", "read", "write", "pool"), left)
-        if not last:  # halved: httpcore2 gives the TCP connect and the TLS handshake each this
-            timeouts["connect"] = min(CONNECT_TRY_S, left / 2) / 2
+        if not last:  # for https halved: httpcore2 gives TCP and TLS this each
+            cap = min(CONNECT_TRY_S, left / 2)
+            timeouts["connect"] = cap / 2 if url.scheme == "https" else cap
         extensions: dict[str, object] = {"timeout": timeouts}
         if url.scheme == "https":
             extensions["sni_hostname"] = host

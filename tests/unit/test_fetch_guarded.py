@@ -457,7 +457,14 @@ async def test_first_address_stalling_on_connect_falls_back_in_time() -> None:
     assert second.url.host == PUBLIC
 
 
-async def test_connect_time_kept_for_later_addresses() -> None:
+@pytest.mark.parametrize(
+    ("scheme", "connect"),
+    [
+        ("https", 2.5),  # 5 s each, half for the TCP connect and half for the TLS handshake
+        ("http", 5.0),  # 5 s each, all for the TCP connect
+    ],
+)
+async def test_connect_time_kept_for_later_addresses(scheme: str, connect: float) -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.host != PUBLIC:
             raise httpx2.ConnectError("Network is unreachable")
@@ -465,10 +472,11 @@ async def test_connect_time_kept_for_later_addresses() -> None:
 
     resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC_2, PUBLIC]})
     transport = FakeTransport(handler)
-    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    await fetch_image(
+        f"{scheme}://img.example/cat.png", resolver=resolver, transport_factory=transport
+    )
     timeouts = [r.extensions["timeout"] for r in transport.requests]
-    # 5 s each to connect, half for the TCP connect and half for the TLS handshake
-    assert [t["connect"] for t in timeouts[:2]] == [2.5, 2.5]
+    assert [t["connect"] for t in timeouts[:2]] == [connect, connect]
     assert all(t["read"] > 29 for t in timeouts)
     assert timeouts[2]["connect"] > 29  # the last address may take all that is left
 
