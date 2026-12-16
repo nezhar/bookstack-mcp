@@ -1189,6 +1189,36 @@ def test_chained_html_edits_that_write_an_id_after_a_slash_verify(slash: str, gi
     assert not verify(before.replace("Other", "Changed"), "html", checks).verified
 
 
+# libxml2 up to 2.13 parts attributes only at a space, a tab or a line break: after any other
+# space it drops the id, and BookStack gives the paragraph one. 2.14 parts them at a form
+# feed too.
+@pytest.mark.parametrize(
+    ("space", "kept", "given"),
+    [
+        ("\xa0", "", "bkmrk-new"),
+        ("\f", "", "bkmrk-new"),
+        ("\f", "", "bkmrk-n1"),
+        ("\v", "", "bkmrk-new"),
+        ("\u3000", "", "bkmrk-new"),
+        (' class="c"\u2003', ' class="c"', "bkmrk-new"),
+    ],
+)
+def test_chained_html_edits_that_write_an_id_after_another_space_verify(
+    space: str, kept: str, given: str
+) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [
+        Edit("Intro</p>", f'Intro</p><p{space}id="bkmrk-n1">New</p>'),
+        Edit("Other", "Changed"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = f'<p id="bkmrk-intro">Intro</p><p{kept} id="{given}">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
 @pytest.mark.parametrize("reference", ["&#", "&#;", "&#x;", "&#a;"])
 def test_chained_html_edits_beside_a_reference_to_no_number_are_checked(reference: str) -> None:
     # libxml2 up to 2.13 drops the `&#` (and an `x` and `;` right after it): the text around

@@ -182,20 +182,22 @@ _ESCAPED = re.compile(r"&(?:amp|lt);")
 # Between the pieces of text ``shown_text`` reads apart.
 _APART = "\x00"
 _SPACES = re.compile(" {2,}")
+# The blanks at which libxml2 up to 2.13 parts attributes: after any other space it drops
+# what follows, up to the next blank.
+_BLANK = r"[ \t\n\r]"
 # A start tag written plainly: a name, then attributes with a value in quotes, one without
 # or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
-    r"<[A-Za-z][A-Za-z0-9]*"
-    r"(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*\s*/?>"
+    rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
 )
 # A start tag up to its id, where libxml2 reads that id as it is written: a name, then
-# attributes such as ``_PLAIN_TAG`` has (but none an id, and a quoted value may hold a `<`),
+# attributes parted as in ``_PLAIN_TAG`` (but none an id, and a quoted value may hold a `<`),
 # then the id. Not so after a slash, say: up to 2.13 libxml2 drops ``/id="…"``.
 _PLAIN_ID = re.compile(
-    r"<[A-Za-z][A-Za-z0-9_:.-]*"
-    r"(?:\s+(?!id(?![A-Za-z0-9_:.-]))[A-Za-z_:][A-Za-z0-9_:.-]*"
-    r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>])))?)*"
-    r"\s+id\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>]))",
+    rf"<[A-Za-z][A-Za-z0-9_:.-]*(?:{_BLANK}+(?!id(?![A-Za-z0-9_:.-]))[A-Za-z_:][A-Za-z0-9_:.-]*"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>])))?)*"
+    rf"{_BLANK}+id{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>]))",
     re.IGNORECASE,
 )
 
