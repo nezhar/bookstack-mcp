@@ -150,10 +150,12 @@ class Fetches:
 
     def __init__(self) -> None:
         self.urls: list[str] = []
+        self.limits: list[int] = []
         self.during: Callable[[], None] = lambda: None
 
     async def __call__(self, url: str, *, max_bytes: int) -> FetchedFile:
         self.urls.append(url)
+        self.limits.append(max_bytes)
         self.during()
         return FetchedFile(PNG, "image/png", "logo.png")
 
@@ -415,6 +417,19 @@ async def test_upload_from_a_url_sends_the_fetched_file(
     assert parts["image"].get_filename() == "logo.png"
     assert parts["image"].get_payload(decode=True) == PNG
     assert result.structured_content["id"] == 50
+
+
+async def test_url_fetches_stop_at_the_upload_limit(
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+) -> None:
+    """A file from a URL is held to BOOKSTACK_MCP_MAX_UPLOAD_BYTES while it streams in, as an
+    inline one is before it is decoded."""
+    gallery.add("POST", "/api/image-gallery", image(50, 20, name="logo.png"))
+    gallery.add("POST", "/api/image-gallery/21", image(21, 20))
+    srv = server(make_server, max_upload_bytes=len(PNG) + 7)
+    await call(srv, "upload_image", page_id=20, source=URL)
+    await call(srv, "update_image", id=21, source=URL)
+    assert fetches.limits == [len(PNG) + 7] * 2
 
 
 async def test_upload_from_a_url_with_url_fetch_off_is_refused(
