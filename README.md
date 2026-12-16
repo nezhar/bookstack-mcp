@@ -42,7 +42,7 @@ The assistant acts as a BookStack user, so it sees and changes exactly what that
 2. **Create a user** for the assistant (Settings, Users, Add New User) and give it only that role.
 3. **Create an API token** on that user: Settings, Users, the user, API Tokens, Create Token. BookStack shows the token secret only once; copy the token ID and the secret.
 
-Never commit the token. Keep it in your MCP client's configuration or in a git-ignored `.env` file.
+Never commit the token. Keep it in your MCP client's configuration, or in a git-ignored file that [`BOOKSTACK_MCP_ENV_FILE`](#configuration) names.
 
 ### 2. Run it
 
@@ -54,7 +54,7 @@ uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 
 The commands on this page use the `v0.1.0` tag. Until that tag exists, use `@main` in its place.
 
-The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, or from a `.env` file in the working directory (see [`.env.example`](.env.example)). To share one server among several people, run it over HTTP with sign-in through Keycloak instead: see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak).
+The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, and from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it (see [`.env.example`](.env.example)); a `.env` file in the working directory is not read on its own. To share one server among several people, run it over HTTP with sign-in through Keycloak instead: see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak).
 
 ### 3. Add it to Claude Desktop
 
@@ -97,11 +97,13 @@ BOOKSTACK_URL=https://docs.example.com BOOKSTACK_TOKEN_ID=… BOOKSTACK_TOKEN_SE
   uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp check
 ```
 
-`bookstack-mcp check` reads the same settings as the server (environment or `.env`), calls BookStack and prints the BookStack version, the toolsets, read-only mode and the tools this configuration offers. It exits with 0 when everything works, 1 when BookStack refused or could not be reached (with a hint), and 2 when the configuration is invalid.
+`bookstack-mcp check` reads the same settings as the server (the environment, and the file `BOOKSTACK_MCP_ENV_FILE` names), calls BookStack and prints the env file it read (if any), the BookStack version, the toolsets, read-only mode and the tools this configuration offers. It exits with 0 when everything works, 1 when BookStack refused or could not be reached (with a hint), and 2 when the configuration is invalid.
 
 ## Configuration
 
-All settings are environment variables; a `.env` file in the working directory is read too. Boolean values are `true` or `false`.
+All settings are environment variables. Boolean values are `true` or `false`.
+
+The server reads settings from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it, never a `.env` file in the working directory on its own: an MCP client may start the server inside a project, and that project's `.env` must not turn off TLS checks, allow deletes or widen the scope. The environment wins over the file for every setting; a token and its `_FILE` form count as one, so either in the environment leaves both lines in the file unused. `BOOKSTACK_MCP_ENV_FILE` itself is read from the environment only.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -110,6 +112,7 @@ All settings are environment variables; a `.env` file in the working directory i
 | `BOOKSTACK_TOKEN_SECRET` | required | Secret of the API token. |
 | `BOOKSTACK_TOKEN_ID_FILE` | unset | Path of a file holding the token ID (for Docker secrets), instead of `BOOKSTACK_TOKEN_ID`. Set one or the other. |
 | `BOOKSTACK_TOKEN_SECRET_FILE` | unset | Path of a file holding the token secret, instead of `BOOKSTACK_TOKEN_SECRET`. Set one or the other. |
+| `BOOKSTACK_MCP_ENV_FILE` | unset | Path of a file of settings in `.env` format, such as a copy of [`.env.example`](.env.example): absolute, or relative to the working directory (prefer an absolute path when an MCP client starts the server, as it picks the working directory). Unset: no file is read. Set to a file that is missing or not readable UTF-8 text, or set but empty, the server stops at startup. |
 | `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. The tool reference shows each tool's toolset. |
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | Without `BOOKSTACK_MCP_SCOPE`, `true` shows the destructive tool `delete_item`; it stays hidden otherwise, and always in read-only mode. With a scope, its `delete` entries decide instead and this setting changes nothing; the server and `bookstack-mcp check` then warn that it is set. |

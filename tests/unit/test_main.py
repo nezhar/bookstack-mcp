@@ -95,6 +95,66 @@ def test_missing_configuration_exits_2(
     assert "BOOKSTACK_URL: is required" in captured.err
 
 
+def test_missing_configuration_names_an_unread_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Settings kept in ./.env, which the server read on its own before BOOKSTACK_MCP_ENV_FILE.
+    monkeypatch.chdir(tmp_path)
+    for var in ("BOOKSTACK_URL", "BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
+    (tmp_path / ".env").write_text(f"BOOKSTACK_URL={BASE_URL}\n", encoding="utf-8")
+    assert run_main([]) == 2
+    err = capsys.readouterr().err
+    assert "BOOKSTACK_URL: is required" in err
+    assert "the .env file in the working directory was not read" in err
+    assert "BOOKSTACK_MCP_ENV_FILE" in err
+
+
+def ok_handler(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path == "/api/system":
+        return httpx2.Response(200, json=SYSTEM)
+    return httpx2.Response(200, json={"data": [], "total": 0})
+
+
+@pytest.mark.parametrize("value", ["missing.env", ""])
+def test_env_file_that_cannot_be_read_exits_2(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file" in captured.err
+
+
+def test_check_names_the_env_file_it_read(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "bookstack.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert f"Env file: {tmp_path / 'bookstack.env'}\n" in err
+    assert "Read-only: yes" in err
+    assert "Note:" not in err
+
+
+def test_check_says_no_env_file_was_read(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert "Env file: none (BOOKSTACK_MCP_ENV_FILE is not set)" in err
+    assert "Note: the .env file in the working directory was not read" in err
+    assert "Read-only: no" in err
+
+
 def test_check_reports_to_stderr(
     env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

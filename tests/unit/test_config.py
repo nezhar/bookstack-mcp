@@ -230,38 +230,125 @@ def test_out_of_range_values_are_rejected(
     assert f"{name}:" in load_error()
 
 
-def test_dotenv_file_is_read(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(
-        "BOOKSTACK_URL=https://docs.example.com/\n"
-        "BOOKSTACK_TOKEN_ID=id\n"
-        f"BOOKSTACK_TOKEN_SECRET={SECRET}\n"
-        "BOOKSTACK_MCP_TOOLSETS=core,admin\n",
-        encoding="utf-8",
-    )
+FILE_SETTINGS = (
+    "BOOKSTACK_URL=https://from-file.example/\n"
+    "BOOKSTACK_TOKEN_ID=id-from-file\n"
+    f"BOOKSTACK_TOKEN_SECRET={SECRET}\n"
+    "BOOKSTACK_MCP_TOOLSETS=core,admin\n"
+    "BOOKSTACK_MCP_READ_ONLY=true\n"
+    "BOOKSTACK_MCP_ALLOW_DELETE=true\n"
+    "BOOKSTACK_MCP_VERIFY_TLS=false\n"
+)
+
+
+@pytest.mark.usefixtures("base_env")
+def test_dotenv_in_the_working_directory_is_not_read(tmp_path: Path) -> None:
+    # An MCP client may start the server in a project whose .env must not change its settings.
+    (tmp_path / ".env").write_text(FILE_SETTINGS, encoding="utf-8")
     settings = Settings.load()
     assert settings.url == "https://docs.example.com"
-    assert settings.toolsets == {Toolset.CORE, Toolset.ADMIN}
+    assert settings.token_id.get_secret_value() == "token-id"
+    assert settings.toolsets == {Toolset.CORE}
+    assert (settings.read_only, settings.allow_delete, settings.verify_tls) == (False, False, True)
+    assert settings.env_file is None
 
 
-def test_environment_wins_over_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(
-        "BOOKSTACK_URL=https://from-file.example\nBOOKSTACK_TOKEN_ID=id\n"
-        "BOOKSTACK_TOKEN_SECRET=x\n",
+def test_dotenv_in_the_working_directory_does_not_complete_the_settings(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(FILE_SETTINGS, encoding="utf-8")
+    assert "BOOKSTACK_URL: is required" in load_error()
+
+
+def test_env_file_cannot_name_another(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # BOOKSTACK_MCP_ENV_FILE comes from the environment only, never from a file.
+    (tmp_path / "other.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(
+        "BOOKSTACK_MCP_ENV_FILE=other.env\nBOOKSTACK_URL=https://docs.example.com\n"
+        f"BOOKSTACK_TOKEN_ID=id\nBOOKSTACK_TOKEN_SECRET={SECRET}\n",
         encoding="utf-8",
     )
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    settings = Settings.load()
+    assert settings.url == "https://docs.example.com"
+    assert settings.read_only is False
+    assert settings.env_file == tmp_path / "bookstack.env"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_env_file_named_by_the_variable_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, absolute: bool
+) -> None:
+    (tmp_path / "conf").mkdir()
+    env_file = tmp_path / "conf" / "bookstack.env"
+    env_file.write_text(FILE_SETTINGS, encoding="utf-8")
+    named = str(env_file) if absolute else "conf/bookstack.env"
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", named)
+    settings = Settings.load()
+    assert settings.url == "https://from-file.example"
+    assert settings.token_secret.get_secret_value() == SECRET
+    assert settings.toolsets == {Toolset.CORE, Toolset.ADMIN}
+    assert (settings.read_only, settings.allow_delete, settings.verify_tls) == (True, True, False)
+    assert settings.env_file == env_file
+
+
+def test_environment_wins_over_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
     monkeypatch.setenv("BOOKSTACK_URL", "https://from-env.example")
-    assert Settings.load().url == "https://from-env.example"
+    monkeypatch.setenv("BOOKSTACK_MCP_TOOLSETS", "core")
+    monkeypatch.setenv("BOOKSTACK_MCP_READ_ONLY", "false")
+    monkeypatch.setenv("BOOKSTACK_MCP_VERIFY_TLS", "true")
+    settings = Settings.load()
+    assert settings.url == "https://from-env.example"
+    assert settings.toolsets == {Toolset.CORE}
+    assert (settings.read_only, settings.verify_tls) == (False, True)
+    assert settings.allow_delete is True  # left unset in the environment
 
 
-def test_dotenv_can_be_skipped(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text("BOOKSTACK_URL=https://from-file.example\n", encoding="utf-8")
-    assert "BOOKSTACK_URL: is required" in load_error_without_dotenv()
+@pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
+def test_token_in_the_environment_wins_over_a_token_file_in_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
+) -> None:
+    from_file = tmp_path / "token"
+    from_file.write_text("from-the-file\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(f"{var}_FILE={from_file}\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv("BOOKSTACK_URL", "https://docs.example.com")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id-from-env")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_SECRET", "secret-from-env")
+    settings = Settings.load()
+    assert settings.token_id.get_secret_value() == "id-from-env"
+    assert settings.token_secret.get_secret_value() == "secret-from-env"
 
 
-def load_error_without_dotenv() -> str:
-    with pytest.raises(ConfigError) as info:
-        Settings.load(env_file=None)
-    return str(info.value)
+@pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
+def test_token_file_in_the_environment_wins_over_a_token_in_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
+) -> None:
+    from_file = tmp_path / "token"
+    from_file.write_text("from-the-token-file\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv(f"{var}_FILE", str(from_file))
+    settings = Settings.load()
+    field = settings.token_id if var == "BOOKSTACK_TOKEN_ID" else settings.token_secret
+    assert field.get_secret_value() == "from-the-token-file"
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize("value", ["missing.env", "settings.d", "latin1.env", "", "  "])
+def test_env_file_that_cannot_be_read_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    (tmp_path / "settings.d").mkdir()
+    (tmp_path / "latin1.env").write_bytes("BOOKSTACK_URL=https://grüße.example\n".encode("latin-1"))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    message = load_error()
+    assert message.startswith(
+        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file"
+    )
+    assert value.strip() == "" or value not in message
 
 
 @pytest.mark.usefixtures("base_env")

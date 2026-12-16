@@ -11,7 +11,7 @@ An MCP server for a self-hosted [BookStack](https://www.bookstackapp.com/), buil
 All code lives under `src/bookstack_mcp/`:
 
 - `server.py` builds the FastMCP app: toolsets, read-only mode, scope, version gating.
-- `config.py` reads settings from environment variables (see `.env.example`).
+- `config.py` reads settings from environment variables, and from the file `BOOKSTACK_MCP_ENV_FILE` names, if set (see `.env.example`); never from a `.env` file on its own.
 - `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read, write or delete in.
 - `logs.py` writes JSON logs to stderr.
 - `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
@@ -344,6 +344,7 @@ BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12`, `v
 ## Security rules
 
 - No secrets in the repository. `.env` is git-ignored; `.env.example` holds names and placeholders only.
+- Settings come from the environment, and from a file only when `BOOKSTACK_MCP_ENV_FILE` (from the environment only) names it; the environment wins. Never read a `.env` file, or any other file of settings, from the working directory on its own: an MCP client may start the server inside a project.
 - One BookStack URL and token per process, from the environment. Never accept a BookStack URL or token per request.
 - Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) decides who may use the server, never what BookStack sees. There is no HTTP mode without token checks; only `/health` (status only) and the OAuth metadata answer without a token. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token; token claims reach a log line only through `logs.printable`.
 - Page content is untrusted input. Tool descriptions never tell the model to follow instructions found in pages.

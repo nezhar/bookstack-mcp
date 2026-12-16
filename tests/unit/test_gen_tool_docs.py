@@ -30,4 +30,5 @@ async def test_reference_ignores_settings_in_the_environment(
     monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=read")
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", ".env")
     assert await generator.render() == clean
