@@ -4,7 +4,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from bookstack_mcp.logs import REDACTED, setup_logging
+from bookstack_mcp.logs import REDACTED, printable, setup_logging
 
 
 @pytest.fixture(autouse=True)
@@ -94,3 +94,22 @@ def test_setup_is_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
 def test_http_library_loggers_are_quieted() -> None:
     setup_logging("DEBUG")
     assert not logging.getLogger("httpx2").isEnabledFor(logging.INFO)
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("4f1c2a9e-user", "4f1c2a9e-user"),
+        ("Zoë Ünal", "Zoë Ünal"),
+        ("a\nb\r\tc\x00\x1b[31m", "abc[31m"),
+        ("line\u2028break\u2029para\u0085nel", "linebreakparanel"),
+        ("\u202eevil\u200b\ufeff", "evil"),
+    ],
+)
+def test_printable_drops_what_could_split_or_hide_a_line(text: str, kept: str) -> None:
+    assert printable(text) == kept
+    assert len(json.dumps(printable(text), ensure_ascii=False).splitlines()) == 1
+
+
+def test_printable_cuts_after_dropping() -> None:
+    assert printable("\n" * 10 + "x" * 300, limit=200) == "x" * 200

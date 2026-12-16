@@ -322,6 +322,26 @@ async def test_valid_token_lists_and_calls_tools_logging_who_called(
     assert token.split(".")[2] not in json.dumps(logs)
 
 
+async def test_caller_claims_reach_the_log_as_one_printable_line(
+    server: ASGIServer,
+    make_token: MakeToken,
+    fake_bookstack: FakeBookStack,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    """Line and paragraph separators, NEL, escapes and bidirectional overrides in `sub` or
+    `azp` could split a log line or forge one; they are dropped."""
+    fake_bookstack.add("GET", "/api/tags/names", TAGS)
+    sub = 'x\u2028{"level":"ERROR","msg":"forged"}\u0085\u2029\u202eevil\r\n'
+    token = make_token(sub=sub, azp="a\nb\x1b[31m\x00")
+
+    async with server.client(auth=token) as mcp:
+        await mcp.call_tool("list_tags", {})
+
+    [call] = [line for line in json_logs() if line["msg"] == "tool call"]  # one line each
+    assert call["sub"] == 'x{"level":"ERROR","msg":"forged"}evil'
+    assert call["azp"] == "ab[31m"
+
+
 async def test_resource_reads_log_who_read(
     server: ASGIServer, make_token: MakeToken, json_logs: Callable[[], list[dict[str, Any]]]
 ) -> None:

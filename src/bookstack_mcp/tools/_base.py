@@ -33,7 +33,7 @@ from bookstack_mcp.config import Settings, Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import EditingError
 from bookstack_mcp.fetch.guarded import FetchError
-from bookstack_mcp.logs import request_scope
+from bookstack_mcp.logs import printable, request_scope
 from bookstack_mcp.scope import Scope, ScopeError
 
 __all__ = [
@@ -248,7 +248,6 @@ def quote_error(exc: BookStackError) -> str:
 CALLER_CLAIMS = ("sub", "azp")
 """The access token's claims a call's log line names: its user and the client it was issued
 to."""
-_CLAIM_MAX_CHARS = 200
 
 
 def caller() -> dict[str, str]:
@@ -256,18 +255,16 @@ def caller() -> dict[str, str]:
     access token it came with over HTTP; nothing over stdio. Never the token itself.
 
     Every call acts as the one BookStack user of the server's token, so this is how an action
-    is traced to a person.
+    is traced to a person. The values are `logs.printable`: no line breaks or other controls.
     """
     try:
         token = get_access_token()
     except Exception:  # logging must not fail the call
         return {}
     claims = token.claims if token is not None else {}
-    return {
-        name: value[:_CLAIM_MAX_CHARS]
-        for name in CALLER_CLAIMS
-        if isinstance(value := claims.get(name), str) and value
-    }
+    values = {name: claims.get(name) for name in CALLER_CLAIMS}
+    who = {name: printable(value) for name, value in values.items() if isinstance(value, str)}
+    return {name: value for name, value in who.items() if value}
 
 
 def tool_call(name: str, fn: ToolFn) -> ToolFn:
