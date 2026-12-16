@@ -241,21 +241,74 @@ FILE_SETTINGS = (
 )
 
 
+UNREAD = "invalid configuration: the .env file in the working directory sets BookStack settings"
+
+
 @pytest.mark.usefixtures("base_env")
-def test_dotenv_in_the_working_directory_is_not_read(tmp_path: Path) -> None:
-    # An MCP client may start the server in a project whose .env must not change its settings.
-    (tmp_path / ".env").write_text(FILE_SETTINGS, encoding="utf-8")
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ("BOOKSTACK_MCP_SCOPE=book:1=read", "BOOKSTACK_MCP_SCOPE"),
+        ("BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+        ("bookstack_mcp_scope=book:1=read", "BOOKSTACK_MCP_SCOPE"),
+        ("export BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+    ],
+)
+def test_unnamed_dotenv_with_bookstack_settings_stops_startup(
+    tmp_path: Path, line: str, named: str
+) -> None:
+    # The server read ./.env on its own before; a scope or read-only mode kept there must not
+    # be dropped without a word, which would widen what it may do.
+    (tmp_path / ".env").write_text(f"DEBUG=1\n{line}\n", encoding="utf-8")
+    message = load_error()
+    assert message.startswith(f"{UNREAD} ({named}) but was not read")
+    assert "Set BOOKSTACK_MCP_ENV_FILE to the file's absolute path to use it" in message
+    assert "remove the BookStack settings from it" in message
+
+
+def test_unnamed_dotenv_refusal_shows_no_values(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        f"BOOKSTACK_TOKEN_SECRET={SECRET}\nBOOKSTACK_MCP_SCOPE=book:4242=read\n"
+        "BOOKSTACK_TOKEN_SECRETleaked-into-a-name=1\nBOOKSTACK_URL=https://hidden.example\n",
+        encoding="utf-8",
+    )
+    message = load_error()
+    assert message.startswith(
+        f"{UNREAD} (BOOKSTACK_MCP_SCOPE, BOOKSTACK_TOKEN_SECRET, BOOKSTACK_URL, 1 other name "
+        "starting with BOOKSTACK_) but was not read"
+    )
+    for value in (SECRET, "4242", "leaked", "hidden.example"):
+        assert value not in message
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_without_bookstack_settings_is_ignored(tmp_path: Path) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DEBUG=1\nDATABASE_URL=postgres://x\nNOT_BOOKSTACK_URL=x\n", encoding="utf-8")
     settings = Settings.load()
-    assert settings.url == "https://docs.example.com"
-    assert settings.token_id.get_secret_value() == "token-id"
-    assert settings.toolsets == {Toolset.CORE}
-    assert (settings.read_only, settings.allow_delete, settings.verify_tls) == (False, False, True)
-    assert settings.env_file is None
+    assert (settings.read_only, settings.env_file) == (False, None)
+    with dotenv.open("a", encoding="utf-8") as lines:
+        lines.write("BOOKSTACK_MCP_READ_ONLY=true\n")
+    assert load_error().startswith(f"{UNREAD} (BOOKSTACK_MCP_READ_ONLY)")
 
 
-def test_dotenv_in_the_working_directory_does_not_complete_the_settings(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(FILE_SETTINGS, encoding="utf-8")
-    assert "BOOKSTACK_URL: is required" in load_error()
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_is_not_refused_when_the_variable_names_another_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    assert load_error().startswith(f"{UNREAD} (BOOKSTACK_MCP_SCOPE)")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(tmp_path / "bookstack.env"))
+    settings = Settings.load()
+    assert (settings.read_only, settings.scope) == (True, None)
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unreadable_unnamed_dotenv_is_ignored(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_bytes(b"\xff\xfeBOOKSTACK_MCP_SCOPE=book:1=read\n")
+    settings = Settings.load()
+    assert (settings.scope, settings.env_file) == (None, None)
 
 
 def test_env_file_cannot_name_another(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

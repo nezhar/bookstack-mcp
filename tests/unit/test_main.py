@@ -95,22 +95,6 @@ def test_missing_configuration_exits_2(
     assert "BOOKSTACK_URL: is required" in captured.err
 
 
-def test_missing_configuration_names_an_unread_dotenv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # Settings kept in ./.env, which the server read on its own before BOOKSTACK_MCP_ENV_FILE.
-    monkeypatch.chdir(tmp_path)
-    for var in ("BOOKSTACK_URL", "BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
-    (tmp_path / ".env").write_text(f"BOOKSTACK_URL={BASE_URL}\n", encoding="utf-8")
-    assert run_main([]) == 2
-    err = capsys.readouterr().err
-    assert "BOOKSTACK_URL: is required" in err
-    assert "the .env file in the working directory was not read" in err
-    assert "BOOKSTACK_MCP_ENV_FILE" in err
-
-
 def ok_handler(request: httpx2.Request) -> httpx2.Response:
     if request.url.path == "/api/system":
         return httpx2.Response(200, json=SYSTEM)
@@ -142,16 +126,75 @@ def test_check_names_the_env_file_it_read(
     assert "Note:" not in err
 
 
+@pytest.mark.parametrize("argv", [[], ["check"]])
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ("BOOKSTACK_MCP_SCOPE=book:4242=read", "BOOKSTACK_MCP_SCOPE"),
+        ("BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+    ],
+)
+def test_unnamed_dotenv_with_bookstack_settings_exits_2(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    line: str,
+    named: str,
+) -> None:
+    # The token is in the environment, as in an MCP client's configuration; the scope or
+    # read-only mode sits in ./.env, where the server used to find it on its own.
+    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
+    (tmp_path / ".env").write_text(
+        f"{line}\nBOOKSTACK_TOKEN_SECRET=dotenv-secret-value\n", encoding="utf-8"
+    )
+    served: list[Settings] = []
+
+    async def serve(settings: Settings) -> None:
+        served.append(settings)
+
+    monkeypatch.setattr(cli, "serve", serve)
+    monkeypatch.setattr(cli, "setup_logging", lambda _level: None)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        f"the .env file in the working directory sets BookStack settings ({named}, "
+        "BOOKSTACK_TOKEN_SECRET) but was not read"
+    ) in captured.err
+    assert "Set BOOKSTACK_MCP_ENV_FILE to the file's absolute path" in captured.err
+    for value in ("4242", "true", "dotenv-secret-value"):
+        assert value not in captured.err
+    assert served == []
+
+
 def test_check_says_no_env_file_was_read(
     env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # A project's own .env without BookStack settings: not read, and not worth a note.
     monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
-    (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("DEBUG=1\n", encoding="utf-8")
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
     assert "Env file: none (BOOKSTACK_MCP_ENV_FILE is not set)" in err
-    assert "Note: the .env file in the working directory was not read" in err
+    assert "Note:" not in err
+
+
+def test_check_notes_an_unreadable_dotenv(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
+    (tmp_path / ".env").write_bytes(b"\xff\xfeBOOKSTACK_MCP_READ_ONLY=true\n")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert (
+        "Note: the .env file in the working directory could not be read, so it was not checked "
+        "for BookStack settings"
+    ) in err
     assert "Read-only: no" in err
 
 

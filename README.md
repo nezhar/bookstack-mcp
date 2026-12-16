@@ -54,7 +54,7 @@ uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 
 The commands on this page use the `v0.1.0` tag. Until that tag exists, use `@main` in its place.
 
-The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, and from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it (see [`.env.example`](.env.example)); a `.env` file in the working directory is not read on its own. To share one server among several people, run it over HTTP with sign-in through Keycloak instead: see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak).
+The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, and from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it (see [`.env.example`](.env.example)); a `.env` file in the working directory is not read on its own, and one that sets `BOOKSTACK_` variables stops the server until you name it or remove them. To share one server among several people, run it over HTTP with sign-in through Keycloak instead: see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak).
 
 ### 3. Add it to Claude Desktop
 
@@ -105,6 +105,8 @@ All settings are environment variables. Boolean values are `true` or `false`.
 
 The server reads settings from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it, never a `.env` file in the working directory on its own: an MCP client may start the server inside a project, and that project's `.env` must not turn off TLS checks, allow deletes or widen the scope. The environment wins over the file for every setting; a token and its `_FILE` form count as one, so either in the environment leaves both lines in the file unused. `BOOKSTACK_MCP_ENV_FILE` itself is read from the environment only.
 
+Earlier versions read `.env` in the working directory on their own. So that settings kept there, such as a scope or read-only mode, are never dropped without notice, the server and `bookstack-mcp check` refuse to start (exit 2) while `BOOKSTACK_MCP_ENV_FILE` is unset and that `.env` sets any variable starting with `BOOKSTACK_` (in any letter case). Only its variable names are looked at, never its values; the message names the settings it found. Set `BOOKSTACK_MCP_ENV_FILE` to the file's absolute path to use it, or remove the `BOOKSTACK_` lines. A `.env` without them, or one that cannot be read, changes nothing (`check` notes an unreadable one).
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BOOKSTACK_URL` | required | Base URL of the BookStack instance, such as `https://docs.example.com`, without `/api`. |
@@ -112,7 +114,7 @@ The server reads settings from a file in `.env` format only when `BOOKSTACK_MCP_
 | `BOOKSTACK_TOKEN_SECRET` | required | Secret of the API token. |
 | `BOOKSTACK_TOKEN_ID_FILE` | unset | Path of a file holding the token ID (for Docker secrets), instead of `BOOKSTACK_TOKEN_ID`. Set one or the other. |
 | `BOOKSTACK_TOKEN_SECRET_FILE` | unset | Path of a file holding the token secret, instead of `BOOKSTACK_TOKEN_SECRET`. Set one or the other. |
-| `BOOKSTACK_MCP_ENV_FILE` | unset | Path of a file of settings in `.env` format, such as a copy of [`.env.example`](.env.example): absolute, or relative to the working directory (prefer an absolute path when an MCP client starts the server, as it picks the working directory). Unset: no file is read. Set to a file that is missing or not readable UTF-8 text, or set but empty, the server stops at startup. |
+| `BOOKSTACK_MCP_ENV_FILE` | unset | Path of a file of settings in `.env` format, such as a copy of [`.env.example`](.env.example): absolute, or relative to the working directory (prefer an absolute path when an MCP client starts the server, as it picks the working directory). Unset: no file is read, and a `.env` in the working directory that sets `BOOKSTACK_` variables stops the server (see above). Set to a file that is missing or not readable UTF-8 text, or set but empty, the server stops at startup. |
 | `BOOKSTACK_MCP_TOOLSETS` | `core` | Comma-separated toolsets to enable: `core`, `structure`, `collab`, `files`, `admin`. The tool reference shows each tool's toolset. |
 | `BOOKSTACK_MCP_READ_ONLY` | `false` | `true` hides every tool that changes BookStack, whatever the token may do. |
 | `BOOKSTACK_MCP_ALLOW_DELETE` | `false` | Without `BOOKSTACK_MCP_SCOPE`, `true` shows the destructive tool `delete_item`; it stays hidden otherwise, and always in read-only mode. With a scope, its `delete` entries decide instead and this setting changes nothing; the server and `bookstack-mcp check` then warn that it is set. |

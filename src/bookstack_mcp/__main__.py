@@ -33,7 +33,7 @@ from bookstack_mcp.client.errors import (
     BookStackServerError,
     BookStackUnavailable,
 )
-from bookstack_mcp.config import ENV_FILE_VAR, ConfigError, Settings, unread_dotenv_note
+from bookstack_mcp.config import ENV_FILE_VAR, ConfigError, Settings, unreadable_dotenv_note
 from bookstack_mcp.http_transport import (
     HEALTH_REQUESTS_PER_MINUTE,
     HEALTH_TIMEOUT_S,
@@ -97,8 +97,6 @@ def main(argv: list[str] | None = None) -> NoReturn:
         settings = Settings.load()
     except ConfigError as exc:
         print(f"bookstack-mcp: {exc}", file=sys.stderr)
-        if (note := unread_dotenv_note()) is not None:
-            print(f"bookstack-mcp: note: {note}", file=sys.stderr)
         sys.exit(2)
     if args.command == "check":
         sys.exit(asyncio.run(check(settings)))
@@ -385,7 +383,7 @@ async def check(settings: Settings) -> int:
         out(f"Env file: {settings.env_file}")
     else:
         out(f"Env file: none ({ENV_FILE_VAR} is not set)")
-        if (note := unread_dotenv_note()) is not None:
+        if (note := unreadable_dotenv_note()) is not None:
             out(f"Note: {note}")
     async with make_client(settings) as client:
         try:

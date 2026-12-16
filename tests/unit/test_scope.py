@@ -177,10 +177,16 @@ def test_setting_in_the_environment_wins_over_a_blank_one_in_the_env_file(
 
 @pytest.mark.usefixtures("env")
 @pytest.mark.parametrize("line", ["BOOKSTACK_MCP_SCOPE=", "BOOKSTACK_MCP_SCOPE=book:1=read"])
-def test_setting_in_an_unnamed_env_file_is_not_read(tmp_path: Path, line: str) -> None:
-    # Neither a blank scope nor a real one: without BOOKSTACK_MCP_ENV_FILE no file is read.
+def test_setting_in_an_unnamed_env_file_stops_startup_unread(tmp_path: Path, line: str) -> None:
+    # Without BOOKSTACK_MCP_ENV_FILE no file is read, and a scope left in ./.env, where the
+    # server used to find it, stops startup rather than silently lifting every limit.
     (tmp_path / ".env").write_text(f"{line}\n", encoding="utf-8")
-    assert Settings.load().scope is None
+    assert refused() == (
+        "invalid configuration: the .env file in the working directory sets BookStack settings "
+        "(BOOKSTACK_MCP_SCOPE) but was not read: the server reads an env file only when "
+        "BOOKSTACK_MCP_ENV_FILE names it. Set BOOKSTACK_MCP_ENV_FILE to the file's absolute "
+        "path to use it, or remove the BookStack settings from it"
+    )
 
 
 @pytest.mark.usefixtures("env")
