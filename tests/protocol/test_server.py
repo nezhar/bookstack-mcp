@@ -31,7 +31,7 @@ from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, ToolListAnnouncer, b
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 from bookstack_mcp.tools.create_page import create_page
 
-from .conftest import FakeBookStack, MakeServer, RegistryCheck, make_settings, system_info
+from .conftest import BASE_URL, FakeBookStack, MakeServer, RegistryCheck, make_settings, system_info
 
 
 class BookName(BaseModel):
@@ -270,6 +270,45 @@ async def test_unknown_arguments_are_ignored_and_logged(
     assert ignored["tool"] == "read_book"
     assert ignored["ignored_arguments"] == ["trace", "verbose"]
     assert not any("do-not-log-me" in str(r) for r in records)
+
+
+async def test_no_tool_argument_can_name_another_bookstack_or_token(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    """The BookStack URL and token come from the server's settings only: no tool takes one,
+    and arguments naming them are dropped like any other unknown argument."""
+    every_tool = make_server(
+        tools=discover_tools(),
+        toolsets=",".join(toolset.value for toolset in Toolset),
+        allow_delete=True,
+        version="v26.12.0",
+    )
+    words = ("url", "host", "token", "secret", "password", "authorization")
+    named = {
+        (name, argument)
+        for name, listed_tool in (await listed(every_tool)).items()
+        for argument in listed_tool.input_schema.get("properties", {})
+        if any(word in argument.lower() for word in words)
+    }
+    assert named == set()
+
+    fake_bookstack.add("GET", "/api/books/7", {"id": 7, "name": "Guide", "slug": "guide"})
+    async with Client(make_server(tools=ALL)) as mcp:
+        result = await mcp.call_tool(
+            "read_book",
+            {
+                "book_id": 7,
+                "url": "https://evil.example",
+                "base_url": "https://evil.example",
+                "token_id": "evil-id",
+                "token_secret": "evil-secret",
+                "authorization": "Token evil-id:evil-secret",
+            },
+        )
+    assert result.is_error is False
+    [request] = fake_bookstack.requests
+    assert str(request.url) == f"{BASE_URL}/api/books/7"
+    assert request.headers["authorization"] == "Token id:secret"
 
 
 async def test_invalid_arguments_are_still_rejected(make_server: MakeServer) -> None:
