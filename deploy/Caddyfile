@@ -1,9 +1,9 @@
 # Caddy gets and renews the certificate for this name by itself: point the name at this host and
 # keep ports 80 and 443 open. It passes the Host header on and sets X-Forwarded-Proto.
 mcp.example.com {
-	# Larger requests get 413. add_attachment carries the file base64-encoded in JSON, 4/3 of its
-	# size: 15MB fits BOOKSTACK_MCP_MAX_UPLOAD_BYTES' default 10 MB (13.4 MB) and the request
-	# around it. Raise both together.
+	# Larger requests get 413. Uploads (add_attachment, upload_image, update_image) carry the file
+	# base64-encoded in JSON, 4/3 of its size: 15MB fits BOOKSTACK_MCP_MAX_UPLOAD_BYTES' default
+	# 10 MB (13.4 MB) and the request around it. Raise both together.
 	request_body {
 		max_size 15MB
 	}
