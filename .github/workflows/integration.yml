@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+# uv uses uv.lock as it is and fails when it no longer matches pyproject.toml.
+env:
+  UV_LOCKED: "1"
+
 concurrency:
   group: integration-${{ github.ref }}
   cancel-in-progress: true
@@ -31,9 +35,11 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.15"
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync
 
       # The stack stays up after the tests for the quick-start check; the last step removes it.
       - name: Integration tests
@@ -77,9 +83,11 @@ jobs:
           start-dev --import-realm
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.15"
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync
 
       - name: Keycloak tests
         run: RUN_KEYCLOAK=1 uv run pytest tests/keycloak

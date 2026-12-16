@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+# uv uses uv.lock as it is and fails when it no longer matches pyproject.toml.
+env:
+  UV_LOCKED: "1"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -22,9 +26,11 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.15"
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync
 
       - name: Lockfile is current
         run: uv lock --check
@@ -51,7 +57,7 @@ jobs:
 
       - name: Dependency audit
         run: |
-          uv export --frozen --format requirements-txt --no-hashes > /tmp/req.txt
+          uv export --locked --format requirements-txt --no-hashes > /tmp/req.txt
           uv run pip-audit -r /tmp/req.txt
 
   secrets:
