@@ -280,8 +280,10 @@ model to httpx2 yourself.
   stores: `ImageStorage::cleanImageFileName` runs it through `Str::slug`, which transliterates
   Cyrillic, CJK and other scripts into longer Latin text. A tool that uploads the file checks
   the length BookStack will store, or shortens the name itself, as `upload_image` does
-  (`tools.images.upload_filename`). Image URLs start with BookStack's `STORAGE_URL`, or the S3
-  bucket's URL, when one is set, not with `BOOKSTACK_URL`; the server cannot see which.
+  (`tools.images.upload_filename`). It counts from BookStack's own URL as `/api/system`
+  reports it (`APP_URL`; `BOOKSTACK_URL` only when BookStack could not be read at startup),
+  but image URLs start with BookStack's `STORAGE_URL`, or the S3 bucket's URL, when one is
+  set; the server cannot see which.
 - Never loosen a rule for one tool. Another kind of file needs its own magic-byte check in
   `fetch/`, behind the same address checks.
 - Tests pass a fake `resolver` and `transport_factory` and never reach the network

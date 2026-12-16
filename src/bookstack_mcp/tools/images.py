@@ -50,8 +50,10 @@ MAX_BYTES_LIMIT = 10_000_000
 MAX_NAME_CHARS = 180
 """BookStack's longest image name."""
 BOOKS_READ_ONE_BY_ONE = SCAN_MAX_REQUESTS
-"""Most books in the scope whose pages `list_images` reads book by book; at one request per
-book of up to 500 pages, no more than one read of the instance's page list takes."""
+"""Most books in the scope whose pages `list_images` reads book by book. A book of up to 500
+pages takes one request, so a scope of such books costs no more than one read of the
+instance's page list; a larger book takes up to `SCAN_MAX_REQUESTS`, so the pages of 10 large
+books take up to 100 requests, and the images up to 10 more."""
 
 URL_COLUMN_CHARS = 191
 """How long an image's stored `url` may be: BookStack makes its string columns 191 characters
@@ -203,8 +205,10 @@ async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int],
     """The ids of the pages in the books `readable`, and notes on what a bound left unchecked.
 
     Up to `BOOKS_READ_ONE_BY_ONE` books are read one at a time (`filter[book_id]`), so pages
-    outside the scope take no part in the bound; for more, the instance's page list is read
-    and filtered. Each list is read newest first, so a bound leaves out the oldest pages.
+    outside the scope take no part in the bound, each book bounded on its own, at up to
+    `SCAN_MAX_REQUESTS` requests; for more, the instance's page list is read and filtered,
+    at up to `SCAN_MAX_REQUESTS` requests in all. Each list is read newest first, so a bound
+    leaves out the oldest pages.
     """
     page_ids: set[int] = set()
     notes: list[str] = []
@@ -452,7 +456,9 @@ def upload_filename(name: str, kind: ImageType, base_url: str) -> str:
     `base_url`, and to `MAX_FILE_STEM`. Letters with accents lose them, other scripts are left
     out; a stem with nothing left is `image`.
 
-    `base_url` is BookStack's own URL. With `STORAGE_URL` set, or images on S3, BookStack
+    `base_url` is BookStack's own URL, as `/api/system` reports it (its `APP_URL`), or
+    `BOOKSTACK_URL` when BookStack could not be read at startup. With `STORAGE_URL` set, or
+    images on S3, BookStack
     starts image URLs with that base instead (`ImageStorage::getPublicBaseUrl`), which this
     server does not know; a longer one leaves less room than counted, and `upload_image` notes
     a stored URL that was cut.
