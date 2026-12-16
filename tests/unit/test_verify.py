@@ -1391,6 +1391,32 @@ def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceFi
     assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ('<pre id="bkmrk-code"><code>', "</code></pre>"),
+        ("<!-- ", " -->"),
+        ("<script>", "</script>"),
+    ],
+)
+def test_chained_html_edits_that_write_many_open_tags_are_checked_in_linear_time(
+    opening: str, closing: str
+) -> None:
+    # Each `<` the first edit writes may open a tag that runs on to the end of the block.
+    edits = [Edit("&lt;", "<", replace_all=True), Edit("Intro", "Start")]
+
+    def page(count: int) -> tuple[str, str]:
+        block = "if (a &lt; b) { x = &lt;div&gt;; }\n" * count
+        before = f'<p id="bkmrk-intro">Intro</p>{opening}{block}{closing}<p id="bkmrk-end">end</p>'
+        return before, apply_edits(before, edits).text
+
+    def checked(before_and_after: tuple[str, str]) -> Checks:
+        before, after = before_and_after
+        return checks_for_edits(before, after, edits, "html")
+
+    assert_linear(page, checked, size=100, max_size=100_000, base_seconds=0.02)
+
+
 def _strings(longest: int) -> list[str]:
     return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
 

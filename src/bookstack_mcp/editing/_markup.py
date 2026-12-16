@@ -426,20 +426,56 @@ def kept_ids_around(text: str, start: int, end: int) -> frozenset[str]:
     return frozenset(found)
 
 
-def ids_around(text: str, begin: int, start: int, end: int) -> frozenset[str]:
-    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``start`` to ``end``, as
-    ``pieces_around`` finds them, but read from ``begin`` on, a ``<`` before ``start``: where
-    that starts no markup, as in a comment or an attribute, they may be no tags' ids."""
-    reach = max(end, start + 1)
-    spans: list[tuple[int, int]] = []
-    tokens = _tokens(text, spans, max(begin, 0), reach)
-    return frozenset(
-        value
-        for token, (a, b) in zip(tokens, spans, strict=True)
-        if isinstance(token, _Start) and b > start and a < reach
-        for name, value in token.attributes
-        if _bookstack_id(name, value)
-    )
+def ids_around(text: str, places: list[tuple[int, int, int]]) -> frozenset[str]:
+    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``places``, as
+    ``pieces_around`` finds them: each place a ``<`` before it, its start and its end (in
+    order, apart), and read from that ``<`` on. Where it starts no markup, as in a comment or
+    an attribute, they may be no tags' ids.
+
+    Those reads together take no more of ``text`` than its length: past that, as where a tag
+    read so runs on over many places, the places left are read as ``text`` reads as a whole.
+    """
+    found: set[str] = set()
+    left = len(text)  # characters the reads may still take
+    for index, (begin, start, end) in enumerate(places):
+        begin, reach = max(begin, 0), max(end, start + 1)
+        # Read as if `text` ended at `limit`, past the two characters after `reach` where
+        # markup that starts before it shows.
+        limit = min(begin + left, len(text))
+        if limit < min(reach + 2, len(text)):
+            return frozenset(found | _ids_read_around(text, places[index:]))
+        spans: list[tuple[int, int]] = []
+        tokens = _tokens(text, spans, begin, reach, limit)
+        last = spans[-1][0]
+        read = max(spans[-1][1], min(reach + 2, limit))
+        if isinstance(tokens[-1], _Text) and _MARKUP_START.match(text, last):
+            # Markup left open, read on to `limit`: where that is not the end of `text`, a
+            # start tag (not an end tag or a declaration) may close past it.
+            if limit < len(text) and text[last + 1].isalpha():
+                return frozenset(found | _ids_read_around(text, places[index:]))
+            read = limit
+        left -= read - begin
+        found.update(
+            value
+            for token, (_, tag_end) in zip(tokens, spans, strict=True)
+            if isinstance(token, _Start) and tag_end > start
+            for name, value in token.attributes
+            if _bookstack_id(name, value)
+        )
+    return frozenset(found)
+
+
+def _ids_read_around(text: str, places: list[tuple[int, int, int]]) -> set[str]:
+    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``places``, as
+    ``ids_around`` has them, with ``text`` read as a whole."""
+    starts, ends, ids, _ = _tag_ids(text)
+    found: set[str] = set()
+    for _, start, end in places:
+        index = bisect.bisect_right(ends, start)  # the first tag ending after `start`
+        while index < len(starts) and starts[index] < max(end, start + 1):
+            found.add(ids[index])
+            index += 1
+    return found
 
 
 @functools.lru_cache(maxsize=2)
@@ -769,39 +805,50 @@ def _without_src(tag: _Start) -> _Start:
 
 
 def _tokens(
-    text: str, spans: list[tuple[int, int]] | None = None, begin: int = 0, stop: int = -1
+    text: str,
+    spans: list[tuple[int, int]] | None = None,
+    begin: int = 0,
+    stop: int = -1,
+    end: int = -1,
 ) -> list[_Token]:
     """Split ``text`` into tags, comments, declarations, raw text and text, in one pass.
 
     Markup left open at the end (a tag without its ``>``, a quoted value without its quote)
     turns the rest of the text into text: no later ``<`` is tried, so the pass stays linear.
     With ``spans``, where each token starts and ends in ``text`` is added to it. From
-    ``begin`` on, and with ``stop``, up to the first token that starts there or later.
+    ``begin`` on, as if ``text`` ended at ``end``; with ``stop``, only the tokens that start
+    before it, and the last text token cut there: nothing past it is read but the rest of a
+    token that starts before it.
     """
     spans = [] if spans is None else spans
     tokens: list[_Token] = []
+    end = len(text) if end < 0 else end
+    stop = end if stop < 0 else stop
     at = begin
-    while (stop < 0 or at < stop) and (start := _MARKUP_START.search(text, at)) is not None:
+    # Markup that starts before `stop` shows in the two characters after it.
+    while at < stop and (start := _MARKUP_START.search(text, at, min(stop + 2, end))):
         lt = start.start()
+        if lt >= stop:
+            break
         if lt > at:
             tokens.append(_Text(_text(text[at:lt])))
             spans.append((at, lt))
         at = lt
         if text.startswith("<!--", lt):
-            close = text.find("-->", lt + 4)
-            at = len(text) if close == -1 else close + 3
+            close = text.find("-->", lt + 4, end)
+            at = end if close == -1 else close + 3
             tokens.append(_Verbatim(text[lt:at]))
             spans.append((lt, at))
             continue
         if text[lt + 1] in "!?":
-            close = text.find(">", lt + 2)
+            close = text.find(">", lt + 2, end)
             if close == -1:
                 break
             at = close + 1
             tokens.append(_Verbatim(text[lt:at]))
             spans.append((lt, at))
             continue
-        tag = _TAG.match(text, lt)
+        tag = _TAG.match(text, lt, end)
         if tag is None:
             break
         at = tag.end()
@@ -813,15 +860,15 @@ def _tokens(
         attributes, closed, href = _attributes(name, tag["attributes"])
         tokens.append(_Start(name, attributes, closed, href))
         if name in _RAW_TEXT and not closed:
-            close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at)
-            content_end = len(text) if close_tag is None else close_tag.start()
+            close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at, end)
+            content_end = end if close_tag is None else close_tag.start()
             if content_end > at:
                 tokens.append(_Verbatim(text[at:content_end]))
                 spans.append((at, content_end))
             at = content_end
-    if at < len(text) and (stop < 0 or at < stop):
-        tokens.append(_Text(_text(text[at:])))
-        spans.append((at, len(text)))
+    if at < stop:
+        tokens.append(_Text(_text(text[at:stop])))
+        spans.append((at, stop))
     return tokens
 
 

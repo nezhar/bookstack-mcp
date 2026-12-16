@@ -390,8 +390,8 @@ def _replay(
             # holds, and that a lost later edit leaves on the page.
             shift = len(new) - len(old)
             written = [(a + k * shift, a + k * shift + len(new)) for k, a in enumerate(starts)]
-            for begin, start, end in _in_tags(changed, written):
-                met |= ids_around(changed, begin, start, end)
+            if in_tags := _in_tags(changed, written):
+                met |= ids_around(changed, in_tags)
         runs = _rerun(runs, starts, len(old), len(new), len(text))
         text = changed
     return steps, _changed(runs, len(before)) if text == after else [], frozenset(met)

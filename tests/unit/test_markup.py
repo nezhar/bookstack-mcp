@@ -7,6 +7,7 @@ import pytest
 
 from bookstack_mcp.editing._markup import (
     _page,
+    ids_around,
     markup,
     pieces_around,
     same_page,
@@ -422,6 +423,20 @@ def test_pieces_around_a_change(
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
     assert well_nested(text) is nested
+
+
+@pytest.mark.parametrize("end", [9, 40])
+def test_ids_around_places_past_what_their_reads_may_take_are_read_with_the_whole_text(
+    end: int,
+) -> None:
+    # Read from its `<`, the tag around the first place runs on over the second: read so
+    # again, it would take the text twice. The second place and the third are read as the
+    # whole text reads, as the tag around the first one and a paragraph.
+    tag = "<div x <i y " + "x " * 500 + ">"
+    text = tag + '<p id="bkmrk-a">a</p>'
+    places = [(0, 1, 2), (7, 8, end), (len(tag), len(tag) + 1, len(tag) + 2)]
+    assert ids_around(text, places) == {"bkmrk-a"}
+    assert ids_around(text, places[2:]) == {"bkmrk-a"}
 
 
 def test_start_tags_of_pages_libxml2_builds_otherwise_can_count_in_page_links_loosely() -> None:
