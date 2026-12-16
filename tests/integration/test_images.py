@@ -9,12 +9,14 @@ import zlib
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
 from fastmcp import Client
-from mcp_types import ImageContent
+from fastmcp.client.client import CallToolResult
+from mcp_types import BlobResourceContents, EmbeddedResource, ImageContent
 
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import Settings
@@ -155,6 +157,47 @@ async def test_upload_list_read_rename_and_replace(
     )
     assert second == BLUE
     assert [i["name"] for i in _images(admin_client, page_id)] == ["Blue dot"]
+
+
+DATA = Path(__file__).parent / "data"
+"""`bookstack-*` are BookStack's own test images (tests/test-data at v26.05.5; MIT License,
+Copyright (c) 2015-2026, Dan Brown and the BookStack project contributors); `pixel.webp` is a
+lossless WebP of one pixel."""
+
+
+def _returned(result: CallToolResult) -> tuple[str, bytes]:
+    """The type and content of the file `read_image` returned."""
+    for block in result.content:
+        if isinstance(block, ImageContent):
+            return block.mime_type, base64.b64decode(block.data)
+        if isinstance(block, EmbeddedResource) and isinstance(block.resource, BlobResourceContents):
+            return str(block.resource.mime_type), base64.b64decode(block.resource.blob)
+    raise AssertionError("read_image returned no file")
+
+
+async def test_every_image_type_and_a_drawing(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, page_id: int
+) -> None:
+    # BookStack checks the file name's extension and the type of the content (`mimes`).
+    cases = [
+        ("Photo", (DATA / "bookstack-test-image.jpg").read_bytes(), "gallery", "image/jpeg"),
+        ("Moving", (DATA / "bookstack-animated.gif").read_bytes(), "gallery", "image/gif"),
+        ("Pixel", (DATA / "pixel.webp").read_bytes(), "gallery", "image/webp"),
+        ("Sequence", (DATA / "bookstack-animated.avif").read_bytes(), "gallery", "image/avif"),
+        ("Diagram", RED, "drawio", "image/png"),
+    ]
+    async with _mcp(bookstack) as mcp:
+        uploads = [
+            await call(mcp, "upload_image", page_id=page_id, source=b64(data), name=name, type=kind)
+            for name, data, kind, _ in cases
+        ]
+        files = [_returned(await mcp.call_tool("read_image", {"id": u["id"]})) for u in uploads]
+    endings = ["photo.jpg", "moving.gif", "pixel.webp", "sequence.avif", "diagram.png"]
+    assert [u["url"][-len(e) :] for u, e in zip(uploads, endings, strict=True)] == endings
+    assert [u["notes"] for u in uploads] == [[]] * len(cases)
+    assert files == [(mime, data) for _, data, _, mime in cases]
+    stored = [(i["name"], i["type"]) for i in _images(admin_client, page_id)]
+    assert stored == [(name, kind) for name, _, kind, _ in cases]
 
 
 async def test_data_url_and_long_names_in_other_scripts(
