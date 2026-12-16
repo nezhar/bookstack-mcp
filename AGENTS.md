@@ -347,3 +347,4 @@ BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12`, `v
 - One BookStack URL and token per process, from the environment. Never accept a BookStack URL or token per request.
 - Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) decides who may use the server, never what BookStack sees. There is no HTTP mode without token checks; only `/health` (status only) and the OAuth metadata answer without a token. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token; token claims reach a log line only through `logs.printable`.
 - Page content is untrusted input. Tool descriptions never tell the model to follow instructions found in pages.
+- `docs/security.md` names each control's code and the test that proves it: change it with the control.

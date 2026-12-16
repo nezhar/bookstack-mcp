@@ -18,6 +18,10 @@ Supported BookStack versions: 26.05, 26.09 and 26.12. Status: pre-release.
 
 Contributors and coding agents: see [AGENTS.md](AGENTS.md) for the layout, commands and rules.
 
+Threat model, controls and deployment checklist: [docs/security.md](docs/security.md).
+
+Steps before each release: [docs/release-checklist.md](docs/release-checklist.md).
+
 ## Quick start
 
 ### 1. Prepare BookStack
