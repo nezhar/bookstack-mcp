@@ -44,8 +44,9 @@ services:
 
   # With nginx in place of Caddy: proxy_buffering off, proxy_http_version 1.1 and
   # proxy_read_timeout of at least 300s, as MCP answers come as server-sent events; pass the
-  # Host header on (proxy_set_header Host $host), set X-Forwarded-Proto $scheme, and set
-  # FORWARDED_ALLOW_IPS above to nginx's address.
+  # Host header on (proxy_set_header Host $host), set X-Forwarded-Proto $scheme, cap the body
+  # as the Caddyfile does (client_max_body_size 15m;), and set FORWARDED_ALLOW_IPS above to
+  # nginx's address.
   caddy:
     image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped

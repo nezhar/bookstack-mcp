@@ -12,6 +12,8 @@ Skipped unless ``RUN_IMAGE=1``. ``BSMCP_COMPOSE_CONTAINER`` names the server's c
 from __future__ import annotations
 
 import os
+import socket
+import ssl
 import subprocess
 import time
 
@@ -27,6 +29,8 @@ CONTAINER = os.environ.get("BSMCP_COMPOSE_CONTAINER", "bookstack-mcp-bookstack-m
 PUBLIC_URL = "https://localhost"
 READY_TIMEOUT_S = 120.0
 STOP_WITHIN_S = 5.0
+BODY_LIMIT = 15_000_000
+"""`request_body { max_size 15MB }` in the Caddyfiles: 15 MB, not MiB."""
 INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -101,6 +105,26 @@ def test_redirect_keeps_https_as_the_server_trusts_caddy() -> None:
 
     assert response.status_code == 307
     assert response.headers["Location"] == f"{PUBLIC_URL}/mcp"
+
+
+def test_a_body_over_15_mb_gets_413_from_caddy() -> None:
+    """Caddy refuses a Content-Length over its limit before it reads the body or asks the
+    server, so the request goes without one: a raw HTTP/1.1 request over TLS."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    head = (
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {BODY_LIMIT + 1}\r\nConnection: close\r\n\r\n"
+    )
+    with (
+        socket.create_connection(("localhost", 443), timeout=10) as raw,
+        context.wrap_socket(raw, server_hostname="localhost") as tls,
+    ):
+        tls.sendall(head.encode("ascii"))
+        status_line = tls.recv(4096).split(b"\r\n", 1)[0]
+
+    assert status_line.split(b" ", 2)[:2] == [b"HTTP/1.1", b"413"], status_line
 
 
 def test_compose_runs_the_server_locked_down() -> None:
