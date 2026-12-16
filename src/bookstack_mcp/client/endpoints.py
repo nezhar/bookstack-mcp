@@ -112,11 +112,13 @@ SYSTEM_READ = _add("GET", "api/system")
 SHELVES_LIST = _add("GET", "api/shelves", listing=True)
 SHELVES_READ = _add("GET", "api/shelves/{id}")
 SHELVES_UPDATE = _add("PUT", "api/shelves/{id}", ("name", "description", "tags", "books"))
+SHELVES_DELETE = _add("DELETE", "api/shelves/{id}")
 
 BOOKS_LIST = _add("GET", "api/books", listing=True)
 BOOKS_CREATE = _add("POST", "api/books", ("name", "description", "tags", "default_template_id"))
 BOOKS_READ = _add("GET", "api/books/{id}")
 BOOKS_UPDATE = _add("PUT", "api/books/{id}", ("name", "description", "tags"))
+BOOKS_DELETE = _add("DELETE", "api/books/{id}")
 
 CHAPTERS_LIST = _add("GET", "api/chapters", listing=True)
 CHAPTERS_CREATE = _add(
@@ -126,6 +128,7 @@ CHAPTERS_CREATE = _add(
 )
 CHAPTERS_READ = _add("GET", "api/chapters/{id}")
 CHAPTERS_UPDATE = _add("PUT", "api/chapters/{id}", ("book_id", "name", "description", "tags"))
+CHAPTERS_DELETE = _add("DELETE", "api/chapters/{id}")
 
 _PAGE_FIELDS = ("book_id", "chapter_id", "name", "markdown", "html", "tags", "priority")
 PAGES_LIST = _add("GET", "api/pages", listing=True)
@@ -136,6 +139,7 @@ PAGES_READ = _add("GET", "api/pages/{id}")
 PAGES_UPDATE = _add(
     "PUT", "api/pages/{id}", (*_PAGE_FIELDS, "changelog"), field_needs={"changelog": "changelog"}
 )
+PAGES_DELETE = _add("DELETE", "api/pages/{id}")
 
 EXPORTS: Mapping[tuple[str, str], Endpoint] = {
     (kind, fmt): _add("GET", f"api/{kind}s/{{id}}/export/{fmt}")

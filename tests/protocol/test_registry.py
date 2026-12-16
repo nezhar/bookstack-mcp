@@ -41,7 +41,7 @@ def test_an_endpoint_outside_the_registry_is_reported() -> None:
     assert unregistered(_request("GET", "/api/pages/1/export/zip")) == [
         "GET /api/pages/1/export/zip"
     ]
-    assert unregistered(_request("DELETE", "/api/pages/1")) == ["DELETE /api/pages/1"]
+    assert unregistered(_request("DELETE", "/api/attachments/1")) == ["DELETE /api/attachments/1"]
 
 
 def test_a_body_field_outside_the_registry_is_reported() -> None:
@@ -79,7 +79,9 @@ def test_the_method_override_of_a_form_post_picks_the_endpoint() -> None:
         "PUT api/pages/{id}: field 'markdwn'",
     ]
     delete = _request("POST", "/api/pages/1", data={"_method": "DELETE"})
-    assert unregistered(delete) == ["DELETE /api/pages/1"]
+    assert unregistered(delete) == []
+    delete = _request("POST", "/api/attachments/1", data={"_method": "DELETE"})
+    assert unregistered(delete) == ["DELETE /api/attachments/1"]
 
 
 def test_list_parameters_count_on_an_endpoint_that_does_not_list() -> None:

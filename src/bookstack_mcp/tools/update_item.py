@@ -169,7 +169,9 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
     if book_id is not None:
         await deps.scope.require(book_id, write=True)
     if deps.scope.active:
-        await deps.scope.chapter(chapter_id, write=True)
+        chapter = await deps.scope.chapter(chapter_id, write=True)
+        if book_id is not None:
+            await deps.scope.require_move("chapter", chapter_id, chapter.get("book_id"), book_id)
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
         found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
@@ -243,14 +245,17 @@ async def _new_book_list(
             notes.append(f"Books {_ids(absent)} were not on the shelf.")
         wanted = [b for b in current if b not in remove] + [b for b in add if b not in current]
     if wanted is not None and current is not None and deps.scope.active:
-        # A book joining or leaving a scoped shelf changes the scope: each needs write already.
+        # A book joining or leaving a scoped shelf changes the scope: each needs write already,
+        # and one joining needs the shelf entry's mode too, so no write widens a book's mode.
         joining = [b for b in wanted if b not in current]
         leaving = [b for b in current if b not in wanted]
         if joining or leaving:
             # The cached shelf lists can be minutes old. A book taken off a scoped shelf since
             # must not pass as writable, or putting it on this shelf would bring it back.
             await deps.scope.refresh()
-        for book in joining + leaving:
+        for book in joining:
+            await deps.scope.require_join(book, shelf_id)
+        for book in leaving:
             await deps.scope.require(book, write=True)
     return wanted, notes
 

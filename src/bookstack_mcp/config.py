@@ -51,8 +51,9 @@ class Toolset(StrEnum):
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
-AccessMode = Literal["read", "write"]
-"""What a `BOOKSTACK_MCP_SCOPE` entry allows: reading only, or reading and writing."""
+AccessMode = Literal["read", "write", "delete"]
+"""What a `BOOKSTACK_MCP_SCOPE` entry allows: reading only; reading and writing; or reading,
+writing and deleting (sending items to BookStack's recycle bin). Each includes the ones before."""
 
 
 class ScopeEntry(BaseModel, frozen=True):
@@ -67,12 +68,12 @@ class ScopeEntry(BaseModel, frozen=True):
 
 
 _SCOPE_ENTRY = re.compile(r"(?P<kind>[a-z]+)\s*:\s*(?P<id>[0-9]+)\s*=\s*(?P<mode>[a-z]+)")
-_SCOPE_FORM = "shelf:<id>=read|write or book:<id>=read|write"
+_SCOPE_FORM = "shelf:<id>=read|write|delete or book:<id>=read|write|delete"
 _MAX_ID_DIGITS = 18
 
 
 def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
-    """Parse `BOOKSTACK_MCP_SCOPE`, such as `shelf:3=read,book:12=write`.
+    """Parse `BOOKSTACK_MCP_SCOPE`, such as `shelf:3=read,book:12=write,book:14=delete`.
 
     Kinds and modes are case-insensitive and spaces around the separators are ignored.
     Raises `ValueError` naming every broken entry by its position, never by its value.
@@ -99,8 +100,8 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
         if not digits or len(digits) > _MAX_ID_DIGITS:
             problems.append(f"entry {number} needs an id that is a whole number from 1 up")
             continue
-        if mode not in ("read", "write"):
-            problems.append(f"entry {number} must end in =read or =write")
+        if mode not in ("read", "write", "delete"):
+            problems.append(f"entry {number} must end in =read, =write or =delete")
             continue
         key = (kind, int(digits))
         if key in seen:
@@ -182,6 +183,7 @@ class Settings(BaseSettings):
     )
     read_only: bool = Field(default=False, validation_alias="BOOKSTACK_MCP_READ_ONLY")
     allow_delete: bool = Field(default=False, validation_alias="BOOKSTACK_MCP_ALLOW_DELETE")
+    """Without `scope`, whether deletes are on; with one, `delete` entries decide instead."""
     requests_per_minute: int = Field(
         default=150, ge=1, le=10000, validation_alias="BOOKSTACK_MCP_REQUESTS_PER_MINUTE"
     )

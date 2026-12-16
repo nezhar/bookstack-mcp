@@ -7,7 +7,9 @@ visibility filters, in this order (a later filter wins):
 
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
-3. `mcp.disable(tags={"destructive"})` unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
+3. `mcp.disable(tags={"destructive"})` unless deletes are possible (`Scope.grants_delete`): a
+   `BOOKSTACK_MCP_SCOPE` entry allows `delete`, or, without a scope,
+   `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
    `mcp.disable(tags={"write"})` when no entry allows writing.
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
@@ -153,7 +155,7 @@ def build_server(
     mcp.enable(tags={t.value for t in settings.toolsets}, only=True)
     if settings.read_only:
         mcp.disable(tags={"write"})
-    if not settings.allow_delete:
+    if not scope.grants_delete:
         mcp.disable(tags={"destructive"})
     if scope.active:
         instance_wide = {spec.name for spec in specs if spec.instance_wide}

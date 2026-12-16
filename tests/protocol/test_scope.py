@@ -653,3 +653,44 @@ async def test_edit_in_a_write_book(make_server: MakeServer, library: FakeBookSt
         edits=[{"old_string": "content", "new_string": "changed text"}],
     )
     assert (out["written"], out["verified"]) == (True, True)
+
+
+# Book 2 is write, books 4 and 5 delete; chapter 51 is in book 5.
+MOVE_SCOPE = "book:2=write,book:4=delete,book:5=delete"
+
+
+@pytest.mark.parametrize(
+    ("args", "target"),
+    [
+        ({"book_id": 4}, 4),
+        ({"chapter_id": 51}, 5),
+        ({"book_id": 4, "dry_run": True}, 4),
+        ({"book_id": 4, "markdown": "New content of page 20, long enough to pass."}, 4),
+        ({"chapter_id": 51, "name": "Moved", "tags": []}, 5),
+    ],
+)
+async def test_move_into_a_delete_book_needs_delete_on_the_page_book(
+    make_server: MakeServer, library: FakeBookStack, args: dict[str, Any], target: int
+) -> None:
+    library.add("GET", "/api/chapters/51", {"id": 51, "book_id": 5, "name": "Ch"})
+    server = make_server(tools=[update_page], scope=MOVE_SCOPE)
+    message = await error(server, "update_page", page_id=20, **args)
+    assert message.startswith(
+        f"Page 20 cannot move from book 2 to book {target}: BOOKSTACK_MCP_SCOPE allows deletes "
+        f"in book {target} but not in book 2. Nothing was written"
+    )
+    assert sent(library, "PUT") == []
+
+
+@pytest.mark.parametrize("args", [{"book_id": 5}, {"chapter_id": 51}, {"book_id": 2}])
+async def test_move_keeps_or_narrows_what_may_be_deleted(
+    make_server: MakeServer, library: FakeBookStack, args: dict[str, Any]
+) -> None:
+    library.add("GET", "/api/pages/40", page(40, 4))
+    library.add("GET", "/api/chapters/51", {"id": 51, "book_id": 5, "name": "Ch"})
+    library.add("PUT", "/api/pages/40", page(40, args.get("book_id", 5)))
+    server = make_server(tools=[update_page], scope=MOVE_SCOPE)
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("update_page", {"page_id": 40, **args}, raise_on_error=False)
+    assert not result.is_error, result.content
+    assert sent(library, "PUT") == ["/api/pages/40"]

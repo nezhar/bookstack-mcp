@@ -45,7 +45,8 @@ Which tools a running server offers depends on the configuration (see the
 
 - `BOOKSTACK_MCP_TOOLSETS` picks the toolsets; only `core` is on by default.
 - `BOOKSTACK_MCP_READ_ONLY=true` hides every write and destructive tool.
-- Destructive tools stay hidden unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
+- Destructive tools stay hidden unless deletes are possible: a `BOOKSTACK_MCP_SCOPE` entry
+  allows `delete`, or, without a scope, `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 - While `BOOKSTACK_MCP_SCOPE` limits the server to some shelves and books, tools that
   read the whole instance or create books are hidden, and so is every write tool when no
   entry allows writing.

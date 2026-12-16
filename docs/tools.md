@@ -8,7 +8,8 @@ Which tools a running server offers depends on the configuration (see the
 
 - `BOOKSTACK_MCP_TOOLSETS` picks the toolsets; only `core` is on by default.
 - `BOOKSTACK_MCP_READ_ONLY=true` hides every write and destructive tool.
-- Destructive tools stay hidden unless `BOOKSTACK_MCP_ALLOW_DELETE=true`.
+- Destructive tools stay hidden unless deletes are possible: a `BOOKSTACK_MCP_SCOPE` entry
+  allows `delete`, or, without a scope, `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 - While `BOOKSTACK_MCP_SCOPE` limits the server to some shelves and books, tools that
   read the whole instance or create books are hidden, and so is every write tool when no
   entry allows writing.
@@ -28,6 +29,7 @@ prompts are in the `core` toolset; a prompt names only the tools the configurati
 | [`create_book`](#create_book) | `structure` | write |  |
 | [`create_chapter`](#create_chapter) | `structure` | write |  |
 | [`create_page`](#create_page) | `core` | write |  |
+| [`delete_item`](#delete_item) | `structure` | destructive |  |
 | [`edit_page`](#edit_page) | `core` | write |  |
 | [`export`](#export) | `files` | read-only |  |
 | [`list_attachments`](#list_attachments) | `files` | read-only |  |
@@ -211,6 +213,29 @@ gallery images by BookStack itself. Returns the new page's id, link and updated_
 | `tags[].value` | string | no | `""` | Tag value, at most 191 characters (not counting whitespace or invisible characters at either end); empty for a name-only tag. |
 | `priority` | integer (≥ 0) or null | no | `null` | Sort position within the book or chapter. |
 | `changelog` | string (1-180 chars) or null | no | `null` | Revision note (BookStack 26.09+). Defaults to 'Created via bookstack-mcp'. |
+
+## `delete_item`
+
+- Toolset: `structure`
+- Kind: destructive
+
+Delete a page, chapter, book or shelf: BookStack moves it to its recycle bin.
+
+By default this is a dry run, which deletes nothing and reports what goes: a page's name
+and book; a chapter's pages; a book's chapters and pages (counts and the first 50 names);
+for a shelf, its books, which stay, as only the shelf goes. The item is deleted only by a
+call with both dry_run=false AND confirm=true (booleans); any other combination deletes
+nothing. No earlier dry run is required, so run one first, show the user what goes and let
+them decide. Deleting a book or chapter deletes everything in it, also items the API user
+cannot see. Someone allowed to manage settings and permissions can restore a deleted item
+from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
+
+| Input | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `kind` | one of `"page"`, `"chapter"`, `"book"`, `"shelf"` | yes |  | What to delete: page, chapter, book or shelf. |
+| `id` | integer (≥ 1) | yes |  | The page's, chapter's, book's or shelf's id. |
+| `dry_run` | boolean | no | `true` | true (the default): delete nothing and report what a delete removes. Deleting needs false here and confirm=true in the same call. |
+| `confirm` | boolean | no | `false` | true, together with dry_run=false in the same call, deletes the item. |
 
 ## `edit_page`
 

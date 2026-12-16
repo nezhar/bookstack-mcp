@@ -20,6 +20,7 @@ from bookstack_mcp.config import ConfigError, ScopeEntry, Settings, parse_scope
 from bookstack_mcp.scope import SHELF_REFRESH_S, SHELF_RETRY_S, Scope, ScopeError
 
 BASE_URL = "https://docs.example.com"
+MODEL_NOT_FOUND = "The requested resource could not be found."
 
 # -- parsing ---------------------------------------------------------------------------
 
@@ -29,23 +30,27 @@ def entry(kind: str, item_id: int, mode: str) -> ScopeEntry:
 
 
 def test_parse_scope_reads_shelves_and_books() -> None:
-    assert parse_scope("shelf:3=read,book:12=write") == (
+    assert parse_scope("shelf:3=read,book:12=write,shelf:4=delete,book:13=delete") == (
         entry("shelf", 3, "read"),
         entry("book", 12, "write"),
+        entry("shelf", 4, "delete"),
+        entry("book", 13, "delete"),
     )
 
 
 def test_parse_scope_ignores_case_spaces_and_empty_items() -> None:
-    assert parse_scope(" Shelf : 3 = READ , ,book:012=Write, ") == (
+    assert parse_scope(" Shelf : 3 = READ , ,book:012=Write, BOOK:4 = Delete") == (
         entry("shelf", 3, "read"),
         entry("book", 12, "write"),
+        entry("book", 4, "delete"),
     )
 
 
 def test_entries_print_as_ids_and_modes() -> None:
-    assert [str(e) for e in parse_scope("shelf:3=read,book:12=write")] == [
+    assert [str(e) for e in parse_scope("shelf:3=read,book:12=write,shelf:5=delete")] == [
         "shelf:3=read",
         "book:12=write",
+        "shelf:5=delete",
     ]
 
 
@@ -53,7 +58,7 @@ def test_entries_print_as_ids_and_modes() -> None:
     ("raw", "message"),
     [
         (" , ", "must list at least one entry"),
-        ("shelf3=read", "entry 1 is not of the form shelf:<id>=read|write"),
+        ("shelf3=read", "entry 1 is not of the form shelf:<id>=read|write|delete"),
         ("book:12", "entry 1 is not of the form"),
         ("book:-1=read", "entry 1 is not of the form"),
         ("book:1.5=read", "entry 1 is not of the form"),
@@ -62,7 +67,8 @@ def test_entries_print_as_ids_and_modes() -> None:
         ("book:0=read", "entry 1 needs an id that is a whole number from 1 up"),
         ("book:" + "9" * 19 + "=read", "entry 1 needs an id"),
         ("book:" + "0" * 5000 + "=read", "entry 1 needs an id"),
-        ("book:12=admin", "entry 1 must end in =read or =write"),
+        ("book:12=admin", "entry 1 must end in =read, =write or =delete"),
+        ("book:12=deletes", "entry 1 must end in =read, =write or =delete"),
         ("book:12=read,shelf:12=read,book:12=write", "entries 1 and 3 name the same book"),
     ],
 )
@@ -75,8 +81,8 @@ def test_parse_scope_lists_every_problem() -> None:
     with pytest.raises(ValueError) as info:
         parse_scope("book:1=read,nope,book:2=maybe")
     assert str(info.value) == (
-        "entry 2 is not of the form shelf:<id>=read|write or book:<id>=read|write; "
-        "entry 3 must end in =read or =write"
+        "entry 2 is not of the form shelf:<id>=read|write|delete or book:<id>=read|write|delete; "
+        "entry 3 must end in =read, =write or =delete"
     )
 
 
@@ -109,15 +115,15 @@ def test_invalid_setting_stops_startup_without_its_value(monkeypatch: pytest.Mon
         Settings.load()
     message = str(info.value)
     assert message == (
-        "invalid configuration: BOOKSTACK_MCP_SCOPE: entry 2 must end in =read or =write"
+        "invalid configuration: BOOKSTACK_MCP_SCOPE: entry 2 must end in =read, =write or =delete"
     )
     assert "4243" not in message and "everything" not in message
 
 
 BLANK_REFUSED = (
     "invalid configuration: BOOKSTACK_MCP_SCOPE: must list at least one entry of the form "
-    "shelf:<id>=read|write or book:<id>=read|write; for no limit (everything the API token's "
-    "user can reach), unset the variable instead of leaving it empty"
+    "shelf:<id>=read|write|delete or book:<id>=read|write|delete; for no limit (everything the "
+    "API token's user can reach), unset the variable instead of leaving it empty"
 )
 
 
@@ -238,6 +244,7 @@ async def test_no_scope_allows_everything_without_requests(make_scope: Any) -> N
     scope = make_scope(None, shelves)
     assert not scope.active
     assert scope.grants_write
+    assert not scope.grants_delete
     assert await scope.mode(5) == "write"
     await scope.require(5, write=True)
     await scope.require(None, write=True, via="page")
@@ -246,14 +253,43 @@ async def test_no_scope_allows_everything_without_requests(make_scope: Any) -> N
     assert shelves.requests == []
 
 
+async def test_no_scope_deletes_only_with_allow_delete(make_scope: Any) -> None:
+    off = make_scope(None)
+    assert not await off.can_delete(5)
+    for check in (
+        off.require(5, delete=True),
+        off.require(5, delete=True, via="book"),
+        off.require(None, delete=True, via="page"),
+    ):
+        with pytest.raises(ScopeError, match=r"^Deletes are off on this server: without"):
+            await check
+    with pytest.raises(ScopeError, match=r"^Deletes are off on this server"):
+        off.require_shelf(9, delete=True)
+
+    on = make_scope(None, allow_delete=True)
+    assert on.grants_delete
+    assert await on.mode(5) == "delete"
+    assert await on.can_write(5) and await on.can_delete(5)
+    await on.require(5, delete=True, via="book")
+    on.require_shelf(9, delete=True)
+
+    read_only = make_scope(None, allow_delete=True, read_only=True)
+    assert not read_only.grants_delete
+    with pytest.raises(ScopeError, match=r"^Deletes are off on this server"):
+        await read_only.require(5, delete=True)
+    with pytest.raises(ScopeError, match=r"^Deletes are off on this server"):
+        read_only.require_shelf(9, delete=True)
+
+
 async def test_book_entries(make_scope: Any) -> None:
-    scope = make_scope("book:1=read,book:2=write")
+    scope = make_scope("book:1=read,book:2=write,book:4=delete")
     assert scope.active
-    assert [await scope.mode(b) for b in (1, 2, 3)] == ["read", "write", None]
+    assert [await scope.mode(b) for b in (1, 2, 3, 4)] == ["read", "write", None, "delete"]
     assert await scope.can_read(1) and not await scope.can_write(1)
-    assert await scope.can_write(2)
+    assert await scope.can_write(2) and not await scope.can_delete(2)
     assert not await scope.can_read(3)
-    assert await scope.readable_books() == {1, 2}
+    assert await scope.can_read(4) and await scope.can_write(4) and await scope.can_delete(4)
+    assert await scope.readable_books() == {1, 2, 4}
 
 
 async def test_odd_book_ids_are_outside(make_scope: Any) -> None:
@@ -281,18 +317,45 @@ async def test_write_wins_between_shelves(make_scope: Any) -> None:
     assert await scope.mode(2) == "write"
 
 
+async def test_delete_wins_between_shelves(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1, 2, 3], s8=[2, 3, 4], s9=[3])
+    scope = make_scope("shelf:7=read,shelf:8=delete,shelf:9=write", shelves)
+    assert [await scope.mode(b) for b in (1, 2, 3, 4, 5)] == [
+        "read",
+        "delete",
+        "delete",
+        "delete",
+        None,
+    ]
+
+
+async def test_book_entry_decides_over_a_delete_shelf(make_scope: Any) -> None:
+    scope = make_scope("shelf:7=delete,book:1=write,book:2=read", Shelves(s7=[1, 2, 3]))
+    assert [await scope.mode(b) for b in (1, 2, 3)] == ["write", "read", "delete"]
+
+
 async def test_read_only_turns_every_entry_into_read(make_scope: Any) -> None:
-    scope = make_scope("shelf:7=write,book:2=write", Shelves(s7=[1]), read_only=True)
-    assert scope.describe() == ["shelf:7=read", "book:2=read"]
+    raw = "shelf:7=write,book:2=write,book:3=delete,shelf:8=delete"
+    scope = make_scope(raw, Shelves(s7=[1], s8=[4]), read_only=True, allow_delete=True)
+    assert scope.describe() == ["shelf:7=read", "book:2=read", "book:3=read", "shelf:8=read"]
     assert not scope.grants_write
-    assert await scope.mode(1) == "read"
-    assert await scope.mode(2) == "read"
+    assert not scope.grants_delete
+    assert [await scope.mode(b) for b in (1, 2, 3, 4)] == ["read"] * 4
 
 
 async def test_grants_write(make_scope: Any) -> None:
     assert not make_scope("shelf:7=read,book:1=read").grants_write
     assert make_scope("shelf:7=read,book:1=write").grants_write
     assert make_scope("shelf:7=write").grants_write
+    assert make_scope("shelf:7=read,book:1=delete").grants_write
+
+
+async def test_grants_delete(make_scope: Any) -> None:
+    assert not make_scope("shelf:7=write,book:1=write").grants_delete
+    assert make_scope("shelf:7=read,book:1=delete").grants_delete
+    assert make_scope("shelf:7=delete").grants_delete
+    # With a scope, BOOKSTACK_MCP_ALLOW_DELETE does not widen it.
+    assert not make_scope("book:1=write", allow_delete=True).grants_delete
 
 
 async def test_shelves_are_read_again_after_the_interval(make_scope: Any) -> None:
@@ -381,6 +444,120 @@ async def test_require_write_on_a_book_named_outside_the_scope(make_scope: Any) 
         await scope.require(9, write=True)
 
 
+async def test_require_delete(make_scope: Any) -> None:
+    scope = make_scope("book:1=read,book:2=write,book:3=delete", allow_delete=True)
+    await scope.require(3, delete=True)
+    await scope.require(3, delete=True, via="page")
+    for book_id, mode in ((1, "read"), (2, "write")):
+        for via in (None, "page", "chapter", "book"):
+            with pytest.raises(ScopeError) as info:
+                await scope.require(book_id, delete=True, via=via)
+            assert str(info.value).startswith(
+                f"Book {book_id} allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants "
+                f"{mode}, not delete. Nothing was deleted; ask the server's operator for an entry "
+                f"such as book:{book_id}=delete"
+            )
+    with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's scope .* delete"):
+        await scope.require(9, delete=True)
+    for via, message in (("page", "Page not found."), ("book", MODEL_NOT_FOUND)):
+        with pytest.raises(BookStackNotFound) as found:
+            await scope.require(9, delete=True, via=via)
+        assert found.value.message == message
+
+
+async def test_require_join_keeps_a_book_from_getting_a_wider_mode(make_scope: Any) -> None:
+    shelves = Shelves(s6=[1], s7=[2], s8=[3])
+    scope = make_scope("shelf:6=write,shelf:7=delete,shelf:8=read,book:4=write", shelves)
+    await scope.require_join(2, 6)  # delete stays delete on a write shelf
+    await scope.require_join(4, 7)  # a book entry decides whatever the shelf
+    with pytest.raises(ScopeError) as info:
+        await scope.require_join(1, 7)
+    assert str(info.value).startswith(
+        "Book 1 cannot join shelf 7: on it, BOOKSTACK_MCP_SCOPE would allow delete in the book, "
+        "where it allows only write now. Nothing was written"
+    )
+    assert "book:1=delete" in str(info.value)
+    with pytest.raises(ScopeError, match=r"^Book 3 is read-only"):
+        await scope.require_join(3, 6)
+    with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's scope"):
+        await scope.require_join(9, 6)
+    unscoped = make_scope(None, allow_delete=True)
+    await unscoped.require_join(1, 7)
+
+
+async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: Any) -> None:
+    scope = make_scope("book:1=write,book:2=delete,book:3=delete,book:4=read")
+    await scope.require_move("page", 10, 2, 3)
+    await scope.require_move("page", 10, 2, 1)
+    await scope.require_move("chapter", 11, 1, 1)
+    with pytest.raises(ScopeError) as info:
+        await scope.require_move("chapter", 11, 1, 2)
+    assert str(info.value).startswith(
+        "Chapter 11 cannot move from book 1 to book 2: BOOKSTACK_MCP_SCOPE allows deletes in "
+        "book 2 but not in book 1. Nothing was written; copy the content into the new book"
+    )
+    with pytest.raises(ScopeError, match=r"^Book 4 is read-only for this server"):
+        await scope.require_move("page", 10, 4, 1)
+    unscoped = make_scope(None, allow_delete=True)
+    await unscoped.require_move("page", 10, 1, 2)
+
+
+async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
+    make_scope: Any,
+) -> None:
+    shelves = Shelves(s6=[1, 2], s7=[1], s8=[2], s9=[1])
+    clock = Clock()
+    raw = "shelf:6=delete,shelf:7=delete,shelf:8=delete,shelf:9=write,book:3=delete"
+    scope = make_scope(raw, shelves, clock=clock)
+    # Due lists are read once, all of them, not once more for the delete.
+    await scope.require(1, delete=True, fresh=True)
+    assert sorted(shelves.requests) == [f"/api/shelves/{s}" for s in (6, 7, 8, 9)]
+    shelves.requests.clear()
+    await scope.require(1, delete=True)  # a dry run reads nothing
+    await scope.require(3, delete=True, fresh=True)  # nor a book entry's delete
+    assert shelves.requests == []
+    await scope.require(1, delete=True, fresh=True)
+    assert shelves.requests == ["/api/shelves/6", "/api/shelves/7"]
+
+    # A list that cannot be read covers no books: book 2 had shelf 6 and 8, now only 8.
+    shelves.requests.clear()
+    shelves.shelves[6] = 500
+    shelves.shelves[8] = [5]
+    with pytest.raises(BookStackNotFound):
+        await scope.require(2, delete=True, fresh=True, via="book")
+    assert shelves.requests == ["/api/shelves/6", "/api/shelves/8"]
+    assert await scope.mode(1) == "delete"  # still on shelf 7, which was not read again
+    clock.now += SHELF_RETRY_S
+    assert await scope.mode(1) == "delete"
+    assert len(shelves.requests) == 6  # retried soon: all four shelves
+
+
+async def test_require_move_reads_the_shelves_again(make_scope: Any) -> None:
+    shelves = Shelves(s6=[2, 3], s7=[4])
+    scope = make_scope("shelf:6=write,shelf:7=delete,book:1=write", shelves)
+    await scope.require_move("page", 10, 2, 3)
+    assert sorted(shelves.requests) == ["/api/shelves/6", "/api/shelves/7"]
+    await scope.require_move("page", 10, 2, 2)  # no move between books: nothing to read
+    assert len(shelves.requests) == 2
+
+    shelves.shelves[7] = [4, 3]  # book 3 joins the delete shelf
+    with pytest.raises(ScopeError, match=r"^Page 10 cannot move from book 2 to book 3: "):
+        await scope.require_move("page", 10, 2, 3)
+    assert len(shelves.requests) == 4
+
+    shelves.shelves[6] = [3]  # book 2 leaves the scope: its page looks missing
+    with pytest.raises(BookStackNotFound) as found:
+        await scope.require_move("page", 10, 2, 1)
+    assert found.value.message == "Page not found."
+
+    shelves.shelves[6], shelves.shelves[7] = [2], [4]  # book 3 leaves the scope
+    with pytest.raises(BookStackNotFound) as found:
+        await scope.require_move("page", 10, 2, 3, to_via="chapter")
+    assert found.value.message == MODEL_NOT_FOUND
+    with pytest.raises(ScopeError, match=r"^Book 3 is not in this server's scope"):
+        await scope.require_move("chapter", 11, 2, 3)
+
+
 async def test_require_write_on_a_read_book(make_scope: Any) -> None:
     scope = make_scope("book:1=read,book:2=write")
     await scope.require(1)
@@ -407,6 +584,35 @@ async def test_require_shelf_write(make_scope: Any) -> None:
     read_only = make_scope("shelf:8=write", read_only=True)
     with pytest.raises(ScopeError, match=r"^Shelf 8 is read-only"):
         read_only.require_shelf(8, write=True)
+
+
+async def test_require_shelf_delete(make_scope: Any) -> None:
+    scope = make_scope("shelf:6=delete,shelf:7=read,shelf:8=write", allow_delete=True)
+    scope.require_shelf(6, delete=True)
+    scope.require_shelf(6, write=True)
+    for shelf_id, mode in ((7, "read"), (8, "write")):
+        with pytest.raises(ScopeError) as info:
+            scope.require_shelf(shelf_id, delete=True)
+        assert str(info.value).startswith(
+            f"Shelf {shelf_id} allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants "
+            f"{mode}, not delete. Nothing was deleted"
+        )
+    with pytest.raises(ScopeError, match=r"^Shelf 9 is not in this server's scope .* delete"):
+        scope.require_shelf(9, delete=True)
+
+
+async def test_shelf_deleted_covers_no_books_until_the_next_refresh(make_scope: Any) -> None:
+    shelves = Shelves(s7=[1, 2], s8=[2])
+    clock = Clock()
+    scope = make_scope("shelf:7=delete,shelf:8=read", shelves, clock=clock)
+    assert [await scope.mode(b) for b in (1, 2)] == ["delete", "delete"]
+    await scope.shelf_deleted(7)
+    await scope.shelf_deleted(9)  # not a scope entry
+    assert [await scope.mode(b) for b in (1, 2)] == [None, "read"]
+    assert sorted(shelves.requests) == ["/api/shelves/7", "/api/shelves/8"]
+
+    clock.now += SHELF_REFRESH_S  # the shelf was restored from the recycle bin
+    assert await scope.mode(1) == "delete"
 
 
 async def test_refresh_shelf_takes_the_books_read_after_a_change(make_scope: Any) -> None:
@@ -478,6 +684,10 @@ async def test_page_and_chapter_are_read_and_checked() -> None:
         scope = Scope(parse_scope("book:1=read,book:2=write"), client)
         assert (await scope.page(10))["name"] == "Read"
         assert (await scope.page(20, write=True))["name"] == "Write"
+        with pytest.raises(ScopeError, match=r"^Book 2 allows no deletes"):
+            await scope.page(20, delete=True)
+        with pytest.raises(ScopeError, match=r"^Book 1 allows no deletes"):
+            await scope.chapter(11, delete=True)
         assert (await scope.chapter(11))["name"] == "Read"
         with pytest.raises(ScopeError, match=r"^Book 1 is read-only"):
             await scope.page(10, write=True)
