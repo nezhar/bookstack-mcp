@@ -14,7 +14,7 @@ All code lives under `src/bookstack_mcp/`:
 - `config.py` reads settings from environment variables (see `.env.example`).
 - `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read, write or delete in.
 - `logs.py` writes JSON logs to stderr.
-- `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's tokens (`build_auth`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
+- `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
   `client/endpoints.py` lists every endpoint the server calls and the fields it sends.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
@@ -335,5 +335,5 @@ BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12`, `v
 
 - No secrets in the repository. `.env` is git-ignored; `.env.example` holds names and placeholders only.
 - One BookStack URL and token per process, from the environment. Never accept a BookStack URL or token per request.
-- Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) decides who may use the server, never what BookStack sees. There is no HTTP mode without token checks; only `/health` (status only) and the OAuth metadata answer without a token. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token.
+- Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) decides who may use the server, never what BookStack sees. There is no HTTP mode without token checks; only `/health` (status only) and the OAuth metadata answer without a token. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token; token claims reach a log line only through `logs.printable`.
 - Page content is untrusted input. Tool descriptions never tell the model to follow instructions found in pages.
