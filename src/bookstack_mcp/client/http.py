@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.cookiejar import Cookie, CookieJar, CookiePolicy
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -184,6 +185,29 @@ def _ssl_verify(verify: bool | str | PathLike[str] | ssl.SSLContext) -> bool | s
     return ssl.create_default_context(cafile=str(verify))
 
 
+class _NoCookies(CookiePolicy):
+    """Accept and send no cookie. The API needs only the token, and a session cookie would
+    change who BookStack serves: with one, it answers every API call as the session's user. An
+    unknown `/api/...` path reaches BookStack's web routes, whose answer starts a session for a
+    guest, so one such request would turn every later call into a guest's."""
+
+    netscape = True
+    rfc2965 = False
+    hide_cookie2 = True
+
+    def set_ok(self, cookie: Cookie, request: Any) -> bool:
+        return False
+
+    def return_ok(self, cookie: Cookie, request: Any) -> bool:
+        return False
+
+    def domain_return_ok(self, domain: str, request: Any) -> bool:
+        return False
+
+    def path_return_ok(self, path: str, request: Any) -> bool:
+        return False
+
+
 def _api_path(path: str) -> str:
     return "/api/" + path.lstrip("/")
 
@@ -228,6 +252,7 @@ class BookStackClient:
             verify=_ssl_verify(verify),
             follow_redirects=False,
             transport=transport,
+            cookies=CookieJar(policy=_NoCookies()),
         )
         self._timeout = timeout
         self._retry = retry or RetryPolicy()
