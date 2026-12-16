@@ -53,13 +53,13 @@ LATE_SYSTEM_DEADLINE_S = 60.0
 read it in time, through an outage too (a BookStack still starting, say). It works with the
 assumed version meanwhile; the handshake does not wait."""
 _NO_RETRY = RetryPolicy(max_attempts=1)
+"""The startup probe retries on its own schedule, not the client's."""
 
 ALLOW_DELETE_IGNORED = (
     "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
     "are allowed only where a scope entry is delete, such as book:12=delete"
 )
 """The warning, at startup and in `check`, when both settings are given."""
-"""The startup probe retries on its own schedule, not the client's."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
 
 
