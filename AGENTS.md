@@ -279,7 +279,8 @@ model to httpx2 yourself.
 - The filename's stem is cut to 100 characters, but that does not bound the name BookStack
   stores: `ImageStorage::cleanImageFileName` runs it through `Str::slug`, which transliterates
   Cyrillic, CJK and other scripts into longer Latin text. A tool that uploads the file checks
-  the length BookStack will store, or shortens the name itself.
+  the length BookStack will store, or shortens the name itself, as `upload_image` does
+  (`tools.images.upload_filename`).
 - Never loosen a rule for one tool. Another kind of file needs its own magic-byte check in
   `fetch/`, behind the same address checks.
 - Tests pass a fake `resolver` and `transport_factory` and never reach the network
@@ -319,6 +320,7 @@ model to httpx2 yourself.
 - A page's permanent link is `{base_url}/link/{page_id}`.
 - Comments (`/api/comments`, 25.11+) have a page-wide `id` and a `local_id` numbering them on their page; `reply_to` and `parent_id` take the parent's `local_id`, and an unknown `reply_to` silently starts a new thread. `GET /api/pages/{id}` lists the page's comments as `active` and `archived` trees. Only top-level comments can be archived. `content_ref` is stored only when it matches `^bkmrk-(.*?):\d+:(\d*-\d*)?$`; `content/anchor.py` describes the format.
 - Images may be JPEG, PNG, GIF, WebP or AVIF (and APNG from 26.12), up to `FILE_UPLOAD_SIZE_LIMIT` MB (default 50).
+- The image gallery (`/api/image-gallery`) lists and reads only `gallery` and `drawio` images whose page (`uploaded_to`) the API user can see (`Image::scopeVisible`); an image of no page has `uploaded_to` 0 and looks missing. An image's stored file name is `Str::slug` of the uploaded file's name, and its `url` column holds 191 characters (`Schema::defaultStringLength`; older installs may have 255), cut without an error since BookStack's MySQL connection is not strict. A replacement file must have the stored file's extension (`ImageRepo::updateImageFile`).
 
 ## Testing rules
 

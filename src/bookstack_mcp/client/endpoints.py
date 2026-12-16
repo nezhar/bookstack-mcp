@@ -159,6 +159,10 @@ COMMENTS_CREATE = _add(
 COMMENTS_UPDATE = _add("PUT", "api/comments/{id}", ("archived",), needs="comments_api")
 
 IMAGE_GALLERY_LIST = _add("GET", "api/image-gallery", listing=True)
+IMAGE_GALLERY_CREATE = _add("POST", "api/image-gallery", ("type", "uploaded_to", "image", "name"))
+IMAGE_GALLERY_READ = _add("GET", "api/image-gallery/{id}")
+IMAGE_GALLERY_DATA = _add("GET", "api/image-gallery/{id}/data", needs="image_data")
+IMAGE_GALLERY_UPDATE = _add("PUT", "api/image-gallery/{id}", ("name", "image"))
 
 REVISIONS_LIST = _add("GET", "api/revisions", needs="revisions_api", listing=True)
 REVISIONS_READ = _add("GET", "api/revisions/{id}", needs="revisions_api")
