@@ -12,11 +12,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 import httpx2
 import pytest
+from fastmcp import Client
 from fastmcp.utilities.http import find_available_port
 from fastmcp.utilities.tests import ASGIServer, asgi_server
 from joserfc import jwt
@@ -33,10 +34,18 @@ from bookstack_mcp.http_transport import (
     run_http,
 )
 from bookstack_mcp.server import build_server
+from bookstack_mcp.tools.delete_item import delete_item
 from bookstack_mcp.tools.list_tags import list_tags
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import BASE_URL, FakeBookStack, RegistryCheck, make_settings, system_info
+from .conftest import (
+    BASE_URL,
+    FakeBookStack,
+    MakeServer,
+    RegistryCheck,
+    make_settings,
+    system_info,
+)
 
 PUBLIC_URL = "https://mcp.example.com"
 ISSUER = "https://keycloak.example.com/realms/team"
@@ -157,16 +166,16 @@ def serve_http(
     health_client: BookStackClient,
     jwks_client: httpx2.AsyncClient,
 ) -> ServeHttp:
-    """`async with serve_http(**settings) as server:` the HTTP app with `list_tags` and
-    `update_page`, as `bookstack-mcp` builds it for those settings."""
+    """`async with serve_http(**settings) as server:` the HTTP app with `tools` (`list_tags`
+    and `update_page` by default), as `bookstack-mcp` builds it for those settings."""
 
-    def factory(**overrides: Any) -> Any:
+    def factory(*, tools: Sequence[Any] = (list_tags, update_page), **overrides: Any) -> Any:
         settings = http_settings(**overrides)
         mcp = build_server(
             settings,
             bookstack_client,
             system_info(),
-            tools=[list_tags, update_page],
+            tools=tools,
             auth=build_auth(settings, jwks_client=jwks_client),
         )
         add_health_route(mcp, Health(health_client))
@@ -463,6 +472,71 @@ async def test_read_only_and_scope_apply_over_http(
 
     assert read_only == {"list_tags"}
     assert in_scope == {"update_page"}
+
+
+@pytest.mark.parametrize(
+    ("settings", "deletes"),
+    [
+        pytest.param({}, False, id="default"),
+        pytest.param({"allow_delete": True}, True, id="allow-delete"),
+        pytest.param({"allow_delete": True, "read_only": True}, False, id="read-only"),
+        pytest.param({"allow_delete": True, "scope": "book:3=write"}, False, id="write-scope"),
+        pytest.param({"scope": "book:3=delete"}, True, id="delete-scope"),
+    ],
+)
+async def test_delete_item_is_listed_over_http_exactly_as_over_stdio(
+    serve_http: ServeHttp,
+    make_server: MakeServer,
+    make_token: MakeToken,
+    settings: dict[str, Any],
+    deletes: bool,
+) -> None:
+    """`BOOKSTACK_MCP_ALLOW_DELETE`, read-only mode and `delete` scope entries decide over HTTP
+    as they do over stdio, where the same server runs without a transport of its own."""
+    tools = (update_page, delete_item)
+    toolsets = "core,structure"
+    async with Client(make_server(tools=tools, toolsets=toolsets, **settings)) as local:
+        over_stdio = {tool.name for tool in await local.list_tools()}
+    async with (
+        serve_http(tools=tools, toolsets=toolsets, **settings) as server,
+        server.client(auth=make_token()) as mcp,
+    ):
+        over_http = {tool.name for tool in await mcp.list_tools()}
+
+    assert over_http == over_stdio
+    assert ("delete_item" in over_http) is deletes
+
+
+async def test_delete_over_http_needs_dry_run_false_and_confirm_in_one_call(
+    serve_http: ServeHttp,
+    make_token: MakeToken,
+    fake_bookstack: FakeBookStack,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    """Stateless requests carry nothing from one call to the next: a dry run deletes nothing,
+    and a delete names who asked for it."""
+    book = {"id": 3, "name": "Book 3", "slug": "book-3", "contents": []}
+    fake_bookstack.add("GET", "/api/books", {"data": [book], "total": 1})
+    fake_bookstack.add("GET", "/api/books/3", book)
+    fake_bookstack.add("DELETE", "/api/books/3", None, status=204)
+    settings = {"toolsets": "structure", "scope": "book:3=delete"}
+
+    async with (
+        serve_http(tools=[delete_item], **settings) as server,
+        server.client(auth=make_token(sub="deleter")) as mcp,
+    ):
+        dry_run = await mcp.call_tool("delete_item", {"kind": "book", "id": 3})
+        deleted = await mcp.call_tool(
+            "delete_item", {"kind": "book", "id": 3, "dry_run": False, "confirm": True}
+        )
+
+    assert dry_run.structured_content is not None
+    assert dry_run.structured_content["deleted"] is False
+    assert deleted.structured_content is not None
+    assert deleted.structured_content["deleted"] is True
+    assert [r.url.path for r in fake_bookstack.requests if r.method == "DELETE"] == ["/api/books/3"]
+    calls = [line for line in json_logs() if line["msg"] == "tool call"]
+    assert [(line["tool"], line["sub"]) for line in calls] == [("delete_item", "deleter")] * 2
 
 
 # -- Host and Origin -------------------------------------------------------------------
