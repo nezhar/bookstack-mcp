@@ -1058,16 +1058,255 @@ def test_chained_html_edits_of_a_paragraph_libxml2_closes_early_verify(block: st
 
 def test_html_edit_of_an_id_on_a_page_libxml2_builds_otherwise_is_not_checked_by_ids() -> None:
     before = '<p id="bkmrk-a">Some words</p><p id="bkmrk-b">More</p>'
-    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", "Some <ul><li>one</li></ul>words")]
+    lists = "Some <ul><ol><li>one</li></ol></ul>words"
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some words", lists)]
     after = apply_edits(before, edits).text
-    # Where libxml2 closes the paragraph, the elements and the ids BookStack gives them are
-    # not those written.
+    # libxml2 2.9 closes the first list where the second starts, later versions do not: the
+    # elements and the ids BookStack gives them are not known.
     assert checks_for_edits(before, after, edits, "html").ids_given is None
+
+
+def test_html_edit_of_an_id_beside_an_empty_list_item_is_checked_by_ids() -> None:
+    # libxml2 stores an empty list item without its end tag: the next one closes it.
+    before = '<ul id="bkmrk-ab"><li>a</li><li><li>b</li></ul><p id="bkmrk-a">Some words</p>'
+    edits = [Edit('bkmrk-a"', 'bkmrk-z"'), Edit("Some", "Any")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    assert not verify(after.replace("bkmrk-z", "bkmrk-a"), "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("before", "stored"),
+    [
+        (
+            '<h2 id="bkmrk-intro">Intro</h2><ul id="bkmrk-item"><li>item</li></ul>'
+            '<p id="bkmrk-end">end</p>',
+            '<h2 id="bkmrk-intro{}&lt;/h2&gt;&lt;ul id=" bkmrk-item></h2>'
+            '<li id="bkmrk-item">item</li><p id="bkmrk-end">end</p>',
+        ),
+        (
+            '<h2 id="bkmrk-intro">Intro</h2><ul id="bkmrk-itemtwo"><li>item</li><li>two</li></ul>'
+            '<p id="bkmrk-end">end</p>',
+            '<h2 id="bkmrk-intro{}&lt;/h2&gt;&lt;ul id=" bkmrk-itemtwo></h2>'
+            '<li id="bkmrk-item">item</li><li id="bkmrk-two">two</li><p id="bkmrk-end">end</p>',
+        ),
+        (
+            '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-item">item</p><p id="bkmrk-end">end</p>',
+            '<h2 id="bkmrk-intro{}&lt;/h2&gt;&lt;p id=" bkmrk-item>item</h2>'
+            '<p id="bkmrk-end">end</p>',
+        ),
+    ],
+)
+@pytest.mark.parametrize("new", ["", "end"])
+def test_chained_html_edits_in_an_id_that_runs_over_tags_are_checked(
+    before: str, stored: str, new: str
+) -> None:
+    # The first edit leaves the heading's id open, to the next quote: the id holds the next
+    # tags, and libxml2 closes the heading where the list item or paragraph starts.
+    edits = [Edit('ro">Intro', "ro-xx"), Edit("-xx", new)]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(stored.format(new), "html", checks).verified
+    # The second edit was not stored: the id is all that shows it.
+    assert not verify(stored.format("-xx"), "html", checks).verified
+
+
+def test_chained_html_edits_in_an_id_are_checked() -> None:
+    before = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-x">x</p>'
+    edits = [Edit('intro"', 'intro-xx-yy"'), Edit("-xx", "")]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+def test_chained_html_edit_lost_that_cuts_an_id_an_edit_left_open_is_unverified() -> None:
+    before = (
+        '<h2 id="bkmrk-intro">Intro</h2><ul id="bkmrk-item"><li>item</li></ul>'
+        '<p id="bkmrk-end">end</p>'
+    )
+    # The first edit leaves the heading's id open, to the next quote; the second cuts its
+    # "bkmrk" short, and BookStack gives the heading a new id.
+    edits = [Edit('ro">Intro</', "ro-<em>"), Edit("mrk-intro-<em>", "")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    rest = '</h2><li id="bkmrk-item">item</li><p id="bkmrk-end">end</p>'
+    assert verify(f'<h2 id="bkmrk-" bkmrk-item>{rest}', "html", checks).verified
+    # The second edit was not stored: the id the first left is all that shows it.
+    lost = '<h2 id="bkmrk-intro-&lt;em&gt;h2&gt;&lt;ul id=" bkmrk-item>'
+    assert not verify(lost + rest, "html", checks).verified
+
+
+def test_chained_html_edit_lost_that_cuts_a_start_tag_away_is_unverified() -> None:
+    before = (
+        '<h2 id="bkmrk-beta">beta</h2><ul id="bkmrk-setup"><li>Setup</li></ul>'
+        '<p id="bkmrk-end">end</p>'
+    )
+    # The second edit cuts the list's start tag into the heading's end tag: the list item
+    # is stored without its list, with the id the list had.
+    edits = [Edit("end</p>", "fin</p>"), Edit('2><ul id="', "a")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    end = '<p id="bkmrk-end">fin</p>'
+    assert verify(
+        f'<h2 id="bkmrk-beta">beta</h2><li id="bkmrk-setup">Setup</li>{end}', "html", checks
+    ).verified
+    # The second edit was not stored: the list is all that shows it.
+    lost = f'<h2 id="bkmrk-beta">beta</h2><ul id="bkmrk-setup"><li>Setup</li></ul>{end}'
+    assert not verify(lost, "html", checks).verified
+
+
+# libxml2 up to 2.13 drops what follows a slash in a tag, up to the next space; 2.14 keeps it.
+@pytest.mark.parametrize("kept", ["", ' lass="x"'])
+def test_chained_html_edit_that_takes_a_start_tag_beside_one_libxml2_may_read_otherwise_verifies(
+    kept: str,
+) -> None:
+    before = '<p id="bkmrk-a" class="x">A</p><p id="bkmrk-b">B</p>'
+    edits = [
+        Edit("class", "/class"),
+        Edit("/c", "/"),
+        Edit('<p id="bkmrk-b">B</p>', "<div>B</div>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The page holds no `<p>` as written, but may hold one as stored.
+    assert verify(f'<p id="bkmrk-a"{kept}>A</p><div id="bkmrk-b">B</div>', "html", checks).verified
+
+
+# libxml2 up to 2.13 drops an id after a slash, and BookStack gives the paragraph one; 2.14
+# keeps it.
+@pytest.mark.parametrize("given", ["bkmrk-new", "bkmrk-n1"])
+@pytest.mark.parametrize("slash", ["/", " /"])
+def test_chained_html_edits_that_write_an_id_after_a_slash_verify(slash: str, given: str) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [
+        Edit("Intro</p>", f'Intro</p><p{slash}id="bkmrk-n1">New</p>'),
+        Edit("Other", "Changed"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = f'<p id="bkmrk-intro">Intro</p><p id="{given}">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
+# libxml2 up to 2.13 parts attributes only at a space, a tab or a line break: after any other
+# space it drops the id, and BookStack gives the paragraph one. 2.14 parts them at a form
+# feed too.
+@pytest.mark.parametrize(
+    ("space", "kept", "given"),
+    [
+        ("\xa0", "", "bkmrk-new"),
+        ("\f", "", "bkmrk-new"),
+        ("\f", "", "bkmrk-n1"),
+        ("\v", "", "bkmrk-new"),
+        ("\u3000", "", "bkmrk-new"),
+        (' class="c"\u2003', ' class="c"', "bkmrk-new"),
+    ],
+)
+def test_chained_html_edits_that_write_an_id_after_another_space_verify(
+    space: str, kept: str, given: str
+) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [
+        Edit("Intro</p>", f'Intro</p><p{space}id="bkmrk-n1">New</p>'),
+        Edit("Other", "Changed"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = f'<p id="bkmrk-intro">Intro</p><p{kept} id="{given}">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
+# libxml2 up to 2.13 drops control characters from a value: the id it keeps is not the one
+# written.
+@pytest.mark.parametrize("written", ['id="bkmrk-n1\x01"', "id=bkmrk-n1\v"])
+def test_chained_html_edits_that_write_an_id_with_a_control_character_verify(
+    written: str,
+) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [Edit("Intro</p>", f"Intro</p><p {written}>New</p>"), Edit("Other", "Changed")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-n1">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("attribute", "stored"), [("", ""), (" class=x", ' class="x"'), (' title=a"b', " title='a\"b'")]
+)
+def test_chained_html_edit_lost_that_cuts_into_an_id_without_quotes_is_unverified(
+    attribute: str, stored: str
+) -> None:
+    before = '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">B</p>'
+    # The second edit cuts into an id the first wrote without quotes: libxml2 reads it on to
+    # the `>` of the end tag, `<` and all.
+    edits = [
+        Edit("B</p>", f"B</p><p{attribute} id=bkmrk-n10>Setup here</p>"),
+        Edit("0>Setup h", ""),
+        Edit("A</h2>", "Other</h2>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    other = '<h2 id="bkmrk-a">Other</h2><p id="bkmrk-b">B</p>'
+    assert verify(f'{other}<p{stored} id="bkmrk-n1ere&lt;/p"></p>', "html", checks).verified
+    # The first two edits were not stored: the id is all that shows them.
+    assert not verify(other, "html", checks).verified
+
+
+@pytest.mark.parametrize("reference", ["&#", "&#;", "&#x;", "&#a;"])
+def test_chained_html_edits_beside_a_reference_to_no_number_are_checked(reference: str) -> None:
+    # libxml2 up to 2.13 drops the `&#` (and an `x` and `;` right after it): the text around
+    # it reads as it is written.
+    before = f'<p id="bkmrk-x">x y a and b z {reference}</p>'
+    edits = [Edit("a and b", "QxR"), Edit("R", "QxR")]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize("tag", ["<span>", "<!-- note -->", "</b>"])
+def test_chained_html_edit_that_writes_text_against_a_tag_is_checked(tag: str) -> None:
+    # Read on across the tag, the page shows the written text without the edit too.
+    before = f'<p id="bkmrk-x"><b>Alpha {tag}Beta</b></p><h2 id="bkmrk-beta">Beta</h2>'
+    edits = [Edit("Alpha ", "Alpha Beta"), Edit("Beta</h2>", "Gamma</h2>")]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+def test_chained_html_edit_lost_where_text_reads_on_across_a_written_tag_is_unverified() -> None:
+    before = '<h2 id="bkmrk-gammax-y">gamma<b>x y</b></h2><h2 id="bkmrk-beta">beta</h2>'
+    edits = [
+        Edit("kmrk-gammax-y", "<b>alpha"),
+        Edit('>alpha"', ""),
+        Edit("a<b>x y</b>", "<b>alpha</b>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    # The second edit was not stored: the text the third took reads on across the tag it
+    # wrote. (Stored as sent, the heading's id holds what the edits wrote, and BookStack
+    # gives it a new one: that page cannot be told from others either.)
+    lost = '<h2 id="bkmrk-gammalpha">gamm<b>alpha</b></h2><h2 id="bkmrk-beta">beta</h2>'
+    assert not verify(lost, "html", checks).verified
 
 
 @pytest.mark.parametrize("target", ["#t", "#bkmrk-t", "t", "/t"])
 def test_chained_html_edits_of_a_link_target_bookstack_keeps_are_checked(target: str) -> None:
     before = f'<p id="bkmrk-x"><a href="{target}">Link</a></p><h2 id="bkmrk-t">T</h2>'
+    edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
+    assert _lost_edits_verified(before, edits, "html") == []
+
+
+@pytest.mark.parametrize("target", ["#t", "#bkmrk-t"])
+def test_chained_html_edits_of_a_link_target_beside_an_empty_list_item_are_checked(
+    target: str,
+) -> None:
+    # libxml2 stores an empty list item without its end tag: the next one closes it.
+    before = (
+        '<ul id="bkmrk-ab"><li>a</li><li><li>b</li></ul>'
+        f'<p id="bkmrk-see-link-here">See <a href="{target}">Link</a> here</p>'
+        '<h2 id="bkmrk-t">T</h2>'
+    )
     edits = [Edit(f'href="{target}"', f'href="{target}QxR"'), Edit('R"', 'QxR"')]
     assert _lost_edits_verified(before, edits, "html") == []
 
@@ -1220,6 +1459,32 @@ def test_chained_edits_of_many_places_are_checked_in_linear_time(field: SourceFi
     assert_linear(page, verified, size=100, max_size=100_000, base_seconds=0.02)
 
 
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ('<pre id="bkmrk-code"><code>', "</code></pre>"),
+        ("<!-- ", " -->"),
+        ("<script>", "</script>"),
+    ],
+)
+def test_chained_html_edits_that_write_many_open_tags_are_checked_in_linear_time(
+    opening: str, closing: str
+) -> None:
+    # Each `<` the first edit writes may open a tag that runs on to the end of the block.
+    edits = [Edit("&lt;", "<", replace_all=True), Edit("Intro", "Start")]
+
+    def page(count: int) -> tuple[str, str]:
+        block = "if (a &lt; b) { x = &lt;div&gt;; }\n" * count
+        before = f'<p id="bkmrk-intro">Intro</p>{opening}{block}{closing}<p id="bkmrk-end">end</p>'
+        return before, apply_edits(before, edits).text
+
+    def checked(before_and_after: tuple[str, str]) -> Checks:
+        before, after = before_and_after
+        return checks_for_edits(before, after, edits, "html")
+
+    assert_linear(page, checked, size=100, max_size=100_000, base_seconds=0.02)
+
+
 def _strings(longest: int) -> list[str]:
     return ["".join(s) for n in range(longest + 1) for s in itertools.product("ab", repeat=n)]
 
@@ -1229,6 +1494,68 @@ def test_overlapping_copies_are_each_counted() -> None:
         for haystack in _strings(10):
             expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
             assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+def test_overlapping_copies_along_periodic_runs_are_each_counted() -> None:
+    for unit in _strings(4)[1:]:
+        for count in range(1, 13):
+            haystack = unit * count + "b" + unit * (count // 2) + "a" + unit * 3
+            for needle in {unit * n + unit[:k] for n in range(4) for k in range(len(unit))} - {""}:
+                expected = sum(haystack.startswith(needle, at) for at in range(len(haystack)))
+                assert _overlapping(haystack, needle) == expected, (haystack, needle)
+
+
+def test_copies_along_a_periodic_run_are_counted_at_once() -> None:
+    searches = 0
+
+    class Searched(str):
+        """A text that counts the searches in it."""
+
+        def find(self, *args: object) -> int:
+            nonlocal searches
+            searches += 1
+            return super().find(*args)  # type: ignore[arg-type]
+
+        def startswith(self, *args: object) -> bool:
+            nonlocal searches
+            searches += 1
+            return super().startswith(*args)  # type: ignore[arg-type]
+
+    for unit in ["a", "ab", "aab"]:
+        searches = 0
+        # Copies a period apart all along a run: one step for the run, not one each.
+        haystack = Searched(unit * 50_000 + "c" + unit * 50_000)
+        needle = unit * 1_000
+        assert _overlapping(haystack, needle) == 2 * 49_001
+        assert searches < 20
+
+
+def test_copies_along_short_runs_take_a_few_steps_each() -> None:
+    steps = 0
+
+    class Counted(str):
+        """A text that counts the searches in it and the pieces taken from it."""
+
+        def find(self, *args: object) -> int:
+            nonlocal steps
+            steps += 1
+            return super().find(*args)  # type: ignore[arg-type]
+
+        def startswith(self, *args: object) -> bool:
+            nonlocal steps
+            steps += 1
+            return super().startswith(*args)  # type: ignore[arg-type]
+
+        def __getitem__(self, key: object) -> str:
+            nonlocal steps
+            steps += 1
+            return super().__getitem__(key)  # type: ignore[index]
+
+    # Runs of two and of three overlapping copies, and copies that overlap none.
+    haystack = Counted("aaa b" * 1_000 + "aaaa b" * 1_000 + "aab" * 1_000)
+    copies = 2_000 + 3_000 + 1_000
+    assert _overlapping(haystack, "aa") == copies
+    assert steps <= 4 * copies
 
 
 def test_many_fragments_are_each_counted_in_one_pass() -> None:

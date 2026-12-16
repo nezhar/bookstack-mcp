@@ -98,6 +98,20 @@ def test_named_references_are_read_as_the_instances_libxml2_stores_them(
     assert not verify(before, "html", checks).verified
 
 
+def test_references_to_no_number_are_read_as_libxml2_stores_them(
+    admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    # libxml2 up to 2.13 drops a `&#` or `&#x` that starts no number, and a `;` right after
+    # it, and ends an attribute's value there.
+    sent = '<p title="x&#;y">a&#;b, c&#a; d&#x;e &#</p>'
+    body = {"book_id": sandbox_book, "name": "No number", "html": sent}
+    page = _expect(api(admin_client, "POST", "/pages", json=body), 200)
+    stored = _expect(api(admin_client, "GET", f"/pages/{page['id']}"), 200)["raw_html"]
+
+    assert "&amp;#" not in stored
+    assert same_page(stored, sent)
+
+
 IDS = (
     "<p>Install</p>\n"
     '<h2 id="bkmrk-install">Install</h2>\n'

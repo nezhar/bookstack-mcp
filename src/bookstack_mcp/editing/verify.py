@@ -43,9 +43,12 @@ from bookstack_mcp.editing._markup import (
     element_ids,
     exact_markup,
     given_ids,
+    ids_around,
     kept_ids,
+    kept_ids_around,
     markup,
     pieces_around,
+    read_on,
     same_page,
     shown_text,
     start_tags,
@@ -88,7 +91,9 @@ class Removed:
     whitespace collapsed (for markup-only changes, whose normalised text is unchanged),
     or with ``exact`` as the text is (for changes only whitespace or ``bkmrk`` ids show):
     markdown raw, HTML on its markup with whitespace and the ``bkmrk`` ids in ``ids`` kept.
-    With ``shown`` or ``lines`` it is counted as ``Added`` counts it.
+    With ``shown``, ``tag`` or ``lines`` it is counted as ``Added`` counts it (``tag`` with
+    ``loose``), and with ``across`` in the text an HTML page shows read on across tags
+    (``read_on``).
     """
 
     fragment: str
@@ -98,6 +103,9 @@ class Removed:
     ids: frozenset[str] = frozenset()
     shown: bool = False
     lines: bool = False
+    across: bool = False
+    tag: bool = False
+    loose: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +155,10 @@ class Checks:
     wrote, in page order (``element_ids``). When set, the stored text's elements must have
     just these, so an id on another element, or an element that keeps an id it should have
     lost, shows.
+
+    ``ids_kept`` is for HTML too: the ``bkmrk`` ids that BookStack keeps (``kept_ids``) on
+    the start tags edits wrote. Each must be on the stored page, so an edit of the text in
+    one, which shows nowhere else, is checked.
     """
 
     must_contain: list[str]
@@ -157,6 +169,7 @@ class Checks:
     must_show: list[str] = dataclasses.field(default_factory=list)
     ids_gone: frozenset[str] = frozenset()
     ids_given: tuple[str | None, ...] | None = None
+    ids_kept: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,11 +247,13 @@ def checks_for_edits(
 
     On HTML, new text without tags that is in ``after``'s text must be in the stored text's
     text, so text that another edit of the chain put in an attribute does not stand in for
-    it. And each ``bkmrk`` id that ``before`` or an edit holds, and BookStack does not give
-    ``after``, must be off the stored page: an edit that takes an id away, or sets one that a
-    later edit takes away, may show nowhere else.
+    it. And each ``bkmrk`` id that ``before`` or an edit holds, or a start tag held once an
+    edit wrote text into it, and that BookStack does not give ``after``, must be off the
+    stored page: an edit that takes an id away, or sets one (whole or by cutting into a tag)
+    that a later edit takes away, may show nowhere else. Likewise each ``bkmrk`` id that
+    BookStack keeps on a start tag written at a change must be on it.
     """
-    steps, places = _replay(before, after, edits)
+    steps, places, met = _replay(before, after, edits, html=field == "html")
     must_contain = [e.new_string for e in edits if e.new_string and e.new_string in after]
     must_show: list[str] = []
     ids_gone: frozenset[str] = frozenset()
@@ -248,6 +263,10 @@ def checks_for_edits(
         must_contain = [f for f in must_contain if not _in_text(f, text)]
         named = {i for e in edits for i in _BOOKMARK.findall(f"{e.old_string} {e.new_string}")}
         ids_gone = (bookstack_ids(before) | named) - given_ids(after)
+        # Of the ids only the pages between the edits held: those on ``after``'s tags are
+        # kept or replaced as ``given_ids`` has it.
+        if between := met - ids_gone - given_ids(after):
+            ids_gone |= between - bookstack_ids(after)
     must_not_contain: list[Removed] = []
     must_grow: list[Added] = []
     proofs: dict[str, None] = {}
@@ -301,10 +320,15 @@ def checks_for_edits(
         # Text in ids is no proof of where they are: each element of the stored page must
         # have the id BookStack gives it.
         ids_given = element_ids(after)
+    ids_kept: frozenset[str] = frozenset()
     if len(edits) > 1:
-        grown, taken = _around(before, after, places, field)
+        tags = field == "html" and any(_has_tag(e.new_string) for e in edits)
+        grown, taken = _around(before, after, places, field, tags=tags)
         must_grow += grown
         must_not_contain += taken
+        # Where libxml2 may build the elements otherwise, its ids may not be where they seem.
+        if field == "html" and well_nested(after):
+            ids_kept = frozenset(i for a, b, _, _ in places for i in kept_ids_around(after, a, b))
     changed = after != before if field == "markdown" else not same_page(before, after)
     return Checks(
         must_contain,
@@ -314,6 +338,7 @@ def checks_for_edits(
         must_show=must_show,
         ids_gone=ids_gone,
         ids_given=ids_given,
+        ids_kept=ids_kept,
     )
 
 
@@ -336,29 +361,62 @@ def _in_kept_ids(after: str, fragments: list[str]) -> dict[str, Added]:
 
 
 def _replay(
-    before: str, after: str, edits: Sequence[EditLike]
-) -> tuple[list[tuple[bool, bool]], list[tuple[int, int, int, int]]]:
+    before: str, after: str, edits: Sequence[EditLike], *, html: bool = False
+) -> tuple[list[tuple[bool, bool]], list[tuple[int, int, int, int]], frozenset[str]]:
     """Apply ``edits`` to ``before`` again, following which text each one wrote.
 
     Returns, for each edit, whether the text holds more of its new text after it than
-    before it, and less of its old text; and where ``after`` differs from ``before``: the
+    before it, and less of its old text; where ``after`` differs from ``before``: the
     start and end of the text written at each change (or the place of a deletion), and of
-    the text of ``before`` it replaced (or the place of an insertion), in page order.
+    the text of ``before`` it replaced (or the place of an insertion), in page order; and
+    with ``html``, the ``bkmrk`` ids on the start tags that reach into the text each edit
+    but the last wrote where that may be in a tag, in the page as that edit left it
+    (``ids_around``).
     """
     text = before
     # The text as runs: `(start, length)` of `before`'s text, or `(-1, length)` of written text.
     runs = [(0, len(before))] if before else []
     steps: list[tuple[bool, bool]] = []
-    for edit in edits:
+    met: set[str] = set()
+    for index, edit in enumerate(edits):
         old, new = edit.old_string, edit.new_string
         starts = _places(text, old, edit.replace_all)
         kept = [0, *(start + len(old) for start in starts)]
         changed = new.join(text[a:b] for a, b in zip(kept, [*starts, len(text)], strict=True))
         wrote = bool(new) and _gained(text, changed, starts, len(old), len(new), new)
         steps.append((wrote, _gained(changed, text, starts, len(new), len(old), old)))
+        if html and index < len(edits) - 1:
+            # Where written text ends up in a start tag, its id may be one that no other text
+            # holds, and that a lost later edit leaves on the page.
+            shift = len(new) - len(old)
+            written = [(a + k * shift, a + k * shift + len(new)) for k, a in enumerate(starts)]
+            if in_tags := _in_tags(changed, written):
+                met |= ids_around(changed, in_tags)
         runs = _rerun(runs, starts, len(old), len(new), len(text))
         text = changed
-    return steps, _changed(runs, len(before)) if text == after else []
+    return steps, _changed(runs, len(before)) if text == after else [], frozenset(met)
+
+
+def _in_tags(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """The ``spans`` of ``text`` (in order, apart) that may reach into a tag, where the last
+    angle bracket before their start or their end opens one: each with the last ``<``
+    before it, and joined to the one before when that is the same, in one pass over
+    ``text``."""
+    found: list[tuple[int, int, int]] = []
+    lt = gt = -1  # the last `<` and `>` before `at`
+    at = 0
+    for start, end in spans:
+        lt, gt = max(lt, text.rfind("<", at, start)), max(gt, text.rfind(">", at, start))
+        begin, opened = lt, lt > gt
+        lt, gt = max(lt, text.rfind("<", start, end)), max(gt, text.rfind(">", start, end))
+        at = end
+        if not (opened or lt > gt):
+            continue
+        if found and found[-1][0] == begin:
+            found[-1] = (begin, found[-1][1], end)
+        else:
+            found.append((begin, start, end))
+    return found
 
 
 def _places(text: str, old: str, every: bool) -> list[int]:
@@ -450,7 +508,12 @@ def _changed(runs: list[tuple[int, int]], length: int) -> list[tuple[int, int, i
 
 
 def _around(
-    before: str, after: str, places: list[tuple[int, int, int, int]], field: SourceField
+    before: str,
+    after: str,
+    places: list[tuple[int, int, int, int]],
+    field: SourceField,
+    *,
+    tags: bool = False,
 ) -> tuple[list[Added], list[Removed]]:
     """For each place where ``after`` differs from ``before``, the whole pieces of ``after``
     around the text written there that it holds more often than ``before``, each to be
@@ -459,10 +522,12 @@ def _around(
 
     For markdown, the lines the changes touch, but for those that hold an embedded image,
     whose data URI BookStack replaces with the upload's URL. For HTML, the text pieces and
-    start tags ``pieces_around`` gives, though not the start tags replaced: the changed text
-    itself may cut through tags and character references, and BookStack's parser may drop,
-    close or mend the tags it leaves. All pieces are counted together, in one pass over each
-    page.
+    start tags ``pieces_around`` gives, though the start tags replaced only where libxml2
+    surely reads and builds ``after`` as written (``well_formed``, ``well_nested``): else the
+    changed text may cut through tags and character references, and BookStack's parser may
+    drop, close or mend the tags it leaves. All pieces are counted together, in one pass over
+    each page. With ``tags``, for HTML edits that wrote tags, the text pieces replaced are
+    counted read on across tags too.
     """
     html = field == "html"
     # Where libxml2 may build the elements otherwise, which links BookStack points elsewhere
@@ -471,10 +536,11 @@ def _around(
     written = dict.fromkeys(
         _pieces_around(after, [(a, b) for a, b, _, _ in places], field, loose=loose)
     )
+    sure = html and well_formed(after) and well_nested(after)
     replaced = dict.fromkeys(
         piece
-        for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field)
-        if piece[1] or not html
+        for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field, loose=loose)
+        if piece[1] or not html or sure
     )
     pieces = [
         Added(fragment, 0, shown=shown, tag=html and not shown, loose=loose, lines=not html)
@@ -486,7 +552,22 @@ def _around(
         if index < len(written) and have > had:
             grown.append(dataclasses.replace(piece, at_least=have))
         elif index >= len(written) and have < had:
-            taken.append(Removed(piece.fragment, have, shown=piece.shown, lines=piece.lines))
+            taken.append(
+                Removed(
+                    piece.fragment,
+                    have,
+                    shown=piece.shown,
+                    lines=piece.lines,
+                    tag=piece.tag,
+                    loose=piece.loose,
+                )
+            )
+    if html and tags:
+        # Text a lost edit left may read on across a tag another edit wrote: the pieces taken
+        # are counted so too, each to be stored no more often than ``after`` holds it so.
+        across = [dataclasses.replace(r, across=True) for r in taken if r.shown]
+        (left,) = _counts([after], across, field)
+        taken += [dataclasses.replace(r, remaining=n) for r, n in zip(across, left, strict=True)]
     return grown, taken
 
 
@@ -585,8 +666,10 @@ def verify(stored: str, field: SourceField, checks: Checks) -> Verification:
     (counts,) = _counts([stored], [*checks.must_not_contain, *checks.must_grow], field)
     taken, grown = counts[: len(checks.must_not_contain)], counts[len(checks.must_not_contain) :]
     present = sum(1 for r, n in zip(checks.must_not_contain, taken, strict=True) if n > r.remaining)
-    if checks.ids_gone:
-        present += len(checks.ids_gone & bookstack_ids(stored))
+    if checks.ids_gone or checks.ids_kept:
+        ids = bookstack_ids(stored)
+        present += len(checks.ids_gone & ids)
+        missing += len(checks.ids_kept - ids)
     if checks.ids_given is not None:
         present += element_ids(stored) != checks.ids_given
     short = sum(1 for a, n in zip(checks.must_grow, grown, strict=True) if n < a.at_least)
@@ -606,9 +689,12 @@ def _counts(
     counted in the text an HTML page shows or in a page's lines all in one pass over it."""
     counts = [[0] * len(fragments) for _ in texts]
     shown: list[int] = []
+    across: list[int] = []
     lines: list[int] = []
     for index, fragment in enumerate(fragments):
-        if field == "html" and fragment.shown:
+        if field == "html" and isinstance(fragment, Removed) and fragment.across:
+            across.append(index)
+        elif field == "html" and fragment.shown:
             shown.append(index)
         elif fragment.lines:
             lines.append(index)
@@ -621,6 +707,9 @@ def _counts(
     if shown:
         needles = [shown_text.__wrapped__(fragments[i].fragment) for i in shown]
         _count_all(counts, shown, [shown_text(text) for text in texts], needles)
+    if across:
+        needles = [read_on(shown_text.__wrapped__(fragments[i].fragment)) for i in across]
+        _count_all(counts, across, [read_on(shown_text(text)) for text in texts], needles)
     if lines:
         needles = [_lines(fragments[i].fragment) for i in lines]
         _count_all(counts, lines, [_page_lines(text) for text in texts], needles, by_line=True)
@@ -761,8 +850,18 @@ def _counted(
 def _count(text: str, removed: Removed, field: SourceField) -> int:
     """Count ``removed.fragment`` in ``text`` on normalised, collapsed raw or exact text,
     or as ``Added`` counts it."""
-    if removed.shown or removed.lines:
-        piece = Added(removed.fragment, 0, shown=removed.shown, lines=removed.lines)
+    if removed.across and field == "html":
+        fragment = read_on(shown_text.__wrapped__(removed.fragment))
+        return _overlapping(read_on(shown_text(text)), fragment)
+    if removed.shown or removed.tag or removed.lines:
+        piece = Added(
+            removed.fragment,
+            0,
+            shown=removed.shown,
+            tag=removed.tag,
+            loose=removed.loose,
+            lines=removed.lines,
+        )
         return _grown(text, piece, field)
     if removed.exact:
         fragment = _exact_form(removed.fragment, field, removed.ids)
@@ -834,9 +933,10 @@ def _has_tag(fragment: str) -> bool:
 def _overlapping(haystack: str, needle: str) -> int:
     """Count ``needle`` in ``haystack``, overlaps included, in time linear in their lengths.
 
-    Copies that overlap are a period of ``needle`` apart, so once two do, each further copy
-    along the run is found by the period's characters after the last; where the run ends,
-    no copy starts until the next one could overlap the last by less than a period."""
+    Copies that overlap are a period of ``needle`` apart, so once two do, the copies along
+    the run from one are those a period apart as far as the text keeps the period, counted
+    at once; where the run ends, no copy starts until the next one could overlap the last by
+    less than a period."""
     if not needle:
         return 0
     size, period, tail = len(needle), 0, ""
@@ -850,11 +950,41 @@ def _overlapping(haystack: str, needle: str) -> int:
                 continue
             period = _period(needle)
             tail = needle[size - period :]
+        further = 0
+        # Most runs are short: the first two periods are followed one by one.
         if haystack.startswith(tail, at + size):
-            at += period
-        else:
-            at = haystack.find(needle, at + max(period, size - period) + 1)
+            further = 1
+            if haystack.startswith(tail, at + size + period):
+                further = 2 + _repeats(haystack, at + size + 2 * period, period)
+        count += further
+        at = haystack.find(needle, at + further * period + max(period, size - period) + 1)
     return count
+
+
+def _repeats(text: str, start: int, period: int) -> int:
+    """How many times over ``text`` from ``start`` on repeats the ``period`` characters
+    before it: found by comparing pieces that double in length, then halving the one that
+    differs, so in time linear in their length, in a number of steps its logarithm bounds."""
+    limit = (len(text) - start) // period
+    matched, step = 0, 1
+    while matched < limit:
+        step = min(step, limit - matched)
+        at = start + matched * period
+        if text[at : at + step * period] != text[at - period : at + (step - 1) * period]:
+            break
+        matched += step
+        step *= 2
+    else:
+        return matched
+    low, high = matched, matched + step  # repeats `low` times over, not `high` times
+    while high - low > 1:
+        middle = (low + high) // 2
+        at = start + low * period
+        if text[at : start + middle * period] == text[at - period : start + (middle - 1) * period]:
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 @functools.lru_cache(maxsize=64)

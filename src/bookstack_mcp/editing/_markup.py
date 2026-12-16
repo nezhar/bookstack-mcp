@@ -29,6 +29,9 @@ _MARKUP_START = re.compile(r"<(?:[A-Za-z]|/[A-Za-z]|!|\?)")
 _ATTRIBUTE = re.compile(r"([^\s/>\"'=][^\s/>\"'=]*)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))?")
 # Character references as libxml2 decodes them: named ones only with their semicolon.
 _REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# Those, and a `&#` or `&#x` that starts no number, with a `;` right after it, which libxml2
+# up to 2.13 reads as a reference to no character.
+_ANY_REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|#[xX]?;?|[A-Za-z][A-Za-z0-9]*;)")
 # The named references libxml2 knows up to 2.13, HTML 4's and `apos`; it keeps others, such
 # as `&AMP;` or `&check;`, as text.
 _NAMED_REFERENCES = {**html.entities.name2codepoint, "apos": 39}
@@ -100,8 +103,9 @@ _END_PRIORITY = {
     "body": 200,
     "html": 220,
 }
-# The elements libxml2 (``htmlStartClose``) closes when another starts right in them, each
-# with the names of the elements that close it.
+# The elements libxml2 (``htmlStartClose``, 2.13 and 2.14) closes when another starts right
+# in them, each with the names of the elements that close it; it closes them as long as the
+# innermost open one is such an element.
 _CLOSED_BY = {
     name: frozenset(closers.split())
     for name, closers in {
@@ -130,7 +134,7 @@ _CLOSED_BY = {
         "link": "body frameset",
         "listing": "dd dl dt fieldset form li table ul",
         "menu": "dd dl dt form ul",
-        "ol": "form ul",
+        "ol": "form",
         "option": "optgroup option",
         "p": "address blockquote body caption center col colgroup dd dir div dl dt fieldset "
         "form frameset h1 h2 h3 h4 h5 h6 head hr li listing menu ol p pre table tbody td tfoot "
@@ -151,10 +155,21 @@ _CLOSED_BY = {
         "tr": "tbody tfoot tr",
         "tt": "p",
         "u": "p td th",
-        "ul": "address form menu ol pre",
+        "ul": "address form menu pre",
         "xmp": "dd dl dt fieldset form li table ul",
     }.items()
 }
+# libxml2 2.9 closes a list where the other kind starts right in it, too.
+_CLOSED_IN_2_9 = {"ol": frozenset({"ul"}), "ul": frozenset({"ol"})}
+# The page's own structure: libxml2 drops these tags in a body, or ends the body at them.
+_STRUCTURE = frozenset({"html", "head", "body"})
+# Elements libxml2 2.14 and later read the content of as text, references kept in all but
+# textarea and title; ``plaintext`` holds the rest of the page.
+_TEXT_FROM_2_14 = frozenset(
+    {"iframe", "noembed", "noframes", "plaintext", "textarea", "title", "xmp"}
+)
+# Void elements libxml2 before 2.15 does not know as such: what follows one is in it.
+_VOID_FROM_2_15 = frozenset({"embed", "source", "track", "wbr"})
 _URL = re.compile(r"(?:https?://|/)[^\s\"'<>()]*")
 # What PHP's trim() takes off, and what PCRE's \s matches (ASCII only, without the u flag).
 _TRIMMED = re.compile(r"[ \t\n\r\0\x0b]+")
@@ -164,13 +179,31 @@ _PCRE_SPACES = re.compile(r"[ \t\n\x0b\x0c\r]+")
 _NUMBER = re.compile(r"[1-9][0-9]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _ESCAPED = re.compile(r"&(?:amp|lt);")
-# A `&#` that starts no numeric character reference.
-_BAD_NUMERIC = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
+# Between the pieces of text ``shown_text`` reads apart.
+_APART = "\x00"
+_SPACES = re.compile(" {2,}")
+# The blanks at which libxml2 up to 2.13 parts attributes: after any other space it drops
+# what follows, up to the next blank.
+_BLANK = r"[ \t\n\r]"
 # A start tag written plainly: a name, then attributes with a value in quotes, one without
 # or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
-    r"<[A-Za-z][A-Za-z0-9]*"
-    r"(?:\s+[A-Za-z_:][A-Za-z0-9_:.-]*(?:\s*=\s*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*\s*/?>"
+    rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
+)
+# A start tag up to its id, where libxml2 reads that id as it is written: a name, then
+# attributes parted as in ``_PLAIN_TAG``, but none an id, a quoted value may hold a `<`, and
+# one without quotes runs on to a blank or the `>`, over `<`, quotes and all (not over any
+# other space, which libxml2 versions or ``_tokens`` read otherwise); then the id, without
+# the control characters that libxml2 up to 2.13 drops from a value. Not so after a slash,
+# say: up to 2.13 libxml2 drops ``/id="…"``.
+_PLAIN_ID = re.compile(
+    rf"<[A-Za-z][A-Za-z0-9_:.-]*(?:{_BLANK}+(?!id(?![A-Za-z0-9_:.-]))[A-Za-z_:][A-Za-z0-9_:.-]*"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s>\"'][^\s>]*(?![^ \t\n\r>])))?)*"
+    rf"{_BLANK}+id{_BLANK}*={_BLANK}*"
+    r"(?:\"[^\"\x00-\x08\x0b\x0c\x0e-\x1f]*\"|'[^'\x00-\x08\x0b\x0c\x0e-\x1f]*'"
+    r"|[^\s\x00-\x1f>\"'][^\s\x00-\x1f>]*(?![^ \t\n\r>]))",
+    re.IGNORECASE,
 )
 
 
@@ -233,15 +266,25 @@ def bookstack_ids(text: str) -> frozenset[str]:
 @functools.lru_cache(maxsize=8)
 def shown_text(text: str) -> str:
     """The text ``text`` shows, as the DOM reads it: none of its tags, attributes, comments,
-    declarations, scripts or styles, character references decoded and whitespace collapsed."""
+    declarations, scripts or styles, character references decoded and whitespace collapsed.
+
+    Each piece of text, from one tag, comment or declaration to the next, stands apart, with
+    a NUL (which libxml2 reads in no text) between two: text that one piece holds is found
+    in it, but not text that only reads on across a tag."""
     if "<" not in text and "&" not in text:  # text only, as it reads
         return _SPACE.sub(" ", text).strip()
-    shown = "".join(
+    shown = _APART.join(
         _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
         for token in _tokens(text)
         if isinstance(token, _Text)
     )
     return _SPACE.sub(" ", shown).strip()
+
+
+def read_on(shown: str) -> str:
+    """Text ``shown_text`` gives, read on across the tags between its pieces."""
+    # Its whitespace is collapsed already: only where two pieces meet may spaces run on.
+    return _SPACES.sub(" ", shown.replace(_APART, "")).strip()
 
 
 def pieces_around(
@@ -289,8 +332,7 @@ def _pieces(text: str, loose: bool) -> tuple[list[tuple[str, bool] | None], list
 @functools.lru_cache(maxsize=2)
 def well_formed(text: str) -> bool:
     """Whether libxml2 surely reads ``text`` as it is split here: its start tags are plain,
-    and no text holds markup left open, a `</` that starts no end tag or a `&#` that starts
-    no character reference."""
+    and no text holds markup left open or a `</` that starts no end tag."""
     spans: list[tuple[int, int]] = []
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
         raw = text[start:end]
@@ -303,8 +345,8 @@ def well_formed(text: str) -> bool:
 
 def _unsure_text(raw: str) -> bool:
     """Whether libxml2 may read text written as ``raw`` otherwise: after markup left open,
-    and dropping a `</` that starts no end tag and a `&#` that starts no reference."""
-    return bool(_MARKUP_START.search(raw) or "</" in raw or _BAD_NUMERIC.search(raw))
+    and dropping a `</` that starts no end tag."""
+    return bool(_MARKUP_START.search(raw) or "</" in raw)
 
 
 def _kept_tag(tag: _Start, raw: str) -> bool:
@@ -351,10 +393,14 @@ def given_ids(text: str) -> frozenset[str]:
 
 
 def well_nested(text: str) -> bool:
-    """Whether libxml2 builds the elements of ``text`` as they are written, as ``_page``
-    reads them: no element starts right in one libxml2 closes for it, such as a list in a
-    paragraph or a link in a link, and no end tag is left out for closing an element that
-    ranks above it, such as a cell's for a ``</div>``."""
+    """Whether libxml2, from 2.9 on, builds the elements of ``text`` as ``_page`` reads them,
+    closing those it closes where another starts, such as a paragraph at a list or a list
+    item at the next. Not where an end tag is left out for closing an element that ranks
+    above it, such as a cell's for a ``</div>``, or a version closes other elements; nor
+    with tags of the page's structure (``<body>``), content later versions read as text
+    (tags in a ``textarea``) or a ``</`` in a script or style, which libxml2 up to 2.13 ends
+    it at; nor where content follows an element only later versions know as void
+    (``<wbr>``)."""
     return _page(text).nested
 
 
@@ -369,6 +415,94 @@ def kept_ids(text: str) -> frozenset[str]:
     and could not have made from the element's text itself: on a stored page, ids that
     were sent so."""
     return _page(text).kept
+
+
+def kept_ids_around(text: str, start: int, end: int) -> frozenset[str]:
+    """The ``kept_ids`` of ``text`` on the start tags that reach into ``start`` to ``end``, as
+    ``pieces_around`` finds them, where libxml2 reads the id as it is written."""
+    kept = kept_ids(text)
+    if not kept:
+        return frozenset()
+    starts, ends, ids, sure = _tag_ids(text)
+    found: set[str] = set()
+    index = bisect.bisect_right(ends, start)  # the first tag ending after `start`
+    while index < len(starts) and starts[index] < max(end, start + 1):
+        if sure[index] and ids[index] in kept:
+            found.add(ids[index])
+        index += 1
+    return frozenset(found)
+
+
+def ids_around(text: str, places: list[tuple[int, int, int]]) -> frozenset[str]:
+    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``places``, as
+    ``pieces_around`` finds them: each place a ``<`` before it, its start and its end (in
+    order, apart), and read from that ``<`` on. Where it starts no markup, as in a comment or
+    an attribute, they may be no tags' ids.
+
+    Those reads together take no more of ``text`` than its length: past that, as where a tag
+    read so runs on over many places, the places left are read as ``text`` reads as a whole.
+    """
+    found: set[str] = set()
+    left = len(text)  # characters the reads may still take
+    for index, (begin, start, end) in enumerate(places):
+        begin, reach = max(begin, 0), max(end, start + 1)
+        # Read as if `text` ended at `limit`, past the two characters after `reach` where
+        # markup that starts before it shows.
+        limit = min(begin + left, len(text))
+        if limit < min(reach + 2, len(text)):
+            return frozenset(found | _ids_read_around(text, places[index:]))
+        spans: list[tuple[int, int]] = []
+        tokens = _tokens(text, spans, begin, reach, limit)
+        last = spans[-1][0]
+        read = max(spans[-1][1], min(reach + 2, limit))
+        if isinstance(tokens[-1], _Text) and _MARKUP_START.match(text, last):
+            # Markup left open, read on to `limit`: where that is not the end of `text`, a
+            # start tag (not an end tag or a declaration) may close past it.
+            if limit < len(text) and text[last + 1].isalpha():
+                return frozenset(found | _ids_read_around(text, places[index:]))
+            read = limit
+        left -= read - begin
+        found.update(
+            value
+            for token, (_, tag_end) in zip(tokens, spans, strict=True)
+            if isinstance(token, _Start) and tag_end > start
+            for name, value in token.attributes
+            if _bookstack_id(name, value)
+        )
+    return frozenset(found)
+
+
+def _ids_read_around(text: str, places: list[tuple[int, int, int]]) -> set[str]:
+    """The ``bkmrk`` ids on the start tags of ``text`` that reach into ``places``, as
+    ``ids_around`` has them, with ``text`` read as a whole."""
+    starts, ends, ids, _ = _tag_ids(text)
+    found: set[str] = set()
+    for _, start, end in places:
+        index = bisect.bisect_right(ends, start)  # the first tag ending after `start`
+        while index < len(starts) and starts[index] < max(end, start + 1):
+            found.add(ids[index])
+            index += 1
+    return found
+
+
+@functools.lru_cache(maxsize=2)
+def _tag_ids(text: str) -> tuple[list[int], list[int], list[str], list[bool]]:
+    """Where each start tag of ``text`` with a ``bkmrk`` id starts and ends, the id, and
+    whether libxml2 reads it as it is written (``_PLAIN_ID``)."""
+    spans: list[tuple[int, int]] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    ids: list[str] = []
+    sure: list[bool] = []
+    for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
+        if isinstance(token, _Start):
+            value = dict(token.attributes).get("id", "")
+            if _bookstack_id("id", value):
+                starts.append(start)
+                ends.append(end)
+                ids.append(value)
+                sure.append(_PLAIN_ID.match(text, start, end) is not None)
+    return starts, ends, ids, sure
 
 
 def _markup(text: str, ids: frozenset[str]) -> str:
@@ -475,16 +609,34 @@ def _page(text: str) -> _Page:
     texts: list[str] = []  # the text as the DOM reads it
     length = 0
     nested = True
+    as_text: str | None = None  # the open element libxml2 2.14 reads the content of as text
+    holding = ""  # the void element libxml2 before 2.15 holds what follows in, if any
+
+    def close() -> None:
+        closed, entry = open_elements.pop()
+        open_names[closed] -= 1
+        if entry >= 0:
+            ends[entry] = length
+
     for token in _tokens(_NEWLINE.sub("\n", text).strip()):
+        if as_text is not None:
+            if isinstance(token, _End) and token.name == as_text != "plaintext":
+                as_text = None
+            elif not isinstance(token, _Text) or "&" in token.text:
+                nested = False
+        if holding:
+            if isinstance(token, _End):
+                holding = "" if token.name == holding or open_names.get(token.name) else holding
+            elif not isinstance(token, _Verbatim):
+                nested = False
         if isinstance(token, _End):
+            nested = nested and token.name not in _STRUCTURE
             if token.name not in _VOID:
                 page.append(token)
                 rank = _END_PRIORITY.get(token.name, 100)
                 while open_names.get(token.name):
-                    closed, entry = open_elements.pop()
-                    open_names[closed] -= 1
-                    if entry >= 0:
-                        ends[entry] = length
+                    closed = open_elements[-1][0]
+                    close()
                     if closed == token.name:
                         break
                     if _END_PRIORITY.get(closed, 100) > rank:
@@ -496,12 +648,18 @@ def _page(text: str) -> _Page:
                 piece = _ESCAPED.sub(lambda m: "&" if m[0] == "&amp;" else "<", token.text)
             elif open_elements and open_elements[-1][0] in _RAW_TEXT:
                 piece = token.text  # script or style content; comments are not text
+                # libxml2 up to 2.13 ends it at a `</` too, and reads an end tag there.
+                nested = nested and "</" not in piece
             else:
                 continue
             texts.append(piece)
             length += len(piece)
             continue
-        if open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+        nested = nested and token.name not in _STRUCTURE
+        # libxml2 closes the elements the new one cannot be in, innermost first.
+        while open_elements and token.name in _CLOSED_BY.get(open_elements[-1][0], ()):
+            close()
+        if open_elements and token.name in _CLOSED_IN_2_9.get(open_elements[-1][0], ()):
             nested = False
         attribute = dict(token.attributes).get("id")
         element_id = attribute or ""
@@ -518,12 +676,16 @@ def _page(text: str) -> _Page:
         kept = sorted((name, value) for name, value in token.attributes if name != "id")
         page.append(_Start(token.name, tuple(kept)))
         if token.name in _VOID:
+            if not holding and token.name in _VOID_FROM_2_15 and not token.closed:
+                holding = token.name
             continue
         if token.closed:
             page.append(_End(token.name))
         else:
             open_elements.append((token.name, entry))
             open_names[token.name] = open_names.get(token.name, 0) + 1
+            if token.name in _TEXT_FROM_2_14 and as_text is None:
+                as_text = token.name
     for _, entry in open_elements:
         if entry >= 0:
             ends[entry] = length
@@ -649,37 +811,51 @@ def _without_src(tag: _Start) -> _Start:
     return _Start(tag.name, tuple((n, v) for n, v in tag.attributes if n != "src"), tag.closed)
 
 
-def _tokens(text: str, spans: list[tuple[int, int]] | None = None) -> list[_Token]:
+def _tokens(
+    text: str,
+    spans: list[tuple[int, int]] | None = None,
+    begin: int = 0,
+    stop: int = -1,
+    end: int = -1,
+) -> list[_Token]:
     """Split ``text`` into tags, comments, declarations, raw text and text, in one pass.
 
     Markup left open at the end (a tag without its ``>``, a quoted value without its quote)
     turns the rest of the text into text: no later ``<`` is tried, so the pass stays linear.
-    With ``spans``, where each token starts and ends in ``text`` is added to it.
+    With ``spans``, where each token starts and ends in ``text`` is added to it. From
+    ``begin`` on, as if ``text`` ended at ``end``; with ``stop``, only the tokens that start
+    before it, and the last text token cut there: nothing past it is read but the rest of a
+    token that starts before it.
     """
     spans = [] if spans is None else spans
     tokens: list[_Token] = []
-    at = 0
-    while (start := _MARKUP_START.search(text, at)) is not None:
+    end = len(text) if end < 0 else end
+    stop = end if stop < 0 else stop
+    at = begin
+    # Markup that starts before `stop` shows in the two characters after it.
+    while at < stop and (start := _MARKUP_START.search(text, at, min(stop + 2, end))):
         lt = start.start()
+        if lt >= stop:
+            break
         if lt > at:
             tokens.append(_Text(_text(text[at:lt])))
             spans.append((at, lt))
         at = lt
         if text.startswith("<!--", lt):
-            close = text.find("-->", lt + 4)
-            at = len(text) if close == -1 else close + 3
+            close = text.find("-->", lt + 4, end)
+            at = end if close == -1 else close + 3
             tokens.append(_Verbatim(text[lt:at]))
             spans.append((lt, at))
             continue
         if text[lt + 1] in "!?":
-            close = text.find(">", lt + 2)
+            close = text.find(">", lt + 2, end)
             if close == -1:
                 break
             at = close + 1
             tokens.append(_Verbatim(text[lt:at]))
             spans.append((lt, at))
             continue
-        tag = _TAG.match(text, lt)
+        tag = _TAG.match(text, lt, end)
         if tag is None:
             break
         at = tag.end()
@@ -691,15 +867,15 @@ def _tokens(text: str, spans: list[tuple[int, int]] | None = None) -> list[_Toke
         attributes, closed, href = _attributes(name, tag["attributes"])
         tokens.append(_Start(name, attributes, closed, href))
         if name in _RAW_TEXT and not closed:
-            close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at)
-            content_end = len(text) if close_tag is None else close_tag.start()
+            close_tag = re.compile(rf"</{name}[\s/>]", re.IGNORECASE).search(text, at, end)
+            content_end = end if close_tag is None else close_tag.start()
             if content_end > at:
                 tokens.append(_Verbatim(text[at:content_end]))
                 spans.append((at, content_end))
             at = content_end
-    if at < len(text):
-        tokens.append(_Text(_text(text[at:])))
-        spans.append((at, len(text)))
+    if at < stop:
+        tokens.append(_Text(_text(text[at:stop])))
+        spans.append((at, stop))
     return tokens
 
 
@@ -716,7 +892,7 @@ def _attributes(tag: str, source: str) -> tuple[tuple[tuple[str, str], ...], boo
         value = match[2] or ""
         if value[:1] in ("'", '"'):
             value = value[1:-1]
-        value = references_decoded(value)
+        value = _value(value)
         if name == "href":
             href = value
         if name in _BOOLEAN:
@@ -736,8 +912,26 @@ def _text(raw: str) -> str:
         return raw
     pieces = _MARKUP_OPEN.split(raw)
     return "<".join(
-        references_decoded(p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
+        _ANY_REFERENCE.sub(_decoded, p).replace("&", "&amp;").replace("<", "&lt;") for p in pieces
     )
+
+
+def _value(raw: str) -> str:
+    """An attribute's value written as ``raw``, as libxml2 up to 2.13 reads it: its character
+    references decoded, and ending at one that stands for no character."""
+    if "&" not in raw:
+        return raw
+    parts: list[str] = []
+    at = 0
+    for reference in _ANY_REFERENCE.finditer(raw):
+        decoded = _decoded(reference)
+        parts.append(raw[at : reference.start()])
+        if not decoded:  # only a numeric one, which libxml2 reads as NUL
+            return "".join(parts)
+        parts.append(decoded)
+        at = reference.end()
+    parts.append(raw[at:])
+    return "".join(parts)
 
 
 def references_decoded(text: str) -> str:
@@ -750,10 +944,12 @@ def _decoded(reference: re.Match[str]) -> str:
     if text[1] == "#":
         # libxml2 up to 2.13 decodes the character the reference numbers, from 128 to 159 too
         # (HTML5 maps those to others), and drops one XML does not allow, such as NUL, a
-        # surrogate or one past U+10FFFF.
+        # surrogate or one past U+10FFFF, and a reference without a number.
         digits = text[2:].rstrip(";")
-        hexadecimal = digits[0] in "xX"
+        hexadecimal = digits[:1] in ("x", "X")
         digits = digits[1:] if hexadecimal else digits
+        if not digits:
+            return ""
         digits = digits.lstrip("0") or "0"
         if len(digits) > 7:  # past U+10FFFF
             return ""

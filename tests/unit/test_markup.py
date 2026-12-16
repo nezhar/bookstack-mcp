@@ -7,6 +7,7 @@ import pytest
 
 from bookstack_mcp.editing._markup import (
     _page,
+    ids_around,
     markup,
     pieces_around,
     same_page,
@@ -116,6 +117,16 @@ def test_page_with_a_reference_from_128_to_159_is_the_page_bookstack_stores() ->
         (
             '<p id="bkmrk-"><img src="/uploads/images/gallery/2026-12/a.png" alt="a"></p>',
             '<p><img alt="a" src="data:image/png;base64,AAAA"></p>',
+        ),
+        # libxml2 up to 2.13 drops a `&#` or `&#x` that starts no number, and a `;` right
+        # after it; an attribute's value ends at it, as at a reference to no character.
+        (
+            '<p id="bkmrk-ab%7Cab%7Caa%3Bb%7Ca-65%3Bb%7Cag">ab|ab|aa;b|a 65;b|ag;b|a</p>',
+            "<p>a&#;b|a&#X;b|a&#a;b|a&# 65;b|a&#xg;b|a&#</p>",
+        ),
+        (
+            '<p title="a" class="k" lang="x" id="bkmrk-5">5</p>',
+            '<p title="a&#;b" class="k&#xg;z" lang="x&#0;y">5</p>',
         ),
     ],
 )
@@ -370,7 +381,6 @@ def test_unclosed_markup_at_the_end_is_text(text: str, expected: str) -> None:
         ('<img src="data:image/png;base64,AA" alt="x">', 0, 44, []),
         ("<p title=it's>a</p>", 0, 19, [("a", True)]),
         ('<p a="b"c>a</p>', 0, 15, [("a", True)]),
-        ("<p>a &#x</p>", 3, 8, []),
         ("<p>b </ c</p>", 3, 9, []),
         ("<p>  </p>", 3, 5, []),
     ],
@@ -386,25 +396,56 @@ def test_pieces_around_a_change(
     [
         ("<p>a <b>b</b></p><ul><li>c</li></ul><table><tr><td><p>d</p></td></tr></table>", True),
         ('<div><h2>a</h2><p>b <a href="#x">c</a></p></div><p>d', True),  # one left open
-        ('<p id="x">a<ul><li>b</li></ul>c</p>', False),  # libxml2 closes the paragraph
-        ("<h2>a<table><tr><td>b</td></tr></table></h2>", False),
-        ('<p><a href="#x">a <a href="#y">b</a></a></p>', False),  # and a link in a link
-        ("<ul><li>a<li>b</li></ul>", False),
+        # Elements libxml2 closes where one starts that cannot be in them, read so.
+        ('<p id="x">a<ul><li>b</li></ul>c</p>', True),
+        ("<h2>a<table><tr><td>b</td></tr></table></h2>", True),
+        ('<p><a href="#x">a <a href="#y">b</a></a></p>', True),
+        ("<ul><li>a<li><li>b</li></ul>", True),  # as libxml2 stores an empty list item
+        ("<dl><dt>a<dd>b<dt>c</dl><select><option>d<option>e</select>", True),
+        ("<table><tr><td>a<td>b<tr><th>c</table><p>d<div>e</div>", True),
         ("<ul><li>a</ul><p><b>b</p>", True),  # end tags that close the elements left open
         ("<div><table><tr><td>a</div>", False),  # libxml2 leaves out the end tag of the div
+        ("<ul><ol><li>a</li></ol></ul>", False),  # libxml2 2.9 closes the first list
+        # Tags of the page's structure, which libxml2 drops or ends the body at.
+        ("<p>a</p><body><p>b</p>", False),
+        ("<p>a</p></html><p>b</p>", False),
+        # Content libxml2 2.14 reads as text, or 2.13 ends at a `</`.
+        ("<textarea><b>a</b></textarea>", False),
+        ("<xmp>a &amp; b</xmp>", False),
+        ("<textarea>a b</textarea><iframe src='/x'></iframe>", True),
+        ("<div><style>a</div>b</style></div>", False),
+        # What follows a void element libxml2 before 2.15 does not know as such is in it.
+        ("<p>a<wbr>b</p>", False),
+        ("<video><source src='/a'></video><p>a<wbr></p>", True),
+        ("<p>a<embed src='/x'></embed>b</p>", True),
+        ("<p>a<embed src='/x'></track>b</p>", False),  # only its own end tag closes it
     ],
 )
 def test_pages_libxml2_builds_as_written_are_well_nested(text: str, nested: bool) -> None:
     assert well_nested(text) is nested
 
 
+@pytest.mark.parametrize("end", [9, 40])
+def test_ids_around_places_past_what_their_reads_may_take_are_read_with_the_whole_text(
+    end: int,
+) -> None:
+    # Read from its `<`, the tag around the first place runs on over the second: read so
+    # again, it would take the text twice. The second place and the third are read as the
+    # whole text reads, as the tag around the first one and a paragraph.
+    tag = "<div x <i y " + "x " * 500 + ">"
+    text = tag + '<p id="bkmrk-a">a</p>'
+    places = [(0, 1, 2), (7, 8, end), (len(tag), len(tag) + 1, len(tag) + 2)]
+    assert ids_around(text, places) == {"bkmrk-a"}
+    assert ids_around(text, places[2:]) == {"bkmrk-a"}
+
+
 def test_start_tags_of_pages_libxml2_builds_otherwise_can_count_in_page_links_loosely() -> None:
-    sent = '<p id="bkmrk-x">a <ul><li>b</li></ul>c <a href="#">d</a></p><p>e</p>'
-    # libxml2 closes the paragraph at the list: the link is right in the body, and keeps
-    # its target, though written in the paragraph.
+    sent = '<div id="x"><table><tr><td>a</div><a href="#x">d</a></td></tr></table><p>e</p>'
+    # libxml2 leaves out the end tag of the division in the cell: the link is in the cell,
+    # and BookStack points it at the division's new id, though written after the division.
     stored = (
-        '<p id="bkmrk-x">a </p><ul id="bkmrk-b"><li>b</li></ul>c <a href="#" id="bkmrk-d">d</a>'
-        '<p id="bkmrk-e">e</p>'
+        '<div id="bkmrk-ade"><table><tr><td>a<a href="#bkmrk-ade">d</a></td></tr></table>'
+        "<p>e</p></div>"
     )
     assert start_tags(sent) != start_tags(stored)
     assert start_tags(sent, True) == start_tags(stored, True)
