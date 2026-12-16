@@ -7,6 +7,7 @@ tests/integration/test_images.py.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from email.message import Message
 from email.parser import BytesParser
 from typing import Any
@@ -16,7 +17,8 @@ import mcp_types
 import pytest
 from fastmcp import Client
 
-from bookstack_mcp.tools import discover_tools
+from bookstack_mcp.fetch.guarded import FetchedFile
+from bookstack_mcp.tools import discover_tools, images
 from bookstack_mcp.tools.images import (
     ImageDetails,
     list_images,
@@ -67,9 +69,10 @@ def image(image_id: int, page_id: int, name: str = "", extension: str = "png") -
 
 class Gallery(FakeBookStack):
     """Pages 10, 20 and 90 in books 1, 2 and 9, page 99 missing; images 11 (page 10), 21
-    (page 20), 91 (page 90, named `SECRET`) and 98 (on the missing page 99). The gallery list
-    answers `filter[id]` and `filter[uploaded_to]`; `data` holds each image's file, `details`
-    details that differ from the list."""
+    (page 20), 91 (page 90, named `SECRET`) and 98 (on the missing page 99). The page list
+    answers `filter[book_id]` and `sort` by id, the gallery list `filter[id]` and
+    `filter[uploaded_to]`; `data` holds each image's file, `details` details that differ from
+    the list."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -82,13 +85,27 @@ class Gallery(FakeBookStack):
         self.data: dict[int, bytes] = {11: PNG, 21: PNG, 91: PNG, 98: PNG}
         self.details: dict[int, dict[str, Any]] = {}
         """Details that differ from the list row, by image id."""
-        pages = {10: 1, 20: 2, 90: 9}
-        for page_id, book_id in pages.items():
-            self.add("GET", f"/api/pages/{page_id}", {"id": page_id, "book_id": book_id})
+        self.pages = {10: 1, 20: 2, 90: 9}
+        """The book of each page, by page id."""
+        for page_id, book_id in self.pages.items():
+            self.move_page(page_id, book_id)
         self.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
-        rows = [{"id": p, "book_id": b} for p, b in pages.items()]
-        self.add("GET", "/api/pages", {"data": rows, "total": len(rows)})
+        self.add("GET", "/api/pages", self.page_listing)
         self.add("GET", "/api/image-gallery", self.listing)
+
+    def move_page(self, page_id: int, book_id: int) -> None:
+        self.pages[page_id] = book_id
+        self.add("GET", f"/api/pages/{page_id}", {"id": page_id, "book_id": book_id})
+
+    def page_listing(self, request: httpx2.Request) -> dict[str, Any]:
+        params = request.url.params
+        book = params.get("filter[book_id]")
+        ids = sorted(p for p, b in self.pages.items() if book is None or str(b) == book)
+        if params.get("sort") == "-id":
+            ids.reverse()
+        offset, count = int(params.get("offset", "0")), int(params.get("count", "100"))
+        rows = [{"id": p, "book_id": self.pages[p]} for p in ids[offset : offset + count]]
+        return {"data": rows, "total": len(ids)}
 
     def listing(self, request: httpx2.Request) -> dict[str, Any]:
         params = request.url.params
@@ -125,6 +142,27 @@ def gallery() -> Gallery:
 @pytest.fixture
 def fake_bookstack(gallery: Gallery) -> FakeBookStack:
     return gallery
+
+
+class Fetches:
+    """Stands in for `fetch_image`: records each URL, runs `during` (a change to BookStack
+    while the fetch takes its time), and returns a PNG."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+        self.during: Callable[[], None] = lambda: None
+
+    async def __call__(self, url: str, *, max_bytes: int) -> FetchedFile:
+        self.urls.append(url)
+        self.during()
+        return FetchedFile(PNG, "image/png", "logo.png")
+
+
+@pytest.fixture
+def fetches(monkeypatch: pytest.MonkeyPatch) -> Fetches:
+    fake = Fetches()
+    monkeypatch.setattr(images, "fetch_image", fake)
+    return fake
 
 
 def server(make_server: MakeServer, **settings: Any) -> Any:
@@ -349,13 +387,34 @@ async def test_bad_upload_input_is_refused_before_any_request(
     assert gallery.requests == []
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        b64(PNG),
+        "!" * (4 * (len(PNG) - 1)),  # measured before decoding: not even read as base64
+    ],
+)
 async def test_upload_over_the_limit_is_refused_before_any_request(
-    make_server: MakeServer, gallery: Gallery
+    make_server: MakeServer, gallery: Gallery, source: str
 ) -> None:
     srv = server(make_server, max_upload_bytes=len(PNG) - 1)
-    message = await error(srv, "upload_image", page_id=20, source=b64(PNG))
+    message = await error(srv, "upload_image", page_id=20, source=source)
     assert message.startswith("The image is larger than this server's upload limit")
     assert gallery.requests == []
+
+
+async def test_upload_from_a_url_sends_the_fetched_file(
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+) -> None:
+    gallery.add("POST", "/api/image-gallery", image(50, 20, name="logo.png"))
+    result = await call(server(make_server), "upload_image", page_id=20, source=" https://x/l ")
+    assert fetches.urls == ["https://x/l"]
+    [post] = [r for r in gallery.requests if r.method == "POST"]
+    parts = multipart(post)
+    assert parts["name"].get_payload(decode=True) == b"logo.png"
+    assert parts["image"].get_filename() == "logo.png"
+    assert parts["image"].get_payload(decode=True) == PNG
+    assert result.structured_content["id"] == 50
 
 
 async def test_upload_from_a_url_with_url_fetch_off_is_refused(
@@ -457,32 +516,85 @@ async def test_list_images_keeps_only_images_on_pages_in_the_scope(
         assert "/api/image-gallery" not in sent(gallery, "GET")
 
 
-async def test_list_images_says_when_the_pages_were_too_many_to_check(
+def page_lists(gallery: Gallery) -> list[tuple[str | None, str | None]]:
+    """The `filter[book_id]` and `sort` of each request for the page list."""
+    params = [r.url.params for r in gallery.requests if r.url.path == "/api/pages"]
+    return [(p.get("filter[book_id]"), p.get("sort")) for p in params]
+
+
+async def test_list_images_reads_the_pages_of_each_book_in_the_scope(
     make_server: MakeServer, gallery: Gallery
 ) -> None:
-    def pages(request: httpx2.Request) -> dict[str, Any]:
-        offset = int(request.url.params.get("offset", "0"))
-        rows = [{"id": 10 if offset == 0 else 1000 + offset, "book_id": 1}] * 500
-        return {"data": rows, "total": 6000}
+    # 6000 pages outside the scope, then the newest page of all, in book 2, with an image.
+    gallery.pages.update(dict.fromkeys(range(1000, 7000), 9))
+    gallery.move_page(7000, 2)
+    gallery.images[71] = image(71, 7000)
+    result = await call(server(make_server, scope=SCOPE), "list_images")
+    assert [row["id"] for row in result.structured_content["images"]] == [71, 21, 11]
+    assert result.structured_content["total"] == 3
+    assert result.structured_content["notes"] == []  # nothing about pages outside the scope
+    assert page_lists(gallery) == [("1", "-id"), ("2", "-id")]
 
-    gallery.add("GET", "/api/pages", pages)
+
+async def test_list_images_says_when_a_book_has_too_many_pages_to_check(
+    make_server: MakeServer, gallery: Gallery
+) -> None:
+    gallery.pages.update(dict.fromkeys(range(1000, 7000), 2))  # after page 20, in book 2
     result = await call(server(make_server, scope=SCOPE), "list_images")
     assert [row["id"] for row in result.structured_content["images"]] == [11]
     [note] = result.structured_content["notes"]
-    assert note.startswith("BookStack lists more than 5000 pages; only images on the first 5000")
+    assert note.startswith("Book 2 has more than 5000 pages; only images on its 5000 newest pages")
+
+
+async def test_list_images_reads_the_instance_pages_newest_first_for_many_books(
+    make_server: MakeServer, gallery: Gallery
+) -> None:
+    books = [book for book in range(1, 13) if book != 9]  # 11 books, not book 9 (page 90)
+    scope = ",".join(f"book:{book}=read" for book in books)
+    gallery.pages.update(dict.fromkeys(range(1000, 7000), 13))
+    gallery.move_page(7000, 2)
+    gallery.images[71] = image(71, 7000)
+    gallery.images[72] = image(72, 6999, name=SECRET)  # among the newest pages, outside
+    result = await call(server(make_server, scope=scope), "list_images")
+    assert [row["id"] for row in result.structured_content["images"]] == [71]
+    assert SECRET not in str(result.content)
+    [note] = result.structured_content["notes"]
+    assert note.startswith("BookStack lists more than 5000 pages; only images on the 5000 newest")
+    assert set(page_lists(gallery)) == {(None, "-id")}
+
+
+async def test_list_images_says_when_the_images_were_too_many_to_check(
+    make_server: MakeServer, gallery: Gallery
+) -> None:
+    def listing(request: httpx2.Request) -> dict[str, Any]:
+        offset = int(request.url.params.get("offset", "0"))
+        rows = [{"id": 10_000 - offset - i, "uploaded_to": 10} for i in range(500)]
+        return {"data": rows, "total": 6000}
+
+    gallery.add("GET", "/api/image-gallery", listing)
+    result = await call(server(make_server, scope=SCOPE), "list_images")
+    assert [row["id"] for row in result.structured_content["images"]] == list(
+        range(10_000, 9980, -1)
+    )
+    assert result.structured_content["total"] == 5000
+    [note] = result.structured_content["notes"]
+    assert note.startswith("BookStack lists more than 5000 images; only the 5000 newest were")
 
 
 async def test_read_image_outside_fails_like_a_missing_one(
     make_server: MakeServer, gallery: Gallery
 ) -> None:
+    gallery.images[30] = image(30, 0)  # of no page
     srv = server(make_server, scope=SCOPE)
     outside = await error(srv, "read_image", id=91)
     on_missing_page = await error(srv, "read_image", id=98)
+    of_no_page = await error(srv, "read_image", id=30)
     missing = await error(srv, "read_image", id=5)
-    assert outside == on_missing_page == missing
+    assert outside == on_missing_page == of_no_page == missing
     assert outside.startswith(MISSING_IMAGE)
     assert SECRET not in outside
     assert not [p for p in sent(gallery, "GET") if p.startswith("/api/image-gallery/")]
+    assert "/api/pages/0" not in sent(gallery, "GET")
 
     inside = await call(srv, "read_image", id=11)
     assert inside.structured_content["returned"] == "image"
@@ -509,14 +621,30 @@ async def test_upload_to_a_read_book_is_refused_before_the_upload(
     assert sent(gallery, "POST") == []
 
 
+URL = "https://img.example/a.png"
+
+
 async def test_upload_outside_fails_like_a_missing_page_without_fetching(
-    make_server: MakeServer, gallery: Gallery
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
 ) -> None:
     srv = server(make_server, scope=SCOPE)
-    outside = await error(srv, "upload_image", page_id=90, source="https://img.example/a.png")
-    missing = await error(srv, "upload_image", page_id=99, source="https://img.example/a.png")
+    read_only = await error(srv, "upload_image", page_id=10, source=URL)
+    outside = await error(srv, "upload_image", page_id=90, source=URL)
+    missing = await error(srv, "upload_image", page_id=99, source=URL)
+    assert read_only.startswith("Book 1 is read-only for this server")
     assert outside == missing
     assert outside.startswith("BookStack error (HTTP 404): Page not found.")
+    assert fetches.urls == []
+    assert sent(gallery, "POST") == []
+
+
+async def test_upload_from_a_url_checks_the_scope_again_after_the_fetch(
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+) -> None:
+    fetches.during = lambda: gallery.move_page(20, 9)  # out of the scope while fetching
+    message = await error(server(make_server, scope=SCOPE), "upload_image", page_id=20, source=URL)
+    assert message.startswith("BookStack error (HTTP 404): Page not found.")
+    assert fetches.urls == [URL]
     assert sent(gallery, "POST") == []
 
 
@@ -535,3 +663,52 @@ async def test_update_image_on_a_read_book_or_outside_is_refused_before_writing(
     gallery.add("POST", "/api/image-gallery/21", image(21, 20, name="New"))
     written = await call(srv, "update_image", id=21, name="New")
     assert written.structured_content["name"] == "New"
+
+
+async def test_update_image_from_a_url_on_a_read_book_or_outside_is_refused_without_fetching(
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+) -> None:
+    srv = server(make_server, scope=SCOPE)
+    read_only = await error(srv, "update_image", id=11, source=URL)
+    outside = await error(srv, "update_image", id=91, source=URL)
+    assert read_only.startswith("Book 1 is read-only for this server")
+    assert outside == await error(srv, "update_image", id=5, source=URL)
+    assert outside.startswith(MISSING_IMAGE)
+    assert SECRET not in outside
+    assert fetches.urls == []
+    assert sent(gallery, "POST") == []
+
+
+async def test_update_image_from_a_url_replaces_the_file(
+    make_server: MakeServer, gallery: Gallery, fetches: Fetches
+) -> None:
+    gallery.add("POST", "/api/image-gallery/21", image(21, 20))
+    await call(server(make_server, scope=SCOPE), "update_image", id=21, source=URL)
+    assert fetches.urls == [URL]
+    [post] = [r for r in gallery.requests if r.method == "POST"]
+    parts = multipart(post)
+    assert parts["_method"].get_payload(decode=True) == b"PUT"
+    assert parts["image"].get_filename() == "image.png"
+    assert parts["image"].get_payload(decode=True) == PNG
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (lambda g: g.move_page(20, 1), "Book 1 is read-only for this server"),
+        (lambda g: g.images[21].update(uploaded_to=90), MISSING_IMAGE),
+    ],
+    ids=["page-into-a-read-book", "image-onto-a-page-outside"],
+)
+async def test_update_image_from_a_url_checks_the_scope_again_after_the_fetch(
+    make_server: MakeServer,
+    gallery: Gallery,
+    fetches: Fetches,
+    change: Callable[[Gallery], None],
+    expected: str,
+) -> None:
+    fetches.during = lambda: change(gallery)
+    message = await error(server(make_server, scope=SCOPE), "update_image", id=21, source=URL)
+    assert message.startswith(expected)
+    assert fetches.urls == [URL]
+    assert sent(gallery, "POST") == []

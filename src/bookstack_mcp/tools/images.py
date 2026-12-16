@@ -12,7 +12,7 @@ import base64
 import binascii
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -40,7 +40,7 @@ from bookstack_mcp.fetch.guarded import (
     require_url_fetch,
     sniff_image,
 )
-from bookstack_mcp.scope import not_found
+from bookstack_mcp.scope import SCAN_MAX_REQUESTS, not_found
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.browse import escape_like
 
@@ -49,6 +49,9 @@ MAX_BYTES_LIMIT = 10_000_000
 """The hard cap of `read_image`'s `max_bytes`."""
 MAX_NAME_CHARS = 180
 """BookStack's longest image name."""
+BOOKS_READ_ONE_BY_ONE = SCAN_MAX_REQUESTS
+"""Most books in the scope whose pages `list_images` reads book by book; at one request per
+book of up to 500 pages, no more than one read of the instance's page list takes."""
 
 URL_COLUMN_CHARS = 191
 """How long an image's stored `url` may be: BookStack makes its string columns 191 characters
@@ -178,18 +181,7 @@ async def _scoped_images(
     readable = await deps.scope.readable_books()
     if not readable:
         return [], 0, []
-    pages = await deps.scope.scan_list(
-        PAGES_LIST.path(), keep=lambda row: _book_id(row) in readable, sort="id"
-    )
-    page_ids = {page_id for row in pages.rows if (page_id := _id(row.get("id"))) is not None}
-    notes: list[str] = []
-    if not pages.complete:
-        notes.append(
-            f"BookStack lists more than {pages.read} pages; only images on the first "
-            f"{pages.read} by id were checked against BOOKSTACK_MCP_SCOPE, so images on later "
-            "pages in the scope are not listed, and the total counts only those found. Use "
-            "page_id for one page."
-        )
+    page_ids, notes = await _scoped_pages(deps, readable)
     if not page_ids:
         return [], 0, notes
     images = await deps.scope.scan_list(
@@ -205,6 +197,49 @@ async def _scoped_images(
             "listed, and the total counts only those found. Use page_id or name_contains."
         )
     return images.rows[offset : offset + count], len(images.rows), notes
+
+
+async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int], list[str]]:
+    """The ids of the pages in the books `readable`, and notes on what a bound left unchecked.
+
+    Up to `BOOKS_READ_ONE_BY_ONE` books are read one at a time (`filter[book_id]`), so pages
+    outside the scope take no part in the bound; for more, the instance's page list is read
+    and filtered. Each list is read newest first, so a bound leaves out the oldest pages.
+    """
+    page_ids: set[int] = set()
+    notes: list[str] = []
+    if len(readable) <= BOOKS_READ_ONE_BY_ONE:
+        for book_id in sorted(readable):
+            pages = await deps.scope.scan_list(
+                PAGES_LIST.path(),
+                keep=_in_book(book_id),
+                sort="-id",
+                filters={"book_id": book_id},
+            )
+            page_ids |= {i for row in pages.rows if (i := _id(row.get("id"))) is not None}
+            if not pages.complete:
+                notes.append(
+                    f"Book {book_id} has more than {pages.read} pages; only images on its "
+                    f"{pages.read} newest pages were checked, so images on its older pages are "
+                    "not listed, and the total counts only those found. Use page_id for one page."
+                )
+        return page_ids, notes
+    pages = await deps.scope.scan_list(
+        PAGES_LIST.path(), keep=lambda row: _book_id(row) in readable, sort="-id"
+    )
+    page_ids = {i for row in pages.rows if (i := _id(row.get("id"))) is not None}
+    if not pages.complete:
+        notes.append(
+            f"BookStack lists more than {pages.read} pages; only images on the {pages.read} "
+            "newest were checked against BOOKSTACK_MCP_SCOPE, so images on older pages in the "
+            "scope are not listed, and the total counts only those found. Use page_id for one "
+            "page."
+        )
+    return page_ids, notes
+
+
+def _in_book(book_id: int) -> Callable[[Mapping[str, Any]], bool]:
+    return lambda row: _book_id(row) == book_id
 
 
 # -- read_image ------------------------------------------------------------------------
@@ -384,6 +419,9 @@ async def upload_image(
         _check_type(type, inline.kind)
     await deps.scope.page(page_id, write=True)
     image = inline or await _fetch(deps, source)
+    if inline is None and deps.scope.active:
+        # A fetch may take up to half a minute: the page may have left the scope meanwhile.
+        await deps.scope.page(page_id, write=True)
     _check_type(type, image.kind)
     name = name or image.filename or f"image.{image.kind.extensions[0]}"
     filename = upload_filename(name, image.kind, deps.links.base_url)
@@ -413,6 +451,11 @@ def upload_filename(name: str, kind: ImageType, base_url: str) -> str:
     as this one, keeps the stored length known: the stem is cut to fit that URL after
     `base_url`, and to `MAX_FILE_STEM`. Letters with accents lose them, other scripts are left
     out; a stem with nothing left is `image`.
+
+    `base_url` is BookStack's own URL. With `STORAGE_URL` set, or images on S3, BookStack
+    starts image URLs with that base instead (`ImageStorage::getPublicBaseUrl`), which this
+    server does not know; a longer one leaves less room than counted, and `upload_image` notes
+    a stored URL that was cut.
     """
     extension = kind.extensions[0]
     stem, dot, suffix = name.rpartition(".")
@@ -464,6 +507,11 @@ async def update_image(
         form["name"] = name
     if source is not None:
         image = inline or await _fetch(deps, source)
+        if inline is None and deps.scope.active:
+            # A fetch may take up to half a minute: the image or its page may have left the
+            # scope meanwhile.
+            stored = await _listed(deps, id)
+            await _require_page(deps, stored, write=True)
         extension = _stored_extension(stored, id, image.kind)
         files["image"] = (f"image.{extension}", image.data, image.kind.mime_type)
     updated = await deps.client.post_multipart(
