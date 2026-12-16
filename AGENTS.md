@@ -36,7 +36,7 @@ Tests:
   The `bookstack` fixture starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875) and provisions admin and viewer API tokens. `bookstack` and `admin_client` are in `tests/conftest.py`, shared with `tests/contract/`; `viewer_client`, `sandbox_book`, `tinker` and the helpers are in `tests/integration/conftest.py`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
 - `tests/contract/` checks `client/endpoints.py` against the API docs of a real BookStack (`GET /api/docs.json`), on the same fixture.
 - `tests/keycloak/` checks the HTTP transport's token checks against a real Keycloak (`RUN_KEYCLOAK=1`, with Keycloak on `localhost:8080` and the realms in `tests/keycloak/realms` imported; see the Keycloak job in `.github/workflows/integration.yml`). `tests/protocol/test_http.py` covers the same with tokens signed by a local key.
-- `tests/image/` smoke-tests the Docker image as a running container (`RUN_IMAGE=1`; see the image job in `.github/workflows/integration.yml`, which starts it with the BookStack fixture and the Keycloak test realm).
+- `tests/image/` smoke-tests the Docker image as a running container, and `deploy/compose.yml` through its Caddy (`RUN_IMAGE=1`; see the image job in `.github/workflows/integration.yml`, which starts both with the BookStack fixture, the image also with the Keycloak test realm).
 
 ## Commands
 

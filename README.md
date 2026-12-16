@@ -196,22 +196,31 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
 
 1. **BookStack.** Create the service account, its role and an API token as in [Prepare BookStack](#1-prepare-bookstack). Everyone who signs in acts as this one account (see the [security model](#security-model)).
-2. **Secrets.** Create `deploy/secrets/` (it is git-ignored) with the token ID in `bookstack_token_id` and the secret in `bookstack_token_secret`, then let only the container's user read them:
+2. **Secrets.** Write the token ID and secret to files in `deploy/secrets/` (it is git-ignored) that only the container's user, uid 10001, may read. In bash or zsh, from the repository's root:
 
-   ```sh
+   ```bash
+   install -d -m 700 deploy/secrets
+   (
+     umask 077
+     printf 'Token ID: '; read -rs id; echo; printf '%s\n' "$id" > deploy/secrets/bookstack_token_id
+     printf 'Token secret: '; read -rs secret; echo; printf '%s\n' "$secret" > deploy/secrets/bookstack_token_secret
+   )
    chmod 400 deploy/secrets/* && sudo chown 10001:10001 deploy/secrets/*
    ```
 
+   Under rootless Docker, with `userns-remap` or in Docker Desktop, uid 10001 on the host is not uid 10001 in the container: in place of the last line, run `chmod 444 deploy/secrets/*`. The directory, mode 700, still keeps other users of the host out.
+
 3. **Keycloak.** Set up the realm as in [Set up the Keycloak realm](#set-up-the-keycloak-realm), with the public URL as the audience.
 4. **Configure.** In `deploy/compose.yml`, set `BOOKSTACK_URL`, `BOOKSTACK_MCP_PUBLIC_URL`, `BOOKSTACK_MCP_OAUTH_ISSUER` and any other [setting](#configuration). In `deploy/Caddyfile`, put the public URL's host name in place of `mcp.example.com`, and point that name at the Docker host, with ports 80 and 443 open.
-5. **Start it** from the repository's root:
+5. **Start it** from the repository's root: build the image, test the BookStack settings with `check`, then start the server and Caddy.
 
    ```sh
-   docker compose -f deploy/compose.yml up -d --build
+   docker compose -f deploy/compose.yml build
    docker compose -f deploy/compose.yml run --rm bookstack-mcp check
+   docker compose -f deploy/compose.yml up -d
    ```
 
-   `check` tests the BookStack settings, and `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
+   `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers, and `docker compose -f deploy/compose.yml logs bookstack-mcp` shows its log. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
 
 ### Security model
 
