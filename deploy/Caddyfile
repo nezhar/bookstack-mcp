@@ -1,0 +1,5 @@
+# Caddy gets and renews the certificate for this name by itself: point the name at this host and
+# keep ports 80 and 443 open. It passes the Host header on and sets X-Forwarded-Proto.
+mcp.example.com {
+	reverse_proxy bookstack-mcp:8000
+}
