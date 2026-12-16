@@ -332,6 +332,26 @@ async def test_png_from_a_public_address() -> None:
     assert request.headers["Connection"] == "close"
 
 
+async def test_requests_carry_no_credentials_or_cookies_even_after_a_redirect() -> None:
+    """The fetcher sends its own fixed headers only: never the BookStack token, and no cookie
+    a host it was sent to sets for the next one."""
+    resolver = FakeResolver({"a.example": [PUBLIC], "b.example": [PUBLIC_2]})
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.headers["Host"] == "a.example":
+            return httpx2.Response(
+                302,
+                headers={"Location": "https://b.example/cat.png", "Set-Cookie": "session=abc"},
+            )
+        return png(request)
+
+    transport = FakeTransport(handler)
+    await fetch_image("https://a.example/start", resolver=resolver, transport_factory=transport)
+    assert [set(request.headers) for request in transport.requests] == [
+        {"host", "user-agent", "accept", "accept-encoding", "connection"}
+    ] * 2
+
+
 async def test_connection_pinned_for_an_international_name() -> None:
     resolver = FakeResolver({"xn--bcher-kva.example": [PUBLIC_V6]})
     transport = FakeTransport(png)
