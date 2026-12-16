@@ -6,6 +6,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # New python:3.12-slim digests only (patches, Debian fixes); 3.13 is a change of its own.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: docker-compose
     directory: /deploy
     schedule:
