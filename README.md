@@ -176,6 +176,8 @@ BOOKSTACK_MCP_OAUTH_ISSUER=https://keycloak.example.com/realms/example \
   uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 ```
 
+To run it in Docker instead, see [Deploy with Docker](#deploy-with-docker).
+
 The server speaks plain HTTP on `BOOKSTACK_MCP_HOST` and `BOOKSTACK_MCP_PORT` (`127.0.0.1:8000`). Put a reverse proxy in front of it that terminates TLS for the public URL and passes the `Host` header on, or name the host the proxy sends in `BOOKSTACK_MCP_ALLOWED_HOSTS`. Serve it at the root of a host name of its own: the OAuth metadata lives at `/.well-known/oauth-protected-resource/mcp` on that host. The server trusts `X-Forwarded-Proto` and `X-Forwarded-For` only from the addresses in `FORWARDED_ALLOW_IPS` (uvicorn's setting, `127.0.0.1,::1` by default); when the proxy runs elsewhere, set it to the proxy's address. Otherwise the one redirect the server sends, from `/mcp/` to `/mcp` (307), points at `http://`; clients should use the URL without a trailing slash either way.
 
 `GET /health` answers without a token: `200 {"status": "ok"}` when BookStack answered `/api/system` at the last check, `503 {"status": "unavailable"}` otherwise. It asks BookStack at most once every 10 seconds, however often it is called, and says nothing else. Those requests count towards BookStack's `API_REQUESTS_PER_MIN` for the token's user, but not towards `BOOKSTACK_MCP_REQUESTS_PER_MINUTE`.
@@ -188,6 +190,28 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 2. **`openid` and `sub`.** Clients ask for the `openid` scope, which the server requires. It does not bring the user: in Keycloak 26 the realm's built-in `basic` client scope adds `sub` to access tokens. Keep `basic` as a default scope; the server refuses tokens without `sub`.
 3. **Clients.** MCP clients that register themselves need Keycloak 26.6 or later (dynamic client registration with the fix for MCP clients). Under Clients, Client registration, the anonymous access policies decide who may register: "Trusted Hosts" lists the hosts registration requests may come from and the redirect URIs clients may use, and "Allowed Client Scopes" must allow the audience scope when it is not a realm default. Keep the "Consent Required" policy, so that each user confirms a self-registered client before it gets a token, and narrow "Trusted Hosts" to the hosts and redirect URIs of the clients you expect: with the audience scope as a realm default, any client that registers itself gets tokens for the server, and with them the shared BookStack account, once one user consents. Without dynamic registration, create an OpenID Connect client for each MCP client that lets you enter a client id, with the standard flow and the client's redirect URI.
 4. **Users.** Every user who can sign in to the realm through one of those clients can use the server. Use a realm of its own for the server, or restrict sign-in for its clients in Keycloak, to narrow that.
+
+### Deploy with Docker
+
+The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
+
+1. **BookStack.** Create the service account, its role and an API token as in [Prepare BookStack](#1-prepare-bookstack). Everyone who signs in acts as this one account (see the [security model](#security-model)).
+2. **Secrets.** Create `deploy/secrets/` (it is git-ignored) with the token ID in `bookstack_token_id` and the secret in `bookstack_token_secret`, then let only the container's user read them:
+
+   ```sh
+   chmod 400 deploy/secrets/* && sudo chown 10001:10001 deploy/secrets/*
+   ```
+
+3. **Keycloak.** Set up the realm as in [Set up the Keycloak realm](#set-up-the-keycloak-realm), with the public URL as the audience.
+4. **Configure.** In `deploy/compose.yml`, set `BOOKSTACK_URL`, `BOOKSTACK_MCP_PUBLIC_URL`, `BOOKSTACK_MCP_OAUTH_ISSUER` and any other [setting](#configuration). In `deploy/Caddyfile`, put the public URL's host name in place of `mcp.example.com`, and point that name at the Docker host, with ports 80 and 443 open.
+5. **Start it** from the repository's root:
+
+   ```sh
+   docker compose -f deploy/compose.yml up -d --build
+   docker compose -f deploy/compose.yml run --rm bookstack-mcp check
+   ```
+
+   `check` tests the BookStack settings, and `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
 
 ### Security model
 
