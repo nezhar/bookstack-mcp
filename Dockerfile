@@ -3,11 +3,13 @@
 # BOOKSTACK_TOKEN_SECRET_FILE for Docker secrets), BOOKSTACK_MCP_PUBLIC_URL and
 # BOOKSTACK_MCP_OAUTH_ISSUER; see "Deploy with Docker" in the README and deploy/compose.yml.
 #
-# Base images are pinned by digest: change a tag and its digest together.
+# Base images are pinned by digest: change a tag and its digest together (Dependabot does).
+
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /usr/local/bin/uv
+COPY --from=uv /uv /usr/local/bin/uv
 
 # Byte-compile while installing, as the runtime's read-only filesystem keeps Python from writing
 # .pyc files; use the image's Python, never a downloaded one; copy out of the cache mount, which
@@ -20,17 +22,19 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # The dependencies first, in a layer that only a change to uv.lock or pyproject.toml rebuilds.
+# --locked: fail if uv.lock does not match pyproject.toml.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-dev --no-install-project
+    uv sync --locked --no-dev --no-install-project
 
 # Then the project, installed as a package rather than editable, so /app/.venv is all the
-# runtime needs.
+# runtime needs. uv leaves a world-writable lock file in the environment; it is not needed.
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable
+    uv sync --locked --no-dev --no-editable \
+    && rm -f /app/.venv/.lock
 
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
@@ -40,7 +44,10 @@ LABEL org.opencontainers.image.title="bookstack-mcp" \
       org.opencontainers.image.source="https://github.com/nezhar/bookstack-mcp" \
       org.opencontainers.image.licenses="MIT"
 
-RUN groupadd --gid 10001 bookstack-mcp \
+# The base image ships the standard library without .pyc files, and the read-only root keeps
+# Python from writing them, so every start would compile it again: compile it once here.
+RUN python -m compileall -q -j 0 /usr/local/lib/python3.12 \
+    && groupadd --gid 10001 bookstack-mcp \
     && useradd --no-log-init --uid 10001 --gid 10001 \
        --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin bookstack-mcp
 
@@ -58,8 +65,9 @@ WORKDIR /app
 USER 10001:10001
 EXPOSE 8000
 
-# No proxy for the check itself, whatever HTTP_PROXY says: it asks the server on loopback.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request as r; r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:%s/health' % os.environ.get('BOOKSTACK_MCP_PORT', '8000'), timeout=4)"]
+# Asks the server on 127.0.0.1, so BOOKSTACK_MCP_HOST must include it (0.0.0.0 does), and past
+# any HTTP_PROXY. Its timeout leaves room for /health's own 5 s check of BookStack.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request as r; r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:%s/health' % os.environ.get('BOOKSTACK_MCP_PORT', '8000'), timeout=8)"]
 
 ENTRYPOINT ["bookstack-mcp"]

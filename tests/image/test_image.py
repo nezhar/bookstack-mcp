@@ -159,10 +159,15 @@ def test_docker_healthcheck_turns_healthy() -> None:
 
 def test_image_holds_the_package_but_no_dev_tools_compilers_or_uv_cache() -> None:
     """In a fresh container of the image, as root with Docker's default capabilities, so that
-    nothing is hidden by file permissions. A uv cache holds `archive-v0` (unpacked wheels)."""
+    nothing is hidden by file permissions. Printed only when something is wrong: a tool found,
+    a uv cache (it holds `archive-v0`, unpacked wheels), a file under /app anyone may write,
+    the project's sources, the standard library without bytecode."""
     script = (
         "for tool in gcc cc c++ g++ clang make uv uvx pytest ruff mypy; do command -v $tool; done; "
         "find / -xdev -type d \\( -path '*/.cache/uv' -o -name 'archive-v[0-9]*' \\) -print; "
+        "find /app ! -type l -perm -o+w -print; "
+        "test -e /app/src && echo /app/src; "
+        "test -e /usr/local/lib/python3.12/__pycache__/os.cpython-312.pyc || echo no stdlib .pyc; "
         "python -c 'import bookstack_mcp; print(bookstack_mcp.__file__)'; "
         "bookstack-mcp --version"
     )
