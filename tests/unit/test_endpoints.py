@@ -247,3 +247,26 @@ def test_the_registry_takes_only_yes_or_no_features(gates: dict[str, Any]) -> No
     # `Features.markdown` holds the version's markdown rules: it is no feature an endpoint needs.
     with pytest.raises(ValueError, match="are not yes-or-no Features fields"):
         endpoints._add("GET", "api/not-registered", ("name",), **gates)
+
+
+def test_the_registry_reaches_no_accounts_permissions_or_recovery_data() -> None:
+    """Every request the server sends is in the registry (`RegistryCheck` holds the protocol
+    tests to it). It reaches no users, roles, permissions, audit log, imports or recycle bin,
+    changes no revision, and deletes only the four kinds `delete_item` takes."""
+    off_limits = (
+        "api/users",
+        "api/roles",
+        "api/content-permissions",
+        "api/audit-log",
+        "api/imports",
+        "api/recycle-bin",
+    )
+    assert [str(e) for e in ENDPOINTS if e.uri.startswith(off_limits)] == []
+    revisions = {str(e) for e in ENDPOINTS if e.uri.startswith("api/revisions")}
+    assert revisions == {"GET api/revisions", "GET api/revisions/{id}"}
+    assert sorted(str(e) for e in ENDPOINTS if e.method == "DELETE") == [
+        "DELETE api/books/{id}",
+        "DELETE api/chapters/{id}",
+        "DELETE api/pages/{id}",
+        "DELETE api/shelves/{id}",
+    ]
