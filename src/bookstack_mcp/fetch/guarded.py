@@ -69,8 +69,9 @@ as 50,000 KiB."""
 MAX_REDIRECTS = 3
 
 CONNECT_TRY_S = 5.0
-"""The longest one address may take to connect (TCP and TLS) while another is left to try; at
-most half of the time left, so that the later addresses get a share."""
+"""The longest one address may take to connect, TCP and TLS together, while another is left to
+try; at most half of the time left, so that the later addresses get a share. httpcore2 applies
+its connect timeout to the TCP connect and to the TLS handshake each, so each gets half."""
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -78,7 +79,9 @@ Resolver = Callable[[str, int], Awaitable[Sequence[str]]]
 """Resolves a host name and port to IP addresses, as text, in the order to try them."""
 
 TransportFactory = Callable[[], httpx2.AsyncBaseTransport]
-"""Makes the transport for one request; `fetch_image` closes it after the request."""
+"""Makes the transport for one request; `fetch_image` closes it after the request. It must
+return a new transport on every call: one handed out to several fetches is closed by the first
+to finish, and the others fail."""
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _PORTS = frozenset({None, 80, 443})
@@ -202,7 +205,8 @@ async def fetch_image(
     `timeout_s` bounds the whole fetch, redirects included. `resolver` and `transport_factory`
     exist for tests. Each request gets a new transport, by default `httpx2.AsyncHTTPTransport()`,
     closed after it, so that no connection is ever reused: a connection is pooled by address,
-    and its certificate was checked for one host name only. Raises `FetchError`.
+    and its certificate was checked for one host name only. A `transport_factory` must
+    therefore return a new transport on every call, never a shared one. Raises `FetchError`.
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be at least 1")
@@ -360,8 +364,8 @@ async def _send(
         left = max(deadline - loop.time(), 0.001)
         last = index == len(addresses) - 1
         timeouts = dict.fromkeys(("connect", "read", "write", "pool"), left)
-        if not last:
-            timeouts["connect"] = min(CONNECT_TRY_S, left / 2)
+        if not last:  # halved: httpcore2 gives the TCP connect and the TLS handshake each this
+            timeouts["connect"] = min(CONNECT_TRY_S, left / 2) / 2
         extensions: dict[str, object] = {"timeout": timeouts}
         if url.scheme == "https":
             extensions["sni_hostname"] = host

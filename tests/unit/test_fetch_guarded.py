@@ -15,6 +15,7 @@ import httpx2
 import pytest
 
 from bookstack_mcp.config import Settings
+from bookstack_mcp.fetch import guarded
 from bookstack_mcp.fetch.guarded import (
     DEFAULT_MAX_BYTES,
     FetchedFile,
@@ -466,9 +467,33 @@ async def test_connect_time_kept_for_later_addresses() -> None:
     transport = FakeTransport(handler)
     await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
     timeouts = [r.extensions["timeout"] for r in transport.requests]
-    assert [t["connect"] for t in timeouts[:2]] == [5, 5]  # a few seconds each to connect
+    # 5 s each to connect, half for the TCP connect and half for the TLS handshake
+    assert [t["connect"] for t in timeouts[:2]] == [2.5, 2.5]
     assert all(t["read"] > 29 for t in timeouts)
     assert timeouts[2]["connect"] > 29  # the last address may take all that is left
+
+
+async def test_connect_cap_covers_tcp_and_tls_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    # httpcore2 gives the TCP connect and the TLS handshake the connect timeout each: a TCP
+    # connect just within it, then a stalled handshake, must still leave the address in time.
+    monkeypatch.setattr(guarded, "CONNECT_TRY_S", 0.4)
+    loop = asyncio.get_running_loop()
+    started: list[float] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        started.append(loop.time())
+        if request.url.host == PUBLIC_V6:
+            connect = request.extensions["timeout"]["connect"]
+            await asyncio.sleep(connect * 0.8)  # TCP
+            await asyncio.sleep(connect)  # TLS, stalled
+            raise httpx2.ConnectTimeout("timed out")
+        return png(request)
+
+    resolver = FakeResolver({"img.example": [PUBLIC_V6, PUBLIC]})
+    transport = FakeTransport(handler)
+    await fetch_image("https://img.example/cat.png", resolver=resolver, transport_factory=transport)
+    assert [r.url.host for r in transport.requests] == [PUBLIC_V6, PUBLIC]
+    assert started[1] - started[0] < 0.5  # 0.36 s here; 0.72 s with the cap for each phase
 
 
 async def test_connect_timeout_on_every_address() -> None:

@@ -21,9 +21,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from bookstack_mcp.fetch import guarded
 from bookstack_mcp.fetch.guarded import FetchedFile, FetchError, fetch_image
 
 PUBLIC = "93.184.215.14"
+PUBLIC_V6 = "2606:4700:4700::1111"
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(24)
 
 
@@ -240,3 +242,51 @@ async def test_no_connection_reused_even_from_a_transport_left_open(server: Serv
     assert str(info.value) == "The TLS certificate of other.example could not be verified."
     assert server.server_names == ["img.example", "other.example"]
     assert server.hosts == ["img.example"]
+
+
+async def test_stalled_tls_handshake_gives_way_within_the_connect_cap(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # httpx2 bounds the TLS handshake by the connect timeout, as it does the TCP connect, so
+    # each gets half the cap: an address that takes the connection but never answers the
+    # handshake gives way to the next one within the cap, not twice it.
+    monkeypatch.setattr(guarded, "CONNECT_TRY_S", 1.0)
+    loop = asyncio.get_running_loop()
+    stalled: list[asyncio.StreamWriter] = []
+    tries: list[tuple[str, float]] = []
+
+    async def stall(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        stalled.append(writer)
+        await reader.read()  # never answers; returns when the client gives up
+
+    class Routed(httpx2.AsyncBaseTransport):
+        """The IPv6 address to the silent server, the other to the test server."""
+
+        def __init__(self) -> None:
+            self.inner = httpx2.AsyncHTTPTransport(verify=server.client_context)
+
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            tries.append((request.url.host, loop.time()))
+            port = silent_port if request.url.host == PUBLIC_V6 else server.port
+            request.url = request.url.copy_with(host="127.0.0.1", port=port)
+            return await self.inner.handle_async_request(request)
+
+        async def aclose(self) -> None:
+            await self.inner.aclose()
+
+    async def both(host: str, port: int) -> Sequence[str]:
+        return [PUBLIC_V6, PUBLIC]
+
+    silent = await asyncio.start_server(stall, "127.0.0.1", 0)
+    silent_port = silent.sockets[0].getsockname()[1]
+    async with silent:
+        try:
+            fetched = await fetch_image(
+                "https://img.example/cat.png", resolver=both, transport_factory=Routed
+            )
+        finally:
+            for writer in stalled:
+                writer.close()
+    assert fetched.content == PNG
+    assert [host for host, _ in tries] == [PUBLIC_V6, PUBLIC]
+    assert tries[1][1] - tries[0][1] < 0.8  # 0.5 s for the handshake; 1 s before the halving
