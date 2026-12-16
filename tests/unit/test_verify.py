@@ -1219,6 +1219,44 @@ def test_chained_html_edits_that_write_an_id_after_another_space_verify(
     assert not verify(before.replace("Other", "Changed"), "html", checks).verified
 
 
+# libxml2 up to 2.13 drops control characters from a value: the id it keeps is not the one
+# written.
+@pytest.mark.parametrize("written", ['id="bkmrk-n1\x01"', "id=bkmrk-n1\v"])
+def test_chained_html_edits_that_write_an_id_with_a_control_character_verify(
+    written: str,
+) -> None:
+    before = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-other">Other</p>'
+    edits = [Edit("Intro</p>", f"Intro</p><p {written}>New</p>"), Edit("Other", "Changed")]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    new = '<p id="bkmrk-intro">Intro</p><p id="bkmrk-n1">New</p>'
+    assert verify(f'{new}<p id="bkmrk-other">Changed</p>', "html", checks).verified
+    assert not verify(f'{new}<p id="bkmrk-other">Other</p>', "html", checks).verified
+    assert not verify(before.replace("Other", "Changed"), "html", checks).verified
+
+
+@pytest.mark.parametrize(
+    ("attribute", "stored"), [("", ""), (" class=x", ' class="x"'), (' title=a"b', " title='a\"b'")]
+)
+def test_chained_html_edit_lost_that_cuts_into_an_id_without_quotes_is_unverified(
+    attribute: str, stored: str
+) -> None:
+    before = '<h2 id="bkmrk-a">A</h2><p id="bkmrk-b">B</p>'
+    # The second edit cuts into an id the first wrote without quotes: libxml2 reads it on to
+    # the `>` of the end tag, `<` and all.
+    edits = [
+        Edit("B</p>", f"B</p><p{attribute} id=bkmrk-n10>Setup here</p>"),
+        Edit("0>Setup h", ""),
+        Edit("A</h2>", "Other</h2>"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    other = '<h2 id="bkmrk-a">Other</h2><p id="bkmrk-b">B</p>'
+    assert verify(f'{other}<p{stored} id="bkmrk-n1ere&lt;/p"></p>', "html", checks).verified
+    # The first two edits were not stored: the id is all that shows them.
+    assert not verify(other, "html", checks).verified
+
+
 @pytest.mark.parametrize("reference", ["&#", "&#;", "&#x;", "&#a;"])
 def test_chained_html_edits_beside_a_reference_to_no_number_are_checked(reference: str) -> None:
     # libxml2 up to 2.13 drops the `&#` (and an `x` and `;` right after it): the text around

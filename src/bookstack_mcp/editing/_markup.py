@@ -192,12 +192,17 @@ _PLAIN_TAG = re.compile(
     rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
 )
 # A start tag up to its id, where libxml2 reads that id as it is written: a name, then
-# attributes parted as in ``_PLAIN_TAG`` (but none an id, and a quoted value may hold a `<`),
-# then the id. Not so after a slash, say: up to 2.13 libxml2 drops ``/id="…"``.
+# attributes parted as in ``_PLAIN_TAG``, but none an id, a quoted value may hold a `<`, and
+# one without quotes runs on to a blank or the `>`, over `<`, quotes and all (not over any
+# other space, which libxml2 versions or ``_tokens`` read otherwise); then the id, without
+# the control characters that libxml2 up to 2.13 drops from a value. Not so after a slash,
+# say: up to 2.13 libxml2 drops ``/id="…"``.
 _PLAIN_ID = re.compile(
     rf"<[A-Za-z][A-Za-z0-9_:.-]*(?:{_BLANK}+(?!id(?![A-Za-z0-9_:.-]))[A-Za-z_:][A-Za-z0-9_:.-]*"
-    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>])))?)*"
-    rf"{_BLANK}+id{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+(?![^\s>]))",
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s>\"'][^\s>]*(?![^ \t\n\r>])))?)*"
+    rf"{_BLANK}+id{_BLANK}*={_BLANK}*"
+    r"(?:\"[^\"\x00-\x08\x0b\x0c\x0e-\x1f]*\"|'[^'\x00-\x08\x0b\x0c\x0e-\x1f]*'"
+    r"|[^\s\x00-\x1f>\"'][^\s\x00-\x1f>]*(?![^ \t\n\r>]))",
     re.IGNORECASE,
 )
 
