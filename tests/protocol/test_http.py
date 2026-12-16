@@ -113,6 +113,7 @@ def make_token(realm_key: RSAKey) -> MakeToken:
             "sub": "4f1c2a9e-user",
             "azp": "desktop-client",
             "scope": "openid profile email",
+            "typ": "Bearer",
             "iat": now,
             "exp": now + 300,
         }
@@ -292,6 +293,84 @@ async def test_audience_can_be_set(serve_http: ServeHttp, make_token: MakeToken)
 
     assert refused.status_code == 401
     assert accepted.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("claims", "reason"),
+    [
+        pytest.param({"exp": None}, "no integer exp claim", id="no-exp"),
+        pytest.param({"exp": time.time() + 300}, "no integer exp claim", id="float-exp"),
+        pytest.param({"exp": str(int(time.time()) + 300)}, "", id="string-exp"),
+        pytest.param({"nbf": int(time.time()) + 3600}, "not valid yet", id="nbf-to-come"),
+        pytest.param({"nbf": "0"}, "nbf claim is not a number", id="string-nbf"),
+        pytest.param({"typ": "ID"}, "not an access token (typ 'ID'", id="id-token"),
+        pytest.param({"typ": "Refresh"}, "not an access token", id="refresh-token"),
+        pytest.param({"typ": None}, "not an access token (typ 'None'", id="no-typ"),
+        pytest.param({"sub": None}, "no sub claim", id="no-sub"),
+        pytest.param({"sub": ""}, "no sub claim", id="empty-sub"),
+        pytest.param({"sub": 42}, "", id="number-sub"),
+        pytest.param({"sub": "\u2028\x1b"}, "no sub claim", id="unprintable-sub"),
+    ],
+)
+async def test_tokens_that_are_no_usable_access_token_get_401(
+    server: ASGIServer,
+    make_token: MakeToken,
+    json_logs: Callable[[], list[dict[str, Any]]],
+    claims: dict[str, Any],
+    reason: str,
+) -> None:
+    """Signature, issuer, audience and scopes fit, but the token is an ID or refresh token,
+    names no user, never expires or is not valid yet. (No `reason`: FastMCP's own checks
+    refuse it first, with a debug line.)"""
+    token = make_token(**claims)
+
+    response = await initialize(server, **bearer(token))
+
+    assert response.status_code == 401
+    logs = json_logs()
+    if reason:
+        [refusal] = [line for line in logs if line["msg"].startswith("Bearer token rejected")]
+        assert refusal["level"] == "WARNING"
+        assert refusal["msg"].startswith(
+            f"Bearer token rejected for client desktop-client: {reason}"
+        )
+    assert token.split(".")[2] not in json.dumps(logs)
+
+
+@pytest.mark.parametrize("nbf_s", [-60, 0, 20])
+async def test_nbf_now_or_just_ahead_is_accepted(
+    server: ASGIServer, make_token: MakeToken, nbf_s: int
+) -> None:
+    """A realm whose clock runs a little ahead stamps `nbf` a little in the future."""
+    response = await initialize(server, **bearer(make_token(nbf=int(time.time()) + nbf_s)))
+
+    assert response.status_code == 200
+
+
+async def test_jwks_keys_not_for_signatures_are_ignored(
+    bookstack_client: BookStackClient, make_token: MakeToken, realm_key: RSAKey
+) -> None:
+    """Keycloak publishes an encryption key (`use` `enc`) beside its signing key: a token
+    signed with that key is refused, one signed with the signing key accepted."""
+    enc_key = RSAKey.generate_key(2048, parameters={"kid": "enc-key"})
+    published = [
+        enc_key.as_dict(private=False) | {"use": "enc", "alg": "RSA-OAEP"},
+        realm_key.as_dict(private=False) | {"use": "sig", "alg": "RS256"},
+    ]
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"keys": published})
+
+    settings = http_settings()
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as jwks:
+        auth = build_auth(settings, jwks_client=jwks)
+        mcp = build_server(settings, bookstack_client, system_info(), tools=[list_tags], auth=auth)
+        async with asgi_server(mcp, path=MCP_PATH, **http_options(settings)) as server:
+            signed = await initialize(server, **bearer(make_token()))
+            encrypting = await initialize(server, **bearer(make_token(key=enc_key, kid="enc-key")))
+
+    assert signed.status_code == 200
+    assert encrypting.status_code == 401
 
 
 # -- tools over HTTP -------------------------------------------------------------------

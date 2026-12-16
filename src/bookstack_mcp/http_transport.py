@@ -4,12 +4,14 @@ With `BOOKSTACK_MCP_TRANSPORT=http` the server serves MCP at `/mcp`, stateless (
 in a session), and accepts only requests that carry an access token from the Keycloak realm
 `BOOKSTACK_MCP_OAUTH_ISSUER`. It never issues tokens and never sees passwords:
 
-- `build_auth` checks each token on the realm's keys (its JWKS, RS256): its signature, expiry,
-  issuer (the realm URL), audience (`BOOKSTACK_MCP_OAUTH_AUDIENCE`, by default the public URL)
-  and scopes (`openid` and `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`). A request without a valid
-  token gets a 401 whose `WWW-Authenticate` header points at the protected resource metadata
-  (RFC 9728, `/.well-known/oauth-protected-resource/mcp`), which names the realm as the
-  authorization server.
+- `build_auth` checks each token on the realm's signing keys (its JWKS, RS256): its signature,
+  issuer (the realm URL), audience (`BOOKSTACK_MCP_OAUTH_AUDIENCE`, by default the public URL),
+  scopes (`openid` and `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`), and with `AccessTokenVerifier`
+  that it is an access token (`typ` `Bearer`) with a user (`sub`), an expiry (`exp`) that has
+  not passed and no `nbf` still to come. A request without a valid token gets a 401 whose
+  `WWW-Authenticate` header points at the protected resource metadata (RFC 9728,
+  `/.well-known/oauth-protected-resource/mcp`), which names the realm as the authorization
+  server.
 - `http_options` turns on FastMCP's Host and Origin checks against DNS rebinding: the `Host`
   header must name the public URL's host, a host from `BOOKSTACK_MCP_ALLOWED_HOSTS` or a
   loopback address, and an `Origin` header the public URL (or the request's own origin).
@@ -34,6 +36,7 @@ from urllib.parse import urlsplit
 
 import httpx2
 from fastmcp import FastMCP
+from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 from starlette.requests import Request
@@ -41,13 +44,16 @@ from starlette.responses import JSONResponse, Response
 
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
+from bookstack_mcp.logs import printable
 
 __all__ = [
     "HEALTH_PATH",
     "HEALTH_TIMEOUT_S",
     "HEALTH_TTL_S",
     "MCP_PATH",
+    "NBF_LEEWAY_S",
     "REQUIRED_SCOPES",
+    "AccessTokenVerifier",
     "Health",
     "HttpOptions",
     "add_health_route",
@@ -65,8 +71,11 @@ HEALTH_TTL_S = 10.0
 HEALTH_TIMEOUT_S = 5.0
 """How long the health check waits for BookStack."""
 REQUIRED_SCOPES = ("openid",)
-"""Scopes every token needs, before `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`: `openid`, as
-FastMCP's Keycloak provider asks, so that the token names its user (`sub`)."""
+"""Scopes every token needs, before `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`: `openid`, which
+FastMCP's Keycloak provider names in its 401 and its metadata. (It does not bring `sub`: in
+Keycloak 26 the realm's `basic` client scope does; `AccessTokenVerifier` requires it.)"""
+NBF_LEEWAY_S = 30
+"""How far in the future a token's `nbf` may be, for a realm whose clock runs ahead."""
 
 
 def _http_settings(settings: Settings) -> tuple[str, str]:
@@ -78,12 +87,68 @@ def _http_settings(settings: Settings) -> tuple[str, str]:
     return settings.oauth_issuer, settings.public_url
 
 
+def _claims_problem(claims: dict[str, Any], now: float) -> str | None:
+    """Why `claims`, of a token whose signature, issuer, audience and scopes passed, are not
+    those of a usable Keycloak access token; `None` if they are."""
+    typ = claims.get("typ")
+    if typ != "Bearer":
+        # Keycloak signs its ID tokens (`ID`) with the same key, and they can carry the audience.
+        return f"not an access token (typ {printable(str(typ), 20)!r}, expected 'Bearer')"
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not printable(sub):
+        return "no sub claim (in Keycloak 26 the realm's basic client scope adds it)"
+    exp = claims.get("exp")
+    if not isinstance(exp, int) or isinstance(exp, bool):
+        return "no integer exp claim"
+    nbf = claims.get("nbf")
+    if nbf is None:
+        return None
+    if not isinstance(nbf, int | float) or isinstance(nbf, bool):
+        return "nbf claim is not a number"
+    if nbf > now + NBF_LEEWAY_S:
+        return "not valid yet (nbf)"
+    return None
+
+
+class AccessTokenVerifier(JWTVerifier):
+    """FastMCP's JWT verifier with the checks it leaves out, for Keycloak access tokens.
+
+    FastMCP's checks the signature, `exp` if there is one, the issuer, audience and scopes.
+    This one also refuses a token that is not an access token (`typ` other than `Bearer`),
+    names no user (`sub` missing or empty), has no integer `exp` (it would never expire) or an
+    `nbf` more than `NBF_LEEWAY_S` ahead. And it ignores JWKS keys published for anything
+    but signatures (`use` other than `sig`, such as Keycloak's `enc` key).
+
+    A refused token gets a warning naming the client and the reason, never the token.
+    """
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        access = await super().load_access_token(token)
+        if access is None:
+            return None
+        problem = _claims_problem(access.claims, time.time())
+        if problem is not None:
+            logger.warning(
+                "Bearer token rejected for client %s: %s", printable(access.client_id), problem
+            )
+            return None
+        return access
+
+    async def _fetch_jwks(self) -> dict[str, Any]:
+        jwks = await super()._fetch_jwks()
+        keys = jwks.get("keys") if isinstance(jwks, dict) else None
+        if not isinstance(keys, list):
+            return jwks
+        signing = [k for k in keys if not isinstance(k, dict) or k.get("use", "sig") == "sig"]
+        return {**jwks, "keys": signing}
+
+
 def build_auth(
     settings: Settings, *, jwks_client: httpx2.AsyncClient | None = None
 ) -> KeycloakAuthProvider:
-    """The OAuth resource server for `settings`: FastMCP's Keycloak provider with a JWT
-    verifier on the realm's JWKS, RS256, issuer the realm URL, the configured audience and
-    scopes.
+    """The OAuth resource server for `settings`: FastMCP's Keycloak provider with an
+    `AccessTokenVerifier` on the realm's JWKS, RS256, issuer the realm URL, the configured
+    audience and scopes.
 
     The JWKS is fetched when a token first needs it and again for a key id it does not know
     (at most every 30 s). `jwks_client` fetches it instead of a new client per fetch; the
@@ -91,7 +156,7 @@ def build_auth(
     """
     issuer, public_url = _http_settings(settings)
     scopes = list(dict.fromkeys((*REQUIRED_SCOPES, *settings.oauth_required_scopes)))
-    verifier = JWTVerifier(
+    verifier = AccessTokenVerifier(
         jwks_uri=f"{issuer}/protocol/openid-connect/certs",
         issuer=issuer,
         audience=settings.oauth_audience or public_url,
