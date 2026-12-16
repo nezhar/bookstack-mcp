@@ -3,10 +3,12 @@
 
 BookStack's revision API is not nested under pages: `GET /api/revisions` lists the revisions
 of every page the API user can see (filtered here by `page_id`), and `GET /api/revisions/{id}`
-reads one by its id alone, whatever page it is on. So the page is read first, for the scope,
-and a revision is shown only when its `page_id` is that page. Its content is the stored source
-(`markdown`, or `raw_html`): the read's `html` field is rendered, with page includes resolved
-as the API user, so it is never used.
+reads one by its id alone, whatever page it is on, and renders it. So the page is read first,
+for the scope, and a revision is read only after the list, filtered by its id and the page's,
+holds it: a revision of another page is never read, so how long that takes, or how it fails,
+tells nothing about it. Its content is the stored source (`markdown`, or `raw_html`): the
+read's `html` field is rendered, with page includes resolved as the API user, so it is never
+used.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client.endpoints import REVISIONS_LIST, REVISIONS_READ
-from bookstack_mcp.client.errors import BookStackForbidden, BookStackNotFound
+from bookstack_mcp.client.errors import BookStackError, BookStackForbidden, BookStackNotFound
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.editing.source import SourceField, select_source
@@ -106,8 +108,12 @@ async def list_page_revisions(
         )
     except BookStackForbidden as exc:
         raise _forbidden(exc) from None
-    rows = [row for row in listed.data if _int(row.get("id")) is not None]
-    names, all_named = await _author_names(deps, page, rows)
+    rows = [
+        row
+        for row in listed.data
+        if _int(row.get("id")) is not None and _int(row.get("page_id")) == page_id
+    ]
+    names, all_named = await _author_names(deps, page_id, page, rows)
     notes: list[str] = []
     if not all_named:
         notes.append(
@@ -155,13 +161,19 @@ async def read_page_revision(
     """
     await deps.scope.page(page_id)
     try:
+        # The read takes any revision the user can see, by its id alone, and renders it: read
+        # only one that the page's list holds, so that one of another page looks missing.
+        listed = await deps.client.list_page(
+            REVISIONS_LIST.path(), count=1, filters={"id": revision_id, "page_id": page_id}
+        )
+        if not any(_on_page(row, page_id, revision_id) for row in listed.data):
+            raise _not_found(page_id, revision_id)
         revision = await deps.client.get_json(REVISIONS_READ.path(revision_id))
     except BookStackNotFound:
         raise _not_found(page_id, revision_id) from None
     except BookStackForbidden as exc:
         raise _forbidden(exc) from None
-    # The API reads any revision the user can see by its id; one of another page looks missing.
-    if not isinstance(revision, Mapping) or _int(revision.get("page_id")) != page_id:
+    if not isinstance(revision, Mapping) or not _on_page(revision, page_id, revision_id):
         raise _not_found(page_id, revision_id)
     # `markdown`, else `raw_html`; never `html`, which BookStack renders with includes resolved.
     source = select_source(revision)
@@ -209,13 +221,15 @@ def _revision_row(row: Mapping[str, Any], names: Mapping[int, str]) -> PageRevis
 
 
 async def _author_names(
-    deps: Deps, page: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
+    deps: Deps, page_id: int, page: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
 ) -> tuple[dict[int, str], bool]:
     """The names of the users who saved `rows`, by id, and whether every one has a name.
 
-    The list gives each author as a user id only. The page names the users who created,
-    last updated and own it; for other authors, one revision each is read (its `created_by`
-    is the user), up to `AUTHOR_LOOKUPS_MAX`.
+    The list gives each author as a user id only, and only an admin may read users. The page
+    names the users who created, last updated and own it; for other authors, one revision each
+    is read (its `created_by` is the user), up to `AUTHOR_LOOKUPS_MAX`. A failed read leaves
+    authors unnamed rather than failing the list; after one that is not a 404 (a revision
+    deleted since), no more are sent, as BookStack is unlikely to answer the next one either.
     """
     names: dict[int, str] = {}
     for key in ("created_by", "updated_by", "owned_by"):
@@ -230,9 +244,13 @@ async def _author_names(
     for author, revision_id in list(first.items())[:AUTHOR_LOOKUPS_MAX]:
         try:
             revision = await deps.client.get_json(REVISIONS_READ.path(revision_id))
-        except BookStackNotFound:  # deleted since the list was read
+        except BookStackNotFound:
             continue
-        user_id, name = _user(revision.get("created_by") if isinstance(revision, Mapping) else None)
+        except BookStackError:
+            break
+        if not isinstance(revision, Mapping) or not _on_page(revision, page_id, revision_id):
+            continue
+        user_id, name = _user(revision.get("created_by"))
         if user_id == author and name is not None:
             names[author] = name
     return names, first.keys() <= names.keys()
@@ -244,6 +262,11 @@ def _user(value: object) -> tuple[int | None, str | None]:
         name = value.get("name")
         return _int(value.get("id")), name if isinstance(name, str) else None
     return _int(value), None
+
+
+def _on_page(revision: Mapping[str, Any], page_id: int, revision_id: int) -> bool:
+    """Whether `revision`, a list row or a read, is revision `revision_id` of page `page_id`."""
+    return _int(revision.get("id")) == revision_id and _int(revision.get("page_id")) == page_id
 
 
 def _int(value: object) -> int | None:
