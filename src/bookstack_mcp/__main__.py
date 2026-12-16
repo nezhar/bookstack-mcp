@@ -1,6 +1,7 @@
 """Command-line entry point for bookstack-mcp.
 
-- `bookstack-mcp` runs the MCP server over stdio.
+- `bookstack-mcp` runs the MCP server over stdio, or over streamable HTTP with OAuth when
+  `BOOKSTACK_MCP_TRANSPORT=http` (see `http_transport`).
 - `bookstack-mcp check` tests the configuration against BookStack and exits.
 - `bookstack-mcp --version` prints the version.
 
@@ -33,6 +34,14 @@ from bookstack_mcp.client.errors import (
     BookStackUnavailable,
 )
 from bookstack_mcp.config import ConfigError, Settings
+from bookstack_mcp.http_transport import (
+    HEALTH_REQUESTS_PER_MINUTE,
+    HEALTH_TIMEOUT_S,
+    MCP_PATH,
+    Health,
+    build_auth,
+    run_http,
+)
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
@@ -99,7 +108,11 @@ def main(argv: list[str] | None = None) -> NoReturn:
 
 
 def make_client(
-    settings: Settings, *, timeout: float | None = None, retry: RetryPolicy | None = None
+    settings: Settings,
+    *,
+    timeout: float | None = None,
+    retry: RetryPolicy | None = None,
+    requests_per_minute: int | None = None,
 ) -> BookStackClient:
     return BookStackClient(
         settings.url,
@@ -107,7 +120,7 @@ def make_client(
         settings.token_secret,
         timeout=settings.timeout_seconds if timeout is None else timeout,
         verify=settings.ca_bundle or settings.verify_tls,
-        requests_per_minute=settings.requests_per_minute,
+        requests_per_minute=requests_per_minute or settings.requests_per_minute,
         retry=retry,
     )
 
@@ -326,7 +339,9 @@ async def serve(settings: Settings) -> None:
         late = None
         if system.version_assumed and not probe.settled:
             late = functools.partial(late_system, settings, client, startup=probe)
-        mcp = build_server(settings, client, system, scope=scope, late_system=late)
+        http = settings.transport == "http"
+        auth = build_auth(settings) if http else None
+        mcp = build_server(settings, client, system, scope=scope, late_system=late, auth=auth)
         extra: dict[str, object] = {
             "version": system.version,
             "toolsets": sorted(settings.toolsets),
@@ -335,8 +350,27 @@ async def serve(settings: Settings) -> None:
         }
         if scope.active:
             extra["scope"] = scope.describe()
-        logger.info("starting the MCP server over stdio", extra=extra)
-        await mcp.run_stdio_async(show_banner=False)
+        if not http:
+            logger.info("starting the MCP server over stdio", extra=extra)
+            await mcp.run_stdio_async(show_banner=False)
+            return
+        extra |= {
+            "listen": f"{settings.host}:{settings.port}",
+            "public_url": f"{settings.public_url}{MCP_PATH}",
+            "issuer": settings.oauth_issuer,
+        }
+        # The health check has a client of its own, so a busy server's rate limit cannot
+        # hold it up and it cannot use up the tools' share. Its own limit fits its interval:
+        # a low BOOKSTACK_MCP_REQUESTS_PER_MINUTE would make a check wait past its timeout.
+        health_client = make_client(
+            settings,
+            timeout=HEALTH_TIMEOUT_S,
+            retry=_NO_RETRY,
+            requests_per_minute=HEALTH_REQUESTS_PER_MINUTE,
+        )
+        async with health_client as checker:
+            logger.info("starting the MCP server over streamable HTTP", extra=extra)
+            await run_http(mcp, settings, Health(checker))
 
 
 async def check(settings: Settings) -> int:
@@ -361,6 +395,9 @@ async def check(settings: Settings) -> int:
         tools = sorted(t.name for t in await mcp.list_tools())
     out(f"BookStack version: {reported.version}")
     out(f"BookStack URL: {settings.url}")
+    if settings.transport == "http":
+        out(f"Transport: http at {settings.public_url}{MCP_PATH}")
+        out(f"OAuth issuer: {settings.oauth_issuer}")
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
     if scope.active:

@@ -55,3 +55,39 @@ jobs:
       - name: Remove the BookStack stack
         if: always()
         run: docker compose -f tests/integration/compose.yml -p bsmcp-it down -v
+
+  # The HTTP transport's token checks against a real Keycloak, with the test realms imported
+  # at start (tests/keycloak). BookStack is faked there, so this job needs no BookStack.
+  keycloak:
+    name: Keycloak
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Started first, so it boots while the dependencies install; the tests wait for it.
+      # Pinned by digest (the 26.8.3 multi-arch index), as the actions are by commit.
+      - name: Start Keycloak
+        run: >-
+          docker run -d --name bsmcp-keycloak -p 8080:8080
+          -v "$GITHUB_WORKSPACE/tests/keycloak/realms:/opt/keycloak/data/import:ro"
+          quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+          start-dev --import-realm
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Keycloak tests
+        run: RUN_KEYCLOAK=1 uv run pytest tests/keycloak
+
+      - name: Keycloak logs
+        if: failure()
+        run: docker logs bsmcp-keycloak
+
+      - name: Remove Keycloak
+        if: always()
+        run: docker rm -f bsmcp-keycloak

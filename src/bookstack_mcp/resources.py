@@ -31,7 +31,7 @@ from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import chunk
 from bookstack_mcp.editing.source import select_source
 from bookstack_mcp.logs import request_scope
-from bookstack_mcp.tools import CurrentDeps, Deps, to_tool_error
+from bookstack_mcp.tools import CurrentDeps, Deps, caller, to_tool_error
 from bookstack_mcp.tools.browse import ContentNode, browse_book
 from bookstack_mcp.tools.read_page import MAX_CHARS_LIMIT, markdown_view
 
@@ -62,7 +62,7 @@ def resource_call(name: str, fn: ResourceFn) -> ResourceFn:
 
     BookStack, editing, chunk and scope errors become a `ResourceError` with the message a
     tool gets for them. One log line per read: `resource`, `request_id`, `duration_ms`,
-    `outcome`. The URI's values are never logged.
+    `outcome` and, over HTTP, the token's `sub` and `azp`. The URI's values are never logged.
     """
 
     @functools.wraps(fn)
@@ -70,6 +70,7 @@ def resource_call(name: str, fn: ResourceFn) -> ResourceFn:
         request_id = secrets.token_hex(8)
         started = time.monotonic()
         outcome = "ok"
+        who = caller()
         with request_scope(request_id):
             try:
                 return await fn(*args, **kwargs)
@@ -89,6 +90,7 @@ def resource_call(name: str, fn: ResourceFn) -> ResourceFn:
                         "resource": name,
                         "duration_ms": round((time.monotonic() - started) * 1000),
                         "outcome": outcome,
+                        **who,
                     },
                 )
 

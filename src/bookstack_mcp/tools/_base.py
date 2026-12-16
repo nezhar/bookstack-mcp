@@ -22,7 +22,7 @@ from typing import Any, get_type_hints
 
 from fastmcp.dependencies import Depends
 from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_context
+from fastmcp.server.dependencies import get_access_token, get_context
 from fastmcp.utilities.json_schema import compress_schema
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel
@@ -33,7 +33,7 @@ from bookstack_mcp.config import Settings, Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import EditingError
 from bookstack_mcp.fetch.guarded import FetchError
-from bookstack_mcp.logs import request_scope
+from bookstack_mcp.logs import printable, request_scope
 from bookstack_mcp.scope import Scope, ScopeError
 
 __all__ = [
@@ -42,6 +42,7 @@ __all__ = [
     "Deps",
     "Recent",
     "ToolSpec",
+    "caller",
     "get_deps",
     "quote_error",
     "to_tool_error",
@@ -244,13 +245,36 @@ def quote_error(exc: BookStackError) -> str:
     return f"HTTP {exc.status}: {exc.message}" if exc.status is not None else exc.message
 
 
+CALLER_CLAIMS = ("sub", "azp")
+"""The access token's claims a call's log line names: its user and the client it was issued
+to."""
+
+
+def caller() -> dict[str, str]:
+    """Who made the current call, for its log line: the `sub` and `azp` claims of the OAuth
+    access token it came with over HTTP; nothing over stdio. Never the token itself.
+
+    Every call acts as the one BookStack user of the server's token, so this is how an action
+    is traced to a person. The values are `logs.printable`: no line breaks or other controls.
+    """
+    try:
+        token = get_access_token()
+    except Exception:  # logging must not fail the call
+        return {}
+    claims = token.claims if token is not None else {}
+    values = {name: claims.get(name) for name in CALLER_CLAIMS}
+    who = {name: printable(value) for name, value in values.items() if isinstance(value, str)}
+    return {name: value for name, value in who.items() if value}
+
+
 def tool_call(name: str, fn: ToolFn) -> ToolFn:
     """Wrap a tool function: map errors to `ToolError` and log one line per call.
 
     The line has `tool`, a random `request_id` (also set on every log line made during the
-    call, such as the client's request lines), `duration_ms` and `outcome` (`ok`,
-    `cancelled` or the error class). Argument values are never logged. Unexpected exceptions
-    and cancellation are re-raised; FastMCP turns the exceptions into a masked error.
+    call, such as the client's request lines), `duration_ms`, `outcome` (`ok`, `cancelled` or
+    the error class) and, over HTTP, the token's `sub` and `azp` (`caller`). Argument values
+    are never logged. Unexpected exceptions and cancellation are re-raised; FastMCP turns the
+    exceptions into a masked error.
     """
 
     @functools.wraps(fn)
@@ -258,6 +282,7 @@ def tool_call(name: str, fn: ToolFn) -> ToolFn:
         request_id = secrets.token_hex(8)
         started = time.monotonic()
         outcome = "ok"
+        who = caller()
         with request_scope(request_id):
             try:
                 return await fn(*args, **kwargs)
@@ -280,6 +305,7 @@ def tool_call(name: str, fn: ToolFn) -> ToolFn:
                         "tool": name,
                         "duration_ms": round((time.monotonic() - started) * 1000),
                         "outcome": outcome,
+                        **who,
                     },
                 )
 

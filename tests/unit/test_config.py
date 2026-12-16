@@ -272,3 +272,124 @@ def test_max_binary_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     for raw in ("0", str(100 * 1024 * 1024 + 1), "ten"):
         monkeypatch.setenv("BOOKSTACK_MCP_MAX_BINARY_BYTES", raw)
         assert "BOOKSTACK_MCP_MAX_BINARY_BYTES" in load_error()
+
+
+@pytest.mark.usefixtures("base_env")
+def test_transport_defaults_to_stdio() -> None:
+    settings = Settings.load()
+    assert settings.transport == "stdio"
+    assert (settings.host, settings.port) == ("127.0.0.1", 8000)
+    assert settings.public_url is None
+    assert settings.oauth_issuer is None
+    assert settings.oauth_audience is None
+    assert settings.oauth_required_scopes == ()
+    assert settings.allowed_hosts == ()
+
+
+@pytest.fixture
+def http_env(base_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "HTTP")
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://MCP.example.com/")
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/Team/")
+
+
+@pytest.mark.usefixtures("http_env")
+def test_http_transport_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_HOST", " 0.0.0.0 ")
+    monkeypatch.setenv("BOOKSTACK_MCP_PORT", "8080")
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_AUDIENCE", "bookstack-mcp")
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES", "bookstack, mcp:tools,bookstack")
+    monkeypatch.setenv("BOOKSTACK_MCP_ALLOWED_HOSTS", "BookStack-MCP, *.internal.example, [::1],")
+    settings = Settings.load()
+    assert settings.transport == "http"
+    assert (settings.host, settings.port) == ("0.0.0.0", 8080)  # noqa: S104
+    assert settings.public_url == "https://MCP.example.com"
+    assert settings.oauth_issuer == "https://keycloak.example.com/realms/Team"
+    assert settings.oauth_audience == "bookstack-mcp"
+    assert settings.oauth_required_scopes == ("bookstack", "mcp:tools")
+    assert settings.allowed_hosts == ("bookstack-mcp", "*.internal.example", "[::1]")
+
+
+@pytest.mark.usefixtures("http_env")
+@pytest.mark.parametrize(
+    "url",
+    ["http://localhost:8080", "http://127.0.0.1:8080", "http://127.8.9.10", "http://[::1]:8080"],
+)
+def test_plain_http_is_allowed_on_loopback_only(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Over http, anyone on the path could hand out the realm's keys; on loopback no one is."""
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", url)
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", f"{url}/realms/team")
+    settings = Settings.load()
+    assert settings.public_url == url
+    assert settings.oauth_issuer == f"{url}/realms/team"
+
+
+@pytest.mark.usefixtures("http_env")
+def test_allowed_hosts_take_names_addresses_and_one_leading_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hosts = "bookstack-mcp, mcp.internal.example, *.internal.example, 10.0.0.5, [2001:db8::1]"
+    monkeypatch.setenv("BOOKSTACK_MCP_ALLOWED_HOSTS", hosts)
+    assert Settings.load().allowed_hosts == tuple(name.strip() for name in hosts.split(","))
+
+
+@pytest.mark.usefixtures("base_env")
+def test_http_transport_needs_an_issuer_and_a_public_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
+    error = load_error()
+    assert "BOOKSTACK_MCP_OAUTH_ISSUER and BOOKSTACK_MCP_PUBLIC_URL" in error
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team")
+    error = load_error()
+    assert "needs BOOKSTACK_MCP_PUBLIC_URL" in error
+    assert "OAUTH_ISSUER" not in error
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
+    assert Settings.load().transport == "http"
+
+
+@pytest.mark.usefixtures("http_env")
+@pytest.mark.parametrize(
+    ("var", "raw"),
+    [
+        ("BOOKSTACK_MCP_TRANSPORT", "sse"),
+        ("BOOKSTACK_MCP_PORT", "0"),
+        ("BOOKSTACK_MCP_PORT", "65536"),
+        ("BOOKSTACK_MCP_HOST", " "),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://example.com/mcp"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "mcp.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com/?a=1"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://user:pw@mcp.example.com"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "keycloak.example.com/realms/team"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team#x"),
+        ("BOOKSTACK_MCP_OAUTH_AUDIENCE", " "),
+        ("BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES", 'a"b'),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://mcp.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://10.0.0.5:8000"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "http://localhost.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://*"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://*.example.com"),
+        ("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp[1].example.com"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "http://keycloak.example.com/realms/team"),
+        ("BOOKSTACK_MCP_OAUTH_ISSUER", "http://192.168.1.10:8080/realms/team"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "**"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*a*"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.example"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "*.*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp?.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "[a-z]*.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "[evil]"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.example.com:8443"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "https://mcp.example.com"),
+        ("BOOKSTACK_MCP_ALLOWED_HOSTS", "mcp.example.com/mcp"),
+    ],
+)
+def test_bad_http_transport_settings_are_named(
+    monkeypatch: pytest.MonkeyPatch, var: str, raw: str
+) -> None:
+    monkeypatch.setenv(var, raw)
+    error = load_error()
+    assert var in error
+    if len(raw.strip()) > 4:  # the message never repeats the value
+        assert raw.strip() not in error

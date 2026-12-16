@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -11,11 +12,13 @@ from typing import Any
 import httpx2
 import pytest
 from fastmcp import FastMCP
+from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
+from bookstack_mcp.http_transport import HEALTH_TTL_S, Health
 
 from .virtual_time import on_virtual_time
 
@@ -711,3 +714,116 @@ async def test_asking_again_takes_an_answer_that_is_not_a_version_as_startup_doe
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 2
     assert all("not a version number" in warning for warning in warnings)
+
+
+HTTP_ENV = {
+    "BOOKSTACK_MCP_TRANSPORT": "http",
+    "BOOKSTACK_MCP_PUBLIC_URL": "https://mcp.example.com",
+    "BOOKSTACK_MCP_OAUTH_ISSUER": "https://keycloak.example.com/realms/team",
+}
+
+
+def test_http_transport_refuses_to_start_without_issuer_and_public_url(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
+    served: list[str] = []
+    monkeypatch.setattr(cli, "serve", lambda _settings: served.append("serve"))
+
+    assert run_main([]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BOOKSTACK_MCP_OAUTH_ISSUER and BOOKSTACK_MCP_PUBLIC_URL" in captured.err
+    assert served == []
+
+
+async def test_serve_over_http_with_oauth_and_health(
+    env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_PORT", "8123")
+    monkeypatch.setenv("BOOKSTACK_MCP_ALLOWED_HOSTS", "bookstack-mcp")
+    runs: list[tuple[FastMCP, dict[str, Any]]] = []
+
+    async def record_http(self: FastMCP, **kwargs: Any) -> None:
+        runs.append((self, kwargs))
+
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the HTTP transport must not run stdio")
+
+    monkeypatch.setattr(FastMCP, "run_http_async", record_http)
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+
+    await cli.serve(Settings.load())
+
+    [(mcp, kwargs)] = runs
+    assert kwargs["transport"] == "http"
+    assert kwargs["path"] == "/mcp"
+    assert (kwargs["host"], kwargs["port"]) == ("127.0.0.1", 8123)
+    assert kwargs["stateless_http"] is True
+    assert kwargs["host_origin_protection"] is True
+    assert kwargs["allowed_hosts"] == ["mcp.example.com", "bookstack-mcp"]
+    assert kwargs["allowed_origins"] == ["https://mcp.example.com"]
+    assert kwargs["uvicorn_config"]["access_log"] is False
+    assert kwargs["uvicorn_config"]["log_config"] is None
+    assert isinstance(mcp.auth, KeycloakAuthProvider)
+    assert [str(s) for s in mcp.auth.authorization_servers] == [
+        HTTP_ENV["BOOKSTACK_MCP_OAUTH_ISSUER"]
+    ]
+    assert [route.path for route in mcp._get_additional_http_routes()] == ["/health"]  # type: ignore[attr-defined]
+    [start] = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "starting the MCP server over streamable HTTP"
+    ]
+    assert start.public_url == "https://mcp.example.com/mcp"  # type: ignore[attr-defined]
+    assert start.issuer == HTTP_ENV["BOOKSTACK_MCP_OAUTH_ISSUER"]  # type: ignore[attr-defined]
+    assert start.listen == "127.0.0.1:8123"  # type: ignore[attr-defined]
+
+
+def test_health_check_is_not_held_up_by_a_low_rate_limit(
+    env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With BOOKSTACK_MCP_REQUESTS_PER_MINUTE=1, the check 10 s after the first must not wait
+    for that limit (50 s more), time out and report a BookStack that answers as down."""
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_REQUESTS_PER_MINUTE", "1")
+
+    def loop_time() -> float:
+        return asyncio.get_running_loop().time()
+
+    transport = httpx2.MockTransport(scoped_handler())
+    client = functools.partial(BookStackClient, transport=transport, clock=loop_time)
+    monkeypatch.setattr(cli, "BookStackClient", client)
+    monkeypatch.setattr(cli, "Health", functools.partial(Health, clock=loop_time))
+    answers: list[bool] = []
+
+    async def check_twice(_mcp: FastMCP, _settings: Settings, health: Health) -> None:
+        answers.append(await health.available())
+        await asyncio.sleep(HEALTH_TTL_S)
+        answers.append(await health.available())
+
+    monkeypatch.setattr(cli, "run_http", check_twice)
+
+    on_virtual_time(lambda: cli.serve(Settings.load()))
+
+    assert answers == [True, True]
+
+
+def test_check_names_the_http_transport(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    use_handler(monkeypatch, scoped_handler())
+
+    assert run_main(["check"]) == 0
+
+    err = capsys.readouterr().err
+    assert "Transport: http at https://mcp.example.com/mcp" in err
+    assert "OAuth issuer: https://keycloak.example.com/realms/team" in err

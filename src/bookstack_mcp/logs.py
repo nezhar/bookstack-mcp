@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +25,7 @@ __all__ = [
     "REDACTED",
     "JsonFormatter",
     "RequestIdFilter",
+    "printable",
     "request_scope",
     "setup_logging",
 ]
@@ -54,6 +56,11 @@ ALLOWED_FIELDS: frozenset[str] = frozenset(
         "allow_delete",
         "attempts",
         "scope",
+        "sub",
+        "azp",
+        "listen",
+        "public_url",
+        "issuer",
     }
 )
 
@@ -65,7 +72,7 @@ _RECORD_ATTRS: frozenset[str] = frozenset(
 ) | {"message", "asctime", "taskName"}
 
 # Loggers of HTTP libraries that log full request URLs, query strings included.
-_QUIET_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2")
+_QUIET_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2", "uvicorn")
 
 # FastMCP installs its own (rich) handler on this logger; we route it through ours instead.
 _FASTMCP_LOGGER = "fastmcp"
@@ -119,6 +126,15 @@ class JsonFormatter(logging.Formatter):
             # Type only: exception messages can carry URLs with query strings or page text.
             entry["exc_type"] = type(exc).__name__
         return json.dumps(entry, default=str, ensure_ascii=False)
+
+
+def printable(text: str, limit: int = 200) -> str:
+    """`text` for a log line, cut to `limit` characters, without the characters that could
+    make it look like more than one line or hide what it says: controls, line and paragraph
+    separators, and format characters such as bidirectional overrides (Unicode categories C,
+    Zl and Zp)."""
+    kept = (ch for ch in text if unicodedata.category(ch)[0] != "C")
+    return "".join(ch for ch in kept if unicodedata.category(ch) not in ("Zl", "Zp"))[:limit]
 
 
 def _strip_query(path: str) -> str:
