@@ -8,7 +8,7 @@ Run these steps on the release pull request's head commit before merging it, and
 
 - [ ] The **CI** workflow is green: lint, types, unit and protocol tests, the tool reference, the lockfile check, `pip-audit` and the secret scan.
 - [ ] The **Integration** workflow is green for every supported BookStack version, including its run of the README's `bookstack-mcp check`, and so are its other jobs, such as the Keycloak tests. The supported versions are the last three BookStack releases until v1.0 and the last two from then on; the matrix, `server.SUPPORTED_RELEASES`, the README and `AGENTS.md` name the same ones (`tests/unit/test_supported_versions.py` checks that).
-- [ ] The **Nightly** workflow is green for every version in its matrix: its last scheduled run on main, and a manual run (`workflow_dispatch`) of the release commit.
+- [ ] The **Nightly** workflow is green for every version in its matrix: its last scheduled run on main, and a manual run (`workflow_dispatch`) on the release pull request's branch, started after its last push, so that it runs the release commit (the run shows its commit).
 - [ ] No issue "New BookStack release ...: add to the test matrix" is open, or the release notes say which BookStack release is not supported yet.
 
 ## 2. Dependency audit
@@ -17,7 +17,7 @@ From a clean checkout of the release commit:
 
 ```sh
 uv lock --check
-uv export --frozen --format requirements-txt --no-hashes > /tmp/req.txt
+uv export --locked --format requirements-txt --no-hashes > /tmp/req.txt
 uv run pip-audit -r /tmp/req.txt
 ```
 
@@ -47,7 +47,7 @@ In each:
 
 Over HTTP also:
 
-- [ ] A request without a token gets a 401 that names the realm, and `GET /health` answers `{"status": "ok"}`.
+- [ ] A request without a token gets a 401 whose `WWW-Authenticate` header points at the server's resource metadata, and that metadata names our realm as the authorization server. `GET /health` answers `{"status": "ok"}`.
 - [ ] Signing in shows Keycloak's sign-in page, and for a client that registered itself the consent screen.
 - [ ] The server's log has one line for each tool call, naming the signed-in user's `sub` and the client's `azp`, and no token.
 
@@ -57,7 +57,7 @@ Over HTTP also:
 
 ## 6. Scope and deletes
 
-With `BOOKSTACK_MCP_TOOLSETS=core,structure`:
+In a stdio client from step 4, with `BOOKSTACK_MCP_TOOLSETS=core,structure` in its configuration:
 
 - [ ] With a scope that has a `delete` entry for the sandbox, such as `BOOKSTACK_MCP_SCOPE=book:<sandbox id>=delete`, the client lists `delete_item`. A call on a page in the sandbox without `dry_run=false` and `confirm=true` only reports what would go.
 - [ ] With a scope without a `delete` entry, such as `book:<sandbox id>=write`, the client does not list `delete_item`.
