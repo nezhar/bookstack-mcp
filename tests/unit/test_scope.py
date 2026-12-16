@@ -496,7 +496,7 @@ async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: 
         "Chapter 11 cannot move from book 1 to book 2: BOOKSTACK_MCP_SCOPE allows deletes in "
         "book 2 but not in book 1. Nothing was written; copy the content into the new book"
     )
-    with pytest.raises(ScopeError, match=r"^Page 10 cannot move .* allows writes in book 1 "):
+    with pytest.raises(ScopeError, match=r"^Book 4 is read-only for this server"):
         await scope.require_move("page", 10, 4, 1)
     unscoped = make_scope(None, allow_delete=True)
     await unscoped.require_move("page", 10, 1, 2)
@@ -530,6 +530,32 @@ async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
     clock.now += SHELF_RETRY_S
     assert await scope.mode(1) == "delete"
     assert len(shelves.requests) == 6  # retried soon: all four shelves
+
+
+async def test_require_move_reads_the_shelves_again(make_scope: Any) -> None:
+    shelves = Shelves(s6=[2, 3], s7=[4])
+    scope = make_scope("shelf:6=write,shelf:7=delete,book:1=write", shelves)
+    await scope.require_move("page", 10, 2, 3)
+    assert sorted(shelves.requests) == ["/api/shelves/6", "/api/shelves/7"]
+    await scope.require_move("page", 10, 2, 2)  # no move between books: nothing to read
+    assert len(shelves.requests) == 2
+
+    shelves.shelves[7] = [4, 3]  # book 3 joins the delete shelf
+    with pytest.raises(ScopeError, match=r"^Page 10 cannot move from book 2 to book 3: "):
+        await scope.require_move("page", 10, 2, 3)
+    assert len(shelves.requests) == 4
+
+    shelves.shelves[6] = [3]  # book 2 leaves the scope: its page looks missing
+    with pytest.raises(BookStackNotFound) as found:
+        await scope.require_move("page", 10, 2, 1)
+    assert found.value.message == "Page not found."
+
+    shelves.shelves[6], shelves.shelves[7] = [2], [4]  # book 3 leaves the scope
+    with pytest.raises(BookStackNotFound) as found:
+        await scope.require_move("page", 10, 2, 3, to_via="chapter")
+    assert found.value.message == MODEL_NOT_FOUND
+    with pytest.raises(ScopeError, match=r"^Book 3 is not in this server's scope"):
+        await scope.require_move("chapter", 11, 2, 3)
 
 
 async def test_require_write_on_a_read_book(make_scope: Any) -> None:

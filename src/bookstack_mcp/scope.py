@@ -6,8 +6,8 @@ books on the shelf, as `GET /api/shelves/{id}` lists them; shelves are read at s
 on the first check after `SHELF_REFRESH_S`, so a book added to a shelf is covered after the next
 refresh. A shelf this server changes itself is refreshed right after the change
 (`refresh_shelf`), and one it deletes covers no books from then on (`shelf_deleted`). Before a
-real delete, the `delete` shelf entries holding the book are read again (`require(fresh=True)`).
-A book's mode:
+real delete, the `delete` shelf entries holding the book are read again (`require(fresh=True)`),
+and all shelves before a page or chapter moves to another book (`require_move`). A book's mode:
 
 1. A book entry decides for its book, whatever shelves the book is on.
 2. Otherwise the book gets the widest mode of the shelf entries it is on: `delete` over `write`
@@ -430,25 +430,39 @@ class Scope:
             )
 
     async def require_move(
-        self, kind: Literal["page", "chapter"], item_id: int, from_book: object, to_book: object
+        self,
+        kind: Literal["page", "chapter"],
+        item_id: int,
+        from_book: object,
+        to_book: object,
+        *,
+        to_via: ItemKind | None = None,
     ) -> None:
-        """Pass when moving page or chapter `item_id` from book `from_book` to book `to_book`
-        widens nothing: in the new book the scope may not allow more on it than in its own,
-        so moving into a `delete` book needs `delete` on the current one. Check `write` on
-        both books first (`require`); copying or creating content needs no more than that."""
-        if not self._active:
+        """Pass when page or chapter `item_id` may move from book `from_book` to book `to_book`:
+        `write` on both, and in the new book the scope may not allow more on it than in its
+        own, so moving into a `delete` book needs `delete` on the current one. Copying or
+        creating content needs no more than `write`.
+
+        A move between books reads the shelf entries again first (`refresh`): on lists minutes
+        old, a move could take content out of a book that lost its grant, or into one that
+        gained `delete`, without the fresh read a real delete makes. Outside the scope the
+        item looks missing (`kind`); the new book does too with `to_via` (the chapter it was
+        named by), or else `ScopeError` says it is not in the scope.
+        """
+        if not self._active or from_book == to_book:
             return
-        old, new = await self.mode(from_book), await self.mode(to_book)
-        if old is None or new is None or _RANK[new] <= _RANK[old]:
-            return
-        what = "deletes" if new == "delete" else "writes"
-        raise ScopeError(
-            f"{kind.capitalize()} {item_id} cannot move from book {from_book} to book {to_book}: "
-            f"BOOKSTACK_MCP_SCOPE allows {what} in book {to_book} but not in book {from_book}. "
-            "Nothing was written; copy the content into the new book instead, or ask the "
-            f"server's operator for an entry such as book:{from_book}={new} if moving should "
-            "be allowed."
-        )
+        await self.refresh()
+        await self.require(from_book, write=True, via=kind)
+        await self.require(to_book, write=True, via=to_via)
+        # Both books allow writing now, so only `delete` can be wider.
+        if await self.can_delete(to_book) and not await self.can_delete(from_book):
+            raise ScopeError(
+                f"{kind.capitalize()} {item_id} cannot move from book {from_book} to book "
+                f"{to_book}: BOOKSTACK_MCP_SCOPE allows deletes in book {to_book} but not in book "
+                f"{from_book}. Nothing was written; copy the content into the new book instead, "
+                f"or ask the server's operator for an entry such as book:{from_book}=delete if "
+                "moving should be allowed."
+            )
 
     def require_shelf(self, shelf_id: int, *, write: bool = False, delete: bool = False) -> None:
         """Pass for a shelf listed in the scope (any shelf without one), with `write` only for a

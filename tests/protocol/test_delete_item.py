@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from typing import Any
 
 import httpx2
@@ -497,6 +498,87 @@ async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
         f"{item} cannot move from book 2 to book 3: BOOKSTACK_MCP_SCOPE allows deletes in book 3 "
         "but not in book 2."
     )
+    assert [r for r in _requests(library) if not r.startswith("GET")] == []
+
+
+def _movable_page(fake: FakeBookStack, page_id: int, book_id: int) -> None:
+    """Page `page_id` in book `book_id`, which a `PUT` with `book_id` moves."""
+    book = [book_id]
+
+    def read(_request: httpx2.Request) -> dict[str, Any]:
+        return _page(page_id, book[0])
+
+    def move(request: httpx2.Request) -> dict[str, Any]:
+        book[0] = json.loads(request.content).get("book_id", book[0])
+        return _page(page_id, book[0])
+
+    fake.add("GET", f"/api/pages/{page_id}", read)
+    fake.add("PUT", f"/api/pages/{page_id}", move)
+    fake.add("DELETE", f"/api/pages/{page_id}", None, status=204)
+
+
+async def test_a_move_reads_the_shelves_again_when_its_book_lost_its_shelf(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    _movable_page(library, 50, 5)  # book 5 is in the scope through shelf 7 only
+    server = make_server(tools=[delete_item, update_page], toolsets="core,structure", scope=SCOPE)
+    async with Client(server) as mcp:
+        dry_run = await mcp.call_tool("delete_item", {"kind": "page", "id": 50})
+        assert dry_run.structured_content["deleted"] is False
+        # Someone takes book 5 off shelf 7 while the scope's list of it is cached.
+        library.add("GET", "/api/shelves/7", _shelf(7, [4]))
+        move = await mcp.call_tool(
+            "update_page", {"page_id": 50, "book_id": 3}, raise_on_error=False
+        )
+        delete = await mcp.call_tool(
+            "delete_item",
+            {"kind": "page", "id": 50, "dry_run": False, "confirm": True},
+            raise_on_error=False,
+        )
+    assert move.is_error
+    assert move.content[0].text.startswith("BookStack error (HTTP 404): Page not found.")
+    assert delete.is_error
+    assert [r for r in _requests(library) if not r.startswith("GET")] == []
+
+
+async def test_a_move_reads_the_shelves_again_when_its_target_joined_a_shelf(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    _movable_page(library, 20, 2)
+    library.add("GET", "/api/books/6", {"id": 6, "name": "Book 6", "slug": "b6", "contents": []})
+    server = make_server(tools=[delete_item, update_page], toolsets="core,structure", scope=SCOPE)
+    async with Client(server) as mcp:
+        dry_run = await mcp.call_tool(
+            "delete_item", {"kind": "book", "id": 6}, raise_on_error=False
+        )
+        assert dry_run.content[0].text.startswith("Book 6 allows no deletes on this server")
+        # The operator puts book 6 on shelf 7 while the scope's list of it is cached.
+        library.add("GET", "/api/shelves/7", _shelf(7, [4, 5, 6]))
+        move = await mcp.call_tool(
+            "update_page", {"page_id": 20, "book_id": 6}, raise_on_error=False
+        )
+    assert move.is_error
+    assert move.content[0].text.startswith(
+        "Page 20 cannot move from book 2 to book 6: BOOKSTACK_MCP_SCOPE allows deletes in book 6 "
+        "but not in book 2."
+    )
+    assert [r for r in _requests(library) if not r.startswith("GET")] == []
+
+
+async def test_a_move_into_a_chapter_whose_book_left_the_scope_looks_missing(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    _movable_page(library, 40, 4)  # books 4 and 5 are in the scope through shelf 7
+    library.add("GET", "/api/chapters/51", {"id": 51, "name": "Ch", "book_id": 5, "pages": []})
+    server = make_server(tools=[delete_item, update_page], toolsets="core,structure", scope=SCOPE)
+    async with Client(server) as mcp:
+        await mcp.call_tool("delete_item", {"kind": "page", "id": 40})
+        library.add("GET", "/api/shelves/7", _shelf(7, [4]))  # book 5 leaves shelf 7
+        move = await mcp.call_tool(
+            "update_page", {"page_id": 40, "chapter_id": 51}, raise_on_error=False
+        )
+    assert move.is_error
+    assert move.content[0].text.startswith(f"BookStack error (HTTP 404): {MODEL_NOT_FOUND}")
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
 
