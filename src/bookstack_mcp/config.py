@@ -182,7 +182,10 @@ class _EnvFileContent(DotEnvSettingsSource):
     """An env file's settings, parsed from its content rather than read from its path: the
     file is read once (`_read_env_text`), and a named pipe could not be read again. Only the
     variables `Settings` documents are taken from it (see `_documented`); pydantic-settings
-    would pass any other line on, and a field's bare name would set that field."""
+    would pass any other line on, and a field's bare name would set that field.
+
+    A line break inside a quoted value becomes a line feed, whether the file ends its lines with
+    CRLF or CR, as when the file was read as text."""
 
     def __init__(
         self, settings_cls: type[BaseSettings], content: str, env_ignore_empty: bool | None = None
@@ -191,7 +194,7 @@ class _EnvFileContent(DotEnvSettingsSource):
         super().__init__(settings_cls, env_file=None, env_ignore_empty=env_ignore_empty)
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
-        values = dotenv_values(stream=io.StringIO(self._content))
+        values = dotenv_values(stream=io.StringIO(self._content, newline=None))
         return _documented(
             self.settings_cls,
             {

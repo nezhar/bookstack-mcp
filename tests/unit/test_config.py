@@ -429,6 +429,19 @@ def test_environment_wins_over_the_env_file(
     assert settings.allow_delete is True  # left unset in the environment
 
 
+@pytest.mark.parametrize("newline", ["\r\n", "\r"])
+def test_env_file_line_breaks_in_a_quoted_value_become_newlines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, newline: str
+) -> None:
+    content = FILE_SETTINGS.replace(f"BOOKSTACK_TOKEN_SECRET={SECRET}\n", "")
+    content += 'BOOKSTACK_TOKEN_SECRET="first line\nsecond line\nthird line"\n'
+    (tmp_path / "bookstack.env").write_bytes(content.replace("\n", newline).encode())
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    settings = Settings.load()
+    assert settings.token_secret.get_secret_value() == "first line\nsecond line\nthird line"
+    assert settings.url == "https://from-file.example"
+
+
 @pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
 def test_token_in_the_environment_wins_over_a_token_file_in_the_env_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
