@@ -12,6 +12,7 @@ dependencies = [
     "httpx2>=2.16,<3",
     "pydantic>=2.12,<3",
     "pydantic-settings>=2.6,<3",
+    "python-dotenv>=1.0,<2",
 ]
 
 [project.scripts]

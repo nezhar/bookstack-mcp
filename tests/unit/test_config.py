@@ -1,4 +1,7 @@
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -12,7 +15,7 @@ SECRET = "s3cr3t-value-never-shown"  # noqa: S105
 def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Start from an empty BookStack environment in a directory without a .env file."""
     for name in list(os.environ):
-        if name.startswith("BOOKSTACK_"):
+        if name.upper().startswith("BOOKSTACK_"):
             monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
 
@@ -456,18 +459,132 @@ def test_token_file_in_the_environment_wins_over_a_token_in_the_env_file(
 
 
 @pytest.mark.usefixtures("base_env")
-@pytest.mark.parametrize("value", ["missing.env", "settings.d", "latin1.env", "", "  "])
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("missing.env", "does not exist"),
+        ("settings.d", "is not a file"),
+        ("latin1.env", "is not UTF-8 text"),
+    ],
+)
 def test_env_file_that_cannot_be_read_stops_startup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, problem: str
 ) -> None:
     (tmp_path / "settings.d").mkdir()
     (tmp_path / "latin1.env").write_bytes("BOOKSTACK_URL=https://grüße.example\n".encode("latin-1"))
     monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
     message = load_error()
-    assert message.startswith(
-        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file"
+    assert message == (
+        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file, "
+        f"but {(tmp_path / value).absolute()} {problem}"
     )
-    assert value.strip() == "" or value not in message
+    assert "example" not in message
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize("value", ["", "  "])
+def test_blank_env_file_variable_stops_startup(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    assert load_error() == (
+        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file; "
+        f"unset it, or set it to {os.devnull}, to read none"
+    )
+
+
+def test_env_file_variable_is_read_in_any_letter_case(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("bookstack_mcp_env_file", "bookstack.env")
+    settings = Settings.load()
+    assert (settings.read_only, settings.scope) == (True, None)
+    assert settings.env_file == tmp_path / "bookstack.env"
+
+
+def test_env_file_path_may_start_with_the_home_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "~/bookstack.env")
+    assert Settings.load().env_file == tmp_path / "bookstack.env"
+
+
+@contextmanager
+def named_pipe(path: Path, content: str) -> Iterator[None]:
+    """A named pipe at `path` whose first reader gets `content`. A later reader gets an empty
+    file instead of waiting for a writer forever, so a second read shows as missing settings
+    rather than a test that hangs."""
+    os.mkfifo(path)
+    done = threading.Event()
+
+    def serve() -> None:
+        data = content.encode()
+        while not done.is_set():
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:  # no reader waiting yet
+                done.wait(0.01)
+                continue
+            try:
+                os.set_blocking(fd, True)
+                while data:
+                    data = data[os.write(fd, data) :]
+            finally:
+                os.close(fd)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(5)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_env_file_that_is_a_named_pipe_is_read_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Some secret managers mount the file as a named pipe, which gives its content only once.
+    pipe = tmp_path / "bookstack.env"
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(pipe))
+    with named_pipe(pipe, f"{FILE_SETTINGS}BOOKSTACK_MCP_SCOPE=book:1=read\n"):
+        settings = Settings.load()
+    assert settings.url == "https://from-file.example"
+    assert (settings.read_only, len(settings.scope or ())) == (True, 1)
+    assert settings.env_file == pipe
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_unnamed_dotenv_that_is_a_named_pipe_stops_startup_unread(tmp_path: Path) -> None:
+    # The server used to read one; reading it now could block, or use up what it holds.
+    dotenv = tmp_path / ".env"
+    with named_pipe(dotenv, ""):
+        message = load_error()
+    assert message == (
+        f"invalid configuration: {dotenv} is not a regular file (a named pipe, device or "
+        "socket), so it was neither read nor checked for BookStack settings: the server reads "
+        f"an env file only when BOOKSTACK_MCP_ENV_FILE names it. Set BOOKSTACK_MCP_ENV_FILE="
+        f"{dotenv} to use it, set BOOKSTACK_MCP_ENV_FILE={os.devnull} to read no env file, or "
+        "remove it"
+    )
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_that_is_a_device_stops_startup_unread(tmp_path: Path) -> None:
+    if not Path(os.devnull).is_char_device():
+        pytest.skip("needs a null device file")
+    (tmp_path / ".env").symlink_to(os.devnull)
+    assert "is not a regular file" in load_error()
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_that_is_a_directory_is_ignored(tmp_path: Path) -> None:
+    (tmp_path / ".env").mkdir()
+    assert Settings.load().env_file is None
 
 
 @pytest.mark.usefixtures("base_env")
