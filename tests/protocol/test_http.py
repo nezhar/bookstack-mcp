@@ -382,6 +382,50 @@ async def test_jwks_keys_not_for_signatures_are_ignored(
     assert encrypting.status_code == 401
 
 
+async def test_calls_without_a_valid_token_never_reach_bookstack(
+    server: ASGIServer, make_token: MakeToken, fake_bookstack: FakeBookStack
+) -> None:
+    """A tool call or resource read without a usable token is refused before any tool runs,
+    so it sends BookStack nothing; the same call with a valid token does."""
+    fake_bookstack.add("GET", "/api/tags/names", TAGS)
+    fake_bookstack.add("GET", "/api/books/1", {"id": 1, "name": "Book", "contents": []})
+    calls = [
+        {"method": "tools/call", "params": {"name": "list_tags", "arguments": {}}},
+        {"method": "resources/read", "params": {"uri": "bookstack://book/1"}},
+    ]
+    refused = [
+        {},
+        bearer("not-a-jwt"),
+        bearer(make_token(exp=int(time.time()) - 5)),
+        bearer(make_token(typ="ID")),
+        bearer(make_token(aud="https://other.example.com")),
+    ]
+
+    async with server.http_client() as http:
+        statuses = [
+            (
+                await http.post(
+                    MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 2, **call},
+                    headers=MCP_HEADERS | headers,
+                )
+            ).status_code
+            for headers in refused
+            for call in calls
+        ]
+        asked_before = list(fake_bookstack.requests)
+        accepted = await http.post(
+            MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 3, **calls[0]},
+            headers=MCP_HEADERS | bearer(make_token()),
+        )
+
+    assert statuses == [401] * len(refused) * len(calls)
+    assert asked_before == []
+    assert accepted.status_code == 200
+    assert [r.url.path for r in fake_bookstack.requests] == ["/api/tags/names"]
+
+
 # -- tools over HTTP -------------------------------------------------------------------
 
 
@@ -438,6 +482,33 @@ async def test_resource_reads_log_who_read(
 
     [read] = [line for line in json_logs() if line["msg"] == "resource read"]
     assert (read["sub"], read["azp"]) == ("reader", "other-client")
+
+
+async def test_a_refused_call_still_names_who_made_it(
+    serve_http: ServeHttp,
+    make_token: MakeToken,
+    fake_bookstack: FakeBookStack,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    """A write the scope refuses, such as one a page's content talked a model into, is logged
+    with the user and client that asked for it, like any other call."""
+    page = {"id": 10, "name": "Policy", "book_id": 1, "markdown": "Text.", "updated_at": "x"}
+    fake_bookstack.add("GET", "/api/pages/10", page)
+
+    async with (
+        serve_http(scope="book:1=read,book:2=write") as server,
+        server.client(auth=make_token(sub="mallory", azp="agent-client")) as mcp,
+    ):
+        result = await mcp.call_tool(
+            "update_page", {"page_id": 10, "name": "Renamed"}, raise_on_error=False
+        )
+
+    assert result.is_error
+    assert "read-only for this server" in str(result.content[0].text)  # type: ignore[union-attr]
+    assert [r.method for r in fake_bookstack.requests] == ["GET"]
+    [call] = [line for line in json_logs() if line["msg"] == "tool call"]
+    assert (call["tool"], call["outcome"]) == ("update_page", "ScopeError")
+    assert (call["sub"], call["azp"]) == ("mallory", "agent-client")
 
 
 async def test_request_headers_cannot_change_the_bookstack_url_or_token(
@@ -645,6 +716,42 @@ async def test_health_asks_bookstack_at_most_every_ten_seconds(
     assert answers == [True, True, True, True, False, False]
     assert asked_before == 1
     assert len(fake_bookstack.requests) == 2
+
+
+async def test_health_asks_bookstack_once_for_callers_at_the_same_time(
+    bookstack_client: BookStackClient, jwks_client: httpx2.AsyncClient
+) -> None:
+    """Without a token, many `/health` requests at once, whatever they carry, send BookStack
+    one `GET /api/system`: the others wait for its answer."""
+    asked: list[str] = []
+
+    async def slow(request: httpx2.Request) -> httpx2.Response:
+        asked.append(str(request.url))
+        await asyncio.sleep(0.2)
+        return httpx2.Response(200, json=SYSTEM)
+
+    settings = http_settings()
+    mcp = build_server(
+        settings,
+        bookstack_client,
+        system_info(),
+        tools=[list_tags],
+        auth=build_auth(settings, jwks_client=jwks_client),
+    )
+    async with BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(slow)
+    ) as checker:
+        add_health_route(mcp, Health(checker))
+        async with (
+            asgi_server(mcp, path=MCP_PATH, **http_options(settings)) as server,
+            server.http_client() as http,
+        ):
+            answers = await asyncio.gather(
+                *(http.get("/health", params={"path": f"/api/pages/{n}"}) for n in range(20))
+            )
+
+    assert [answer.status_code for answer in answers] == [200] * 20
+    assert asked == [f"{BASE_URL}/api/system"]
 
 
 async def test_health_gives_up_on_a_bookstack_that_does_not_answer() -> None:
