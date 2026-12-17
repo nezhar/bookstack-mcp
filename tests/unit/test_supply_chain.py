@@ -26,6 +26,14 @@ _DIGEST = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 _ASSIGNMENT = re.compile(r"\w+=.*", re.DOTALL)
 _PINNED_ACTION = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}")
 _UV_VERSION = re.compile(r"\d+\.\d+\.\d+")
+# The release in the comment Dependabot keeps after an action's commit: `@<sha> # v3.99.7`.
+_TRUFFLEHOG_RELEASE = re.compile(
+    r"uses:\s*trufflesecurity/trufflehog@[0-9a-f]{40}\s+#\s*v(\d+\.\d+\.\d+)\s*$", re.MULTILINE
+)
+# `|| true`, `|| :`, `set +e` and the like let a failing command pass.
+_IGNORES_FAILURE = re.compile(
+    r"\|\|\s*(?:true|:)(?![\w-])|\bset\s+\+e\b|\bset\s+\+o\s+errexit\b|--no-fail\b"
+)
 # Installs that bypass uv.lock.
 _UNLOCKED_INSTALL = re.compile(
     r"\bpip3?\s+install\b|-m\s+pip\b|\buv\s+(?:pip|add|tool)\b|\buvx\b|\bpipx\b"
@@ -326,22 +334,34 @@ def test_checkouts_keep_no_credentials() -> None:
 
 
 def test_the_workflows_and_the_image_use_one_pinned_uv() -> None:
-    versions = [
+    setups = [
         (name, job_id, str((step.get("with") or {}).get("version", "")))
         for name, job_id, step, _, _ in _steps()
         if step.get("uses", "").startswith("astral-sh/setup-uv@")
     ]
-    assert versions
-    assert [v for v in versions if not _UV_VERSION.fullmatch(v[2])] == []
-    # Dependabot updates the Dockerfile's uv image but not the workflows' version.
-    versions += [
-        (path.name, "", match.group(1))
-        for path in _dockerfiles()
-        for image in _dockerfile_images(path)
-        if (match := re.fullmatch(r"ghcr\.io/astral-sh/uv:([\d.]+)@\S+", image))
+    assert setups
+    unpinned = [
+        f"{name} {job_id}" for name, job_id, version in setups if not _UV_VERSION.fullmatch(version)
     ]
-    assert any(name == "Dockerfile" for name, _, _ in versions)
-    assert len({version for _, _, version in versions}) == 1, versions
+    assert unpinned == [], f"Give every astral-sh/setup-uv step `version: X.Y.Z`: {unpinned}"
+    docker = sorted(
+        {
+            match.group(1)
+            for path in _dockerfiles()
+            for image in _dockerfile_images(path)
+            if (match := re.fullmatch(r"ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)@\S+", image))
+        }
+    )
+    assert len(docker) == 1, (
+        "The Dockerfile copies uv from one ghcr.io/astral-sh/uv:X.Y.Z@sha256:… image, with its "
+        f"version as the tag; found the versions {docker}."
+    )
+    workflows = sorted({version for _, _, version in setups})
+    # Dependabot updates the Dockerfile's uv image but not the workflows' version.
+    assert workflows == docker, (
+        f"Dockerfile copies uv {docker[0]}; setup-uv pins {workflows}. Set version: of every "
+        f"astral-sh/setup-uv step to {docker[0]} (Dependabot bumps only the Dockerfile)."
+    )
 
 
 def test_dependencies_install_from_the_lockfile_only() -> None:
@@ -408,6 +428,13 @@ def test_the_lock_check_audits_and_secret_scan_always_run() -> None:
         for key in ("if", "continue-on-error")
         if key in step or key in job
     ]
+    skippable += [
+        (what, match.group(0))
+        for what, found in guarded.items()
+        for step, _ in found
+        for text in [step.get("run", ""), *map(str, (step.get("with") or {}).values())]
+        if (match := _IGNORES_FAILURE.search(text))
+    ]
     assert skippable == []
     nightly = dict(_workflows())["nightly.yml"]
     # PyYAML reads the key `on` as true.
@@ -424,3 +451,46 @@ def test_the_secret_scan_has_the_commits_it_scans() -> None:
     for job in scans:
         checkout = [s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
         assert [(s.get("with") or {}).get("fetch-depth") for s in checkout] == [0]
+
+
+def test_the_secret_scan_runs_its_image_by_digest_at_the_action_release() -> None:
+    # The action runs `docker run ghcr.io/trufflesecurity/trufflehog:<version>`, so `version:`
+    # names the image: the action's release as the tag, with the digest of its index.
+    scans = [
+        (name, step)
+        for name, _, step, _, _ in _steps()
+        if step.get("uses", "").startswith("trufflesecurity/trufflehog@")
+    ]
+    assert scans
+    for name, step in scans:
+        releases = set(
+            _TRUFFLEHOG_RELEASE.findall((WORKFLOW_DIR / name).read_text(encoding="utf-8"))
+        )
+        assert len(releases) == 1, (
+            f"{name}: end the trufflesecurity/trufflehog@<commit> line with its release, "
+            "`# vX.Y.Z`."
+        )
+        [release] = releases
+        version = str((step.get("with") or {}).get("version", ""))
+        match = re.fullmatch(r"(\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}", version)
+        assert match is not None and match.group(1) == release, (
+            f"{name}: the TruffleHog action is v{release}, and its image is version: {version!r}. "
+            f"Set version: to {release}@sha256:<digest of the multi-arch index of "
+            f"ghcr.io/trufflesecurity/trufflehog:{release}> (Dependabot bumps only the action's "
+            "commit)."
+        )
+
+
+def test_dependabot_updates_the_actions_the_dockerfile_and_the_compose_example() -> None:
+    config = _load(ROOT / ".github" / "dependabot.yml")
+    updates = {(u["package-ecosystem"], u["directory"]): u for u in config["updates"]}
+    assert set(updates) >= {("docker", "/"), ("docker-compose", "/deploy"), ("github-actions", "/")}
+    # New python:3.12-slim digests only; another Python version is a change of its own.
+    ignored = {
+        rule["dependency-name"]: set(rule.get("update-types", []))
+        for rule in updates[("docker", "/")].get("ignore", [])
+    }
+    assert ignored.get("python") == {
+        "version-update:semver-major",
+        "version-update:semver-minor",
+    }
