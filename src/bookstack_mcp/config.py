@@ -7,15 +7,18 @@ variable name automatically.
 `Settings.load()` reads a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it,
 never `.env` in the working directory on its own: an MCP client may start the server inside a
 project whose `.env` would otherwise turn off TLS checks, allow deletes or widen the scope.
-Without the variable, a `.env` there that sets any `BOOKSTACK_` variable stops startup instead
-(only its names are looked at): the server read such a file on its own before, and dropping a
-scope or read-only mode kept in it without a word would widen what the server may do.
+Without the variable, a `.env` there that sets a setting the environment leaves unset stops
+startup instead (only its names are looked at): the server read such a file on its own before,
+and dropping a scope or read-only mode kept in it without a word would widen what the server
+may do. `BOOKSTACK_MCP_ENV_FILE` naming the null device (`os.devnull`) reads no file and skips
+that check.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from ipaddress import ip_address
 from pathlib import Path
@@ -131,7 +134,8 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
 _SCOPE_VAR = "BOOKSTACK_MCP_SCOPE"
 
 ENV_FILE_VAR = "BOOKSTACK_MCP_ENV_FILE"
-"""Names the env file `Settings.load()` reads. Taken from the environment only, never a file."""
+"""Names the env file `Settings.load()` reads, or the null device (`os.devnull`) for none. Taken
+from the environment only, never a file."""
 
 
 class _BlankScope(PydanticBaseSettingsSource):
@@ -341,24 +345,33 @@ class Settings(BaseSettings):
         """Read the settings, or raise `ConfigError` naming each broken variable and rule.
 
         Settings come from the environment, and for those it leaves unset from the env file
-        `BOOKSTACK_MCP_ENV_FILE` names, if it is set; a file it names must be readable. While
-        it is unset, a `.env` in the working directory that sets any `BOOKSTACK_` variable is
-        refused (`_refuse_unnamed_dotenv`). Constructing `Settings` directly reads no env file.
+        `BOOKSTACK_MCP_ENV_FILE` names, if it is set; a file it names must be readable, and
+        the null device reads none. While it is unset, a `.env` in the working directory that
+        sets a setting the environment leaves unset is refused (`_refuse_unnamed_dotenv`).
+        Constructing `Settings` directly reads no env file.
         """
-        env_file = _env_file_from_environment()
-        if env_file is None:
+        named = os.environ.get(ENV_FILE_VAR)
+        if named is None:
             _refuse_unnamed_dotenv(cls)
+        env_file = None if named is None else _named_env_file(named)
         try:
             settings = cls(_env_file=env_file)
         except ValidationError as exc:
             raise ConfigError(_describe(cls, exc)) from None
         settings._env_file_path = env_file
+        settings._env_file_off = named is not None and env_file is None
         return settings
 
     @property
     def env_file(self) -> Path | None:
         """The env file the settings were read from, as an absolute path; `None` for none."""
         return self._env_file_path
+
+    @property
+    def env_file_off(self) -> bool:
+        """Whether `BOOKSTACK_MCP_ENV_FILE` names the null device: no env file is read, and
+        `.env` in the working directory is not looked at."""
+        return self._env_file_off
 
     @property
     def notices(self) -> tuple[str, ...]:
@@ -374,6 +387,7 @@ class Settings(BaseSettings):
 
     _notices: tuple[str, ...] = ()
     _env_file_path: Path | None = None
+    _env_file_off: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -560,20 +574,19 @@ class Settings(BaseSettings):
         return self
 
 
-def _env_file_from_environment() -> Path | None:
+def _named_env_file(value: str) -> Path | None:
     """The file `BOOKSTACK_MCP_ENV_FILE` names, made absolute against the working directory;
-    `None` when it is unset. Raises `ConfigError` when it is blank or names no readable UTF-8
-    text file: settings the file was meant to set must not be dropped without a word."""
-    value = os.environ.get(ENV_FILE_VAR)
-    if value is None:
-        return None
+    `None` for the null device. Raises `ConfigError` when it is blank or names no readable
+    UTF-8 text file: settings the file was meant to set must not be dropped without a word."""
     problem = (
         f"invalid configuration: {ENV_FILE_VAR}: must name a readable UTF-8 text file, as an "
         "absolute path or one relative to the working directory"
     )
     if not value.strip():
-        raise ConfigError(f"{problem}; unset it to read no env file")
+        raise ConfigError(f"{problem}; unset it, or set it to {os.devnull}, to read none")
     try:
+        if Path(value) == Path(os.devnull):
+            return None
         path = Path(value).absolute()
         if path.is_file():
             path.read_text(encoding="utf-8")
@@ -584,46 +597,65 @@ def _env_file_from_environment() -> Path | None:
 
 
 _DOTENV = ".env"
-_PREFIX = "BOOKSTACK_"
 
 
-def _dotenv_names(settings_cls: type[BaseSettings]) -> tuple[str, ...] | None:
-    """The variable names `.env` in the working directory sets, in lower case, parsed as an
-    env file is (`DotEnvSettingsSource`); its values are never used. `()` when there is no
-    such file, `None` when it cannot be read."""
+def _used(values: Mapping[str, str | None]) -> set[str]:
+    """The names among `values` (in lower case) that `Settings` takes a value from: not an
+    empty one (`env_ignore_empty`), except a blank `BOOKSTACK_MCP_SCOPE`, which it refuses
+    (`_BlankScope`)."""
+    return {
+        name
+        for name, value in values.items()
+        if value or (name == _SCOPE_VAR.lower() and value is not None)
+    }
+
+
+def _dotenv_names(settings_cls: type[BaseSettings]) -> set[str] | None:
+    """The variable names `.env` in the working directory sets, in lower case, parsed as the
+    server used to read it (`DotEnvSettingsSource`; see `_used`); its values are never used.
+    Empty when there is no such file, `None` when it cannot be read."""
     path = Path(_DOTENV)
     if not path.is_file():  # not a FIFO either, whose reading could block
-        return ()
+        return set()
     try:
         source = DotEnvSettingsSource(
             settings_cls, env_file=path.absolute(), env_ignore_empty=False
         )
     except (OSError, UnicodeDecodeError, ValueError):
         return None
-    return tuple(source.env_vars)
+    return _used(source.env_vars)
 
 
-def _refuse_unnamed_dotenv(settings_cls: type[Settings]) -> None:
-    """Raise `ConfigError` when `.env` in the working directory sets a `BOOKSTACK_` variable
-    (in any letter case, as the server used to read them). The message names the settings it
-    knows among them and counts the rest, whose names may hold anything; never a value."""
-    names = [name for name in _dotenv_names(settings_cls) or () if name.upper().startswith(_PREFIX)]
-    if not names:
-        return
-    known = {ENV_FILE_VAR} | {
-        info.validation_alias.upper()
+def _left_to_a_file(settings_cls: type[Settings], names: Iterable[str]) -> list[str]:
+    """The settings among `names` (in lower case) that an env file would set: the ones the
+    server knows that the environment leaves unset or empty (see `_used`). A token and its
+    `_FILE` form count as one: when the environment sets either, a file sets neither."""
+    known = {
+        info.validation_alias.lower(): info.validation_alias
         for info in settings_cls.model_fields.values()
         if isinstance(info.validation_alias, str)
     }
-    listed = sorted({name.upper() for name in names} & known)
-    others = sum(1 for name in names if name.upper() not in known)
-    if others:
-        listed.append(f"{others} other name{'s' if others > 1 else ''} starting with {_PREFIX}")
+    in_env = _used(EnvSettingsSource(settings_cls, env_ignore_empty=False).env_vars)
+    for var in _SECRET_VARS:
+        pair = {var.lower(), f"{var}_FILE".lower()}
+        if pair & in_env:
+            in_env |= pair
+    return sorted(known[name] for name in set(names) if name in known and name not in in_env)
+
+
+def _refuse_unnamed_dotenv(settings_cls: type[Settings]) -> None:
+    """Raise `ConfigError` when `.env` in the working directory sets a setting the environment
+    leaves unset, which the server used to take from it. The message names those settings and
+    the file, never a value."""
+    settings = _left_to_a_file(settings_cls, _dotenv_names(settings_cls) or ())
+    if not settings:
+        return
+    path = Path(_DOTENV).absolute()
     raise ConfigError(
-        f"invalid configuration: the .env file in the working directory sets BookStack "
-        f"settings ({', '.join(listed)}) but was not read: the server reads an env file only "
-        f"when {ENV_FILE_VAR} names it. Set {ENV_FILE_VAR} to the file's absolute path to use "
-        "it, or remove the BookStack settings from it"
+        f"invalid configuration: {path} sets {', '.join(settings)}, which the environment "
+        f"leaves unset, but was not read: the server reads an env file only when "
+        f"{ENV_FILE_VAR} names it. Set {ENV_FILE_VAR}={path} to use it, set "
+        f"{ENV_FILE_VAR}={os.devnull} to read no env file, or remove those settings from it"
     )
 
 
@@ -633,8 +665,8 @@ def unreadable_dotenv_note() -> str | None:
     if ENV_FILE_VAR in os.environ or _dotenv_names(Settings) is not None:
         return None
     return (
-        "the .env file in the working directory could not be read, so it was not checked for "
-        f"BookStack settings; none are taken from it (name it with {ENV_FILE_VAR} to use it)"
+        f"{Path(_DOTENV).absolute()} could not be read, so it was not checked for BookStack "
+        f"settings; none are taken from it (name it with {ENV_FILE_VAR} to use it)"
     )
 
 

@@ -181,11 +181,13 @@ def test_setting_in_an_unnamed_env_file_stops_startup_unread(tmp_path: Path, lin
     # Without BOOKSTACK_MCP_ENV_FILE no file is read, and a scope left in ./.env, where the
     # server used to find it, stops startup rather than silently lifting every limit.
     (tmp_path / ".env").write_text(f"{line}\n", encoding="utf-8")
+    dotenv = tmp_path / ".env"
     assert refused() == (
-        "invalid configuration: the .env file in the working directory sets BookStack settings "
-        "(BOOKSTACK_MCP_SCOPE) but was not read: the server reads an env file only when "
-        "BOOKSTACK_MCP_ENV_FILE names it. Set BOOKSTACK_MCP_ENV_FILE to the file's absolute "
-        "path to use it, or remove the BookStack settings from it"
+        f"invalid configuration: {dotenv} sets BOOKSTACK_MCP_SCOPE, which the environment "
+        "leaves unset, but was not read: the server reads an env file only when "
+        f"BOOKSTACK_MCP_ENV_FILE names it. Set BOOKSTACK_MCP_ENV_FILE={dotenv} to use it, set "
+        f"BOOKSTACK_MCP_ENV_FILE={os.devnull} to read no env file, or remove those settings "
+        "from it"
     )
 
 

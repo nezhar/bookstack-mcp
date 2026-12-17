@@ -113,5 +113,5 @@ def test_dotenv_that_is_not_utf8_does_not_stop_check(tmp_path: Path, bookstack: 
     )
     assert result.returncode == 0, result.stderr
     assert "Traceback" not in result.stderr
-    assert "Note: the .env file in the working directory could not be read" in result.stderr
+    assert f"Note: {tmp_path / '.env'} could not be read" in result.stderr
     assert "BookStack version: v26.09.2" in result.stderr

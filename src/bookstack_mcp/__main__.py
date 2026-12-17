@@ -15,6 +15,7 @@ import asyncio
 import functools
 import itertools
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from typing import NoReturn
@@ -381,6 +382,8 @@ async def check(settings: Settings) -> int:
 
     if settings.env_file is not None:
         out(f"Env file: {settings.env_file}")
+    elif settings.env_file_off:
+        out(f"Env file: none ({ENV_FILE_VAR} names {os.devnull})")
     else:
         out(f"Env file: none ({ENV_FILE_VAR} is not set)")
         if (note := unreadable_dotenv_note()) is not None:

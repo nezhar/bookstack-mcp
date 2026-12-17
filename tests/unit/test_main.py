@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,10 @@ Handler = Callable[[httpx2.Request], httpx2.Response]
 
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A token and URL in the environment, nothing else of BookStack's, in an empty directory."""
+    for name in list(os.environ):
+        if name.upper().startswith("BOOKSTACK_"):
+            monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOKSTACK_URL", BASE_URL)
     monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id")
@@ -145,7 +150,6 @@ def test_unnamed_dotenv_with_bookstack_settings_exits_2(
 ) -> None:
     # The token is in the environment, as in an MCP client's configuration; the scope or
     # read-only mode sits in ./.env, where the server used to find it on its own.
-    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
     (tmp_path / ".env").write_text(
         f"{line}\nBOOKSTACK_TOKEN_SECRET=dotenv-secret-value\n", encoding="utf-8"
     )
@@ -160,11 +164,11 @@ def test_unnamed_dotenv_with_bookstack_settings_exits_2(
     assert run_main(argv) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
+    # The environment sets the token, so the file's token line is not one the server needs.
     assert (
-        f"the .env file in the working directory sets BookStack settings ({named}, "
-        "BOOKSTACK_TOKEN_SECRET) but was not read"
+        f"{tmp_path / '.env'} sets {named}, which the environment leaves unset, but was not read"
     ) in captured.err
-    assert "Set BOOKSTACK_MCP_ENV_FILE to the file's absolute path" in captured.err
+    assert f"Set BOOKSTACK_MCP_ENV_FILE={tmp_path / '.env'} to use it" in captured.err
     for value in ("4242", "true", "dotenv-secret-value"):
         assert value not in captured.err
     assert served == []
@@ -174,7 +178,6 @@ def test_check_says_no_env_file_was_read(
     env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # A project's own .env without BookStack settings: not read, and not worth a note.
-    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
     (tmp_path / ".env").write_text("DEBUG=1\n", encoding="utf-8")
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
@@ -186,16 +189,27 @@ def test_check_says_no_env_file_was_read(
 def test_check_notes_an_unreadable_dotenv(
     env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("BOOKSTACK_MCP_ENV_FILE", raising=False)
     (tmp_path / ".env").write_bytes(b"\xff\xfeBOOKSTACK_MCP_READ_ONLY=true\n")
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
     assert (
-        "Note: the .env file in the working directory could not be read, so it was not checked "
-        "for BookStack settings"
+        f"Note: {tmp_path / '.env'} could not be read, so it was not checked for BookStack settings"
     ) in err
     assert "Read-only: no" in err
+
+
+def test_check_says_the_null_device_reads_no_env_file(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", os.devnull)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert f"Env file: none (BOOKSTACK_MCP_ENV_FILE names {os.devnull})" in err
+    assert "Read-only: no" in err
+    assert "Note:" not in err
 
 
 def test_check_reports_to_stderr(
