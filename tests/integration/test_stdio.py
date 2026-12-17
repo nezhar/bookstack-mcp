@@ -45,15 +45,19 @@ async def _read_until(
             return dict(message)
 
 
-async def test_stdout_carries_only_json_rpc(bookstack: BookStackInstance) -> None:
+async def test_stdout_carries_only_json_rpc(bookstack: BookStackInstance, tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv is not None, "uv must be on PATH"
+    # An empty env file, so that a developer's .env in the repository changes nothing.
+    no_settings = tmp_path / "empty.env"
+    no_settings.write_text("", encoding="utf-8")
     env = os.environ | {
         "BOOKSTACK_URL": bookstack.base_url,
         "BOOKSTACK_TOKEN_ID": bookstack.admin.token_id,
         "BOOKSTACK_TOKEN_SECRET": bookstack.admin.token_secret,
         "BOOKSTACK_MCP_TOOLSETS": "core,structure,collab,files,admin",
         "BOOKSTACK_MCP_LOG_LEVEL": "DEBUG",
+        "BOOKSTACK_MCP_ENV_FILE": str(no_settings),
     }
     process = await asyncio.create_subprocess_exec(
         uv,
@@ -130,6 +134,7 @@ async def test_a_bookstack_that_never_answers_does_not_hold_up_the_handshake(
         "BOOKSTACK_TOKEN_SECRET": "secret",
     }
     env.pop("BOOKSTACK_MCP_SCOPE", None)
+    env.pop("BOOKSTACK_MCP_ENV_FILE", None)
     if scope is not None:
         env["BOOKSTACK_MCP_SCOPE"] = scope
     started = time.monotonic()

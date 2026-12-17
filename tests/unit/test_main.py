@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,10 @@ Handler = Callable[[httpx2.Request], httpx2.Response]
 
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A token and URL in the environment, nothing else of BookStack's, in an empty directory."""
+    for name in list(os.environ):
+        if name.upper().startswith("BOOKSTACK_"):
+            monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOKSTACK_URL", BASE_URL)
     monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id")
@@ -69,6 +74,14 @@ def run_main(argv: list[str]) -> int:
     return code if isinstance(code, int) else 1
 
 
+def test_client_reads_json_up_to_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "BookStackClient", lambda *_args, **kwargs: built.update(kwargs))
+    values: dict[str, Any] = {"max_json_bytes": 3 * 1024 * 1024}
+    cli.make_client(settings().model_copy(update=values))
+    assert built["max_json_bytes"] == 3 * 1024 * 1024
+
+
 def test_version_goes_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
     assert run_main(["--version"]) == 0
     captured = capsys.readouterr()
@@ -93,6 +106,118 @@ def test_missing_configuration_exits_2(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "BOOKSTACK_URL: is required" in captured.err
+
+
+def ok_handler(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path == "/api/system":
+        return httpx2.Response(200, json=SYSTEM)
+    return httpx2.Response(200, json={"data": [], "total": 0})
+
+
+@pytest.mark.parametrize("value", ["missing.env", ""])
+def test_env_file_that_cannot_be_read_exits_2(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file" in captured.err
+
+
+def test_check_names_the_env_file_it_read(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "bookstack.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert f"Env file: {tmp_path / 'bookstack.env'}\n" in err
+    assert "Read-only: yes" in err
+    assert "Note:" not in err
+
+
+@pytest.mark.parametrize("argv", [[], ["check"]])
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ("BOOKSTACK_MCP_SCOPE=book:4242=read", "BOOKSTACK_MCP_SCOPE"),
+        ("BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+    ],
+)
+def test_unnamed_dotenv_with_bookstack_settings_exits_2(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    line: str,
+    named: str,
+) -> None:
+    # The token is in the environment, as in an MCP client's configuration; the scope or
+    # read-only mode sits in ./.env, where the server used to find it on its own.
+    (tmp_path / ".env").write_text(
+        f"{line}\nBOOKSTACK_TOKEN_SECRET=dotenv-secret-value\n", encoding="utf-8"
+    )
+    served: list[Settings] = []
+
+    async def serve(settings: Settings) -> None:
+        served.append(settings)
+
+    monkeypatch.setattr(cli, "serve", serve)
+    monkeypatch.setattr(cli, "setup_logging", lambda _level: None)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    # The environment sets the token, so the file's token line is not one the server needs.
+    assert (
+        f"{tmp_path / '.env'} sets {named}, which the environment leaves unset, but was not read"
+    ) in captured.err
+    assert f"Set BOOKSTACK_MCP_ENV_FILE={tmp_path / '.env'} to use it" in captured.err
+    for value in ("4242", "true", "dotenv-secret-value"):
+        assert value not in captured.err
+    assert served == []
+
+
+def test_check_says_no_env_file_was_read(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A project's own .env without BookStack settings: not read, and not worth a note.
+    (tmp_path / ".env").write_text("DEBUG=1\n", encoding="utf-8")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert "Env file: none (BOOKSTACK_MCP_ENV_FILE is not set)" in err
+    assert "Note:" not in err
+
+
+def test_check_notes_an_unreadable_dotenv(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".env").write_bytes(b"\xff\xfeBOOKSTACK_MCP_READ_ONLY=true\n")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert (
+        f"Note: {tmp_path / '.env'} could not be read, so it was not checked for BookStack settings"
+    ) in err
+    assert "Read-only: no" in err
+
+
+def test_check_says_the_null_device_reads_no_env_file(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", os.devnull)
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert f"Env file: none (BOOKSTACK_MCP_ENV_FILE names {os.devnull})" in err
+    assert "Read-only: no" in err
+    assert "Note:" not in err
 
 
 def test_check_reports_to_stderr(

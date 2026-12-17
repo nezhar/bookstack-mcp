@@ -15,6 +15,7 @@ import asyncio
 import functools
 import itertools
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from typing import NoReturn
@@ -33,7 +34,7 @@ from bookstack_mcp.client.errors import (
     BookStackServerError,
     BookStackUnavailable,
 )
-from bookstack_mcp.config import ConfigError, Settings
+from bookstack_mcp.config import ENV_FILE_VAR, ConfigError, Settings, unreadable_dotenv_note
 from bookstack_mcp.http_transport import (
     HEALTH_REQUESTS_PER_MINUTE,
     HEALTH_TIMEOUT_S,
@@ -122,6 +123,7 @@ def make_client(
         verify=settings.ca_bundle or settings.verify_tls,
         requests_per_minute=requests_per_minute or settings.requests_per_minute,
         retry=retry,
+        max_json_bytes=settings.max_json_bytes,
     )
 
 
@@ -379,6 +381,14 @@ async def check(settings: Settings) -> int:
     def out(line: str) -> None:
         print(line, file=sys.stderr)
 
+    if settings.env_file is not None:
+        out(f"Env file: {settings.env_file}")
+    elif settings.env_file_off:
+        out(f"Env file: none ({ENV_FILE_VAR} names {os.devnull})")
+    else:
+        out(f"Env file: none ({ENV_FILE_VAR} is not set)")
+        if (note := unreadable_dotenv_note()) is not None:
+            out(f"Note: {note}")
     async with make_client(settings) as client:
         try:
             reported = await client.system()

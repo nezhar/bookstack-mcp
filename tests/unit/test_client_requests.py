@@ -3,8 +3,10 @@
 These tests check what the client sends, never how BookStack answers.
 """
 
+import gzip
 import json
 import logging
+import tracemalloc
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -14,8 +16,13 @@ import pytest
 from pydantic import SecretStr
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client import BookStackClient, BookStackNotFound, BookStackResponseTooLarge
-from bookstack_mcp.client.http import list_params
+from bookstack_mcp.client import (
+    BookStackClient,
+    BookStackError,
+    BookStackNotFound,
+    BookStackResponseTooLarge,
+)
+from bookstack_mcp.client.http import MAX_JSON_BYTES, MAX_SMALL_JSON_BYTES, list_params
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
@@ -264,6 +271,151 @@ async def test_get_bytes_rejects_declared_length() -> None:
     async with make_client(rec) as client:
         with pytest.raises(BookStackResponseTooLarge):
             await client.get_bytes("/image-gallery/1/data", max_bytes=10)
+
+
+class Body:
+    """A response body sent in chunks, counting how many were taken."""
+
+    def __init__(self, chunks: int, size: int = 1000) -> None:
+        self.chunks, self.size, self.taken = chunks, size, 0
+
+    async def __aiter__(self) -> Any:
+        for _ in range(self.chunks):
+            self.taken += 1
+            yield b" " * self.size
+
+
+async def test_json_past_the_declared_ceiling_is_refused_unread() -> None:
+    body = Body(chunks=1)
+    headers = {"content-length": str(MAX_JSON_BYTES + 1), "content-type": "application/json"}
+    rec = Recorder(httpx2.Response(200, headers=headers, content=body))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackError) as info:
+            await client.get_json("/pages/1")
+    assert not isinstance(info.value, BookStackResponseTooLarge)
+    assert info.value.message == (
+        "BookStack's answer to GET /api/pages/1 is larger than 64 MiB, the most the server "
+        "reads as JSON."
+    )
+    assert "include tags" in info.value.hint
+    assert "BOOKSTACK_MCP_MAX_JSON_BYTES" in info.value.hint
+    assert "BOOKSTACK_URL" in info.value.hint
+    assert body.taken == 0
+
+
+async def test_json_past_the_ceiling_stops_while_streaming() -> None:
+    body = Body(chunks=100)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=body)
+
+    async with make_client(handler, max_json_bytes=2500) as client:
+        with pytest.raises(BookStackError, match="larger than 2500 bytes") as info:
+            await client.list_page("/pages")
+    assert not isinstance(info.value, BookStackResponseTooLarge)
+    assert body.taken == 3
+
+
+async def test_answer_without_page_content_has_a_lower_ceiling() -> None:
+    # Parsing many small objects takes far more memory than their bytes, so a list answer is
+    # refused well before the ceiling for a page; a page read of the same size is read.
+    answer = json.dumps({"data": [], "total": 0, "html": "x" * MAX_SMALL_JSON_BYTES}).encode()
+    assert MAX_SMALL_JSON_BYTES < len(answer) < MAX_JSON_BYTES
+    rec = Recorder(httpx2.Response(200, content=answer))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackError) as info:
+            await client.list_page("/pages")
+        assert len((await client.get_json("/pages/1"))["html"]) == MAX_SMALL_JSON_BYTES
+    assert info.value.message == (
+        "BookStack's answer to GET /api/pages is larger than 8 MiB, the most the server reads "
+        "as JSON without page content."
+    )
+    assert "BOOKSTACK_URL" in info.value.hint
+
+
+async def test_path_outside_the_registry_has_the_lower_ceiling() -> None:
+    # Only the endpoints the registry marks as large may answer with more than 8 MiB.
+    answer = json.dumps({"id": 1, "html": "x" * MAX_SMALL_JSON_BYTES}).encode()
+    rec = Recorder(httpx2.Response(200, content=answer))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackError) as info:
+            await client.get_json("/users/1")
+        assert (await client.get_json("/pages/1"))["id"] == 1
+    assert info.value.message == (
+        "BookStack's answer to GET /api/users/1 is larger than 8 MiB, the most the server reads "
+        "as JSON without page content."
+    )
+
+
+@pytest.mark.parametrize("path", ["/books/1", "/chapters/1", "/shelves/1", "/revisions/1"])
+async def test_reads_with_unpaged_contents_or_a_page_have_the_page_ceiling(path: str) -> None:
+    rec = Recorder(httpx2.Response(200, content=b'{"id": 1}'))
+    async with make_client(rec, max_json_bytes=8) as client:
+        with pytest.raises(BookStackError) as info:
+            await client.get_json(path)
+    assert info.value.message.endswith("larger than 8 bytes, the most the server reads as JSON.")
+    assert "BOOKSTACK_MCP_MAX_JSON_BYTES" in info.value.hint
+
+
+async def test_compressed_answer_is_measured_unpacked() -> None:
+    # A small gzip body that unpacks past the ceiling is refused while it streams.
+    packed = gzip.compress(b" " * (MAX_SMALL_JSON_BYTES + 1))
+    assert len(packed) < 64 * 1024
+    headers = {"content-encoding": "gzip", "content-type": "application/json"}
+    rec = Recorder(httpx2.Response(200, headers=headers, content=packed))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackError, match="larger than 8 MiB"):
+            await client.list_page("/pages")
+
+
+async def test_page_answer_is_parsed_in_about_twice_its_size() -> None:
+    # The chunks go into one buffer, which is emptied once decoded: the bytes, the text and the
+    # parsed page are never all held at once (that took three times the answer's size).
+    answer = json.dumps({"id": 1, "html": "x" * (4 * 1024 * 1024)}).encode()
+
+    class Chunks:
+        async def __aiter__(self) -> Any:
+            for start in range(0, len(answer), 64 * 1024):
+                yield bytes(bytearray(answer[start : start + 64 * 1024]))  # a fresh chunk
+
+    async with make_client(lambda _request: httpx2.Response(200, content=Chunks())) as client:
+        tracemalloc.start()
+        try:
+            page = await client.get_json("/pages/1")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert len(page["html"]) == 4 * 1024 * 1024
+    assert peak < 2.5 * len(answer)
+
+
+async def test_json_up_to_the_ceiling_is_read() -> None:
+    answer = json.dumps({"id": 1, "html": "x" * 100}).encode()
+    rec = Recorder(httpx2.Response(200, content=answer))
+    async with make_client(rec, max_json_bytes=len(answer)) as client:
+        assert (await client.get_json("/pages/1"))["id"] == 1
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_write_answer_past_the_ceiling_says_the_write_was_accepted(method: str) -> None:
+    rec = Recorder(httpx2.Response(200, content=b" " * 100))
+    async with make_client(rec, max_json_bytes=10) as client:
+        with pytest.raises(BookStackError) as info:
+            if method == "POST":
+                await client.post_json("/pages", {"name": "x"})
+            else:
+                await client.put_json("/pages/1", {"name": "x"})
+    assert info.value.message.startswith(f"BookStack accepted {method} /api/pages")
+    assert "larger than 10 bytes" in info.value.message
+    assert "The change was made" in info.value.hint
+    assert len(rec.requests) == 1
+
+
+async def test_text_and_binary_reads_keep_their_own_limits() -> None:
+    rec = Recorder(httpx2.Response(200, content=b"x" * 50))
+    async with make_client(rec, max_json_bytes=10) as client:
+        assert await client.get_bytes("/pages/1/export/pdf", max_bytes=50) == b"x" * 50
+        assert await client.get_text("/pages/1/export/plaintext", max_bytes=50) == "x" * 50
 
 
 async def test_timeout_for_one_request() -> None:

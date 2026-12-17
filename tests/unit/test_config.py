@@ -1,8 +1,13 @@
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from bookstack_mcp.config import ConfigError, Settings, Toolset
+from bookstack_mcp.client.http import MAX_JSON_BYTES
+from bookstack_mcp.config import ConfigError, Settings, Toolset, unreadable_dotenv_note
 
 SECRET = "s3cr3t-value-never-shown"  # noqa: S105
 
@@ -10,10 +15,8 @@ SECRET = "s3cr3t-value-never-shown"  # noqa: S105
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Start from an empty BookStack environment in a directory without a .env file."""
-    import os
-
     for name in list(os.environ):
-        if name.startswith("BOOKSTACK_"):
+        if name.upper().startswith("BOOKSTACK_"):
             monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
 
@@ -230,38 +233,455 @@ def test_out_of_range_values_are_rejected(
     assert f"{name}:" in load_error()
 
 
-def test_dotenv_file_is_read(tmp_path: Path) -> None:
+FILE_SETTINGS = (
+    "BOOKSTACK_URL=https://from-file.example/\n"
+    "BOOKSTACK_TOKEN_ID=id-from-file\n"
+    f"BOOKSTACK_TOKEN_SECRET={SECRET}\n"
+    "BOOKSTACK_MCP_TOOLSETS=core,admin\n"
+    "BOOKSTACK_MCP_READ_ONLY=true\n"
+    "BOOKSTACK_MCP_ALLOW_DELETE=true\n"
+    "BOOKSTACK_MCP_VERIFY_TLS=false\n"
+)
+
+
+def unread(directory: Path, names: str) -> str:
+    """The start of the refusal of a `.env` in `directory` that sets `names`."""
+    return (
+        f"invalid configuration: {directory / '.env'} sets {names}, which the environment "
+        "leaves unset, but was not read"
+    )
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ("BOOKSTACK_MCP_SCOPE=book:1=read", "BOOKSTACK_MCP_SCOPE"),
+        ("BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+        ("bookstack_mcp_scope=book:1=read", "BOOKSTACK_MCP_SCOPE"),
+        ("export BOOKSTACK_MCP_READ_ONLY=true", "BOOKSTACK_MCP_READ_ONLY"),
+    ],
+)
+def test_unnamed_dotenv_with_bookstack_settings_stops_startup(
+    tmp_path: Path, line: str, named: str
+) -> None:
+    # The server read ./.env on its own before; a scope or read-only mode kept there must not
+    # be dropped without a word, which would widen what it may do.
+    (tmp_path / ".env").write_text(f"DEBUG=1\n{line}\n", encoding="utf-8")
+    message = load_error()
+    assert message.startswith(unread(tmp_path, named))
+    assert f"Set BOOKSTACK_MCP_ENV_FILE={tmp_path / '.env'} to use it" in message
+    assert f"set BOOKSTACK_MCP_ENV_FILE={os.devnull} to read no env file" in message
+    assert message.endswith("or remove those settings from it")
+
+
+def test_unnamed_dotenv_refusal_shows_no_values(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text(
-        "BOOKSTACK_URL=https://docs.example.com/\n"
-        "BOOKSTACK_TOKEN_ID=id\n"
-        f"BOOKSTACK_TOKEN_SECRET={SECRET}\n"
-        "BOOKSTACK_MCP_TOOLSETS=core,admin\n",
+        f"BOOKSTACK_TOKEN_SECRET={SECRET}\nBOOKSTACK_MCP_SCOPE=book:4242=read\n"
+        "BOOKSTACK_TOKEN_SECRETleaked-into-a-name=1\nBOOKSTACK_URL=https://hidden.example\n",
         encoding="utf-8",
     )
+    message = load_error()
+    assert message.startswith(
+        unread(tmp_path, "BOOKSTACK_MCP_SCOPE, BOOKSTACK_TOKEN_SECRET, BOOKSTACK_URL")
+    )
+    for value in (SECRET, "4242", "leaked", "hidden.example"):
+        assert value not in message
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Another tool's settings next to the ones the environment sets for the server.
+        "BOOKSTACK_URL=https://other.example\nBOOKSTACK_TOKEN_ID=other\n"
+        "BOOKSTACK_TOKEN_SECRET=other\nBOOKSTACK_BASE_URL=https://other.example\n",
+        "bookstack_url=https://other.example\nBOOKSTACK_API_TOKEN=other\n",
+        # A token and its _FILE form count as one setting.
+        "BOOKSTACK_TOKEN_ID_FILE=/run/secrets/id\nBOOKSTACK_TOKEN_SECRET_FILE=/run/secrets/s\n",
+        # An empty value was never used.
+        "BOOKSTACK_MCP_READ_ONLY=\nBOOKSTACK_MCP_ALLOW_DELETE=\n",
+    ],
+)
+def test_unnamed_dotenv_that_sets_nothing_the_environment_leaves_unset_is_ignored(
+    tmp_path: Path, lines: str
+) -> None:
+    (tmp_path / ".env").write_text(lines, encoding="utf-8")
     settings = Settings.load()
     assert settings.url == "https://docs.example.com"
-    assert settings.toolsets == {Toolset.CORE, Toolset.ADMIN}
+    assert settings.token_id.get_secret_value() == "token-id"
+    assert (settings.read_only, settings.allow_delete, settings.env_file) == (False, False, None)
 
 
-def test_environment_wins_over_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(
-        "BOOKSTACK_URL=https://from-file.example\nBOOKSTACK_TOKEN_ID=id\n"
-        "BOOKSTACK_TOKEN_SECRET=x\n",
+@pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
+def test_unnamed_dotenv_token_is_ignored_when_the_environment_sets_its_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("from-the-token-file\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_URL", "https://docs.example.com")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "token-id")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_SECRET", SECRET)
+    monkeypatch.delenv(var)
+    monkeypatch.setenv(f"{var}_FILE", str(token))
+    (tmp_path / ".env").write_text(f"{var}=other\n", encoding="utf-8")
+    settings = Settings.load()
+    field = settings.token_id if var == "BOOKSTACK_TOKEN_ID" else settings.token_secret
+    assert field.get_secret_value() == "from-the-token-file"
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_setting_left_empty_in_the_environment_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An empty variable counts as unset, so the server used to take the file's value.
+    monkeypatch.setenv("BOOKSTACK_MCP_READ_ONLY", "")
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    assert load_error().startswith(unread(tmp_path, "BOOKSTACK_MCP_READ_ONLY"))
+
+
+@pytest.mark.usefixtures("base_env")
+def test_null_device_reads_no_env_file_and_skips_the_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    assert load_error().startswith(unread(tmp_path, "BOOKSTACK_MCP_SCOPE"))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", os.devnull)
+    settings = Settings.load()
+    assert (settings.scope, settings.env_file, settings.env_file_off) == (None, None, True)
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_without_bookstack_settings_is_ignored(tmp_path: Path) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DEBUG=1\nDATABASE_URL=postgres://x\nNOT_BOOKSTACK_URL=x\n", encoding="utf-8")
+    settings = Settings.load()
+    assert (settings.read_only, settings.env_file) == (False, None)
+    with dotenv.open("a", encoding="utf-8") as lines:
+        lines.write("BOOKSTACK_MCP_READ_ONLY=true\n")
+    assert load_error().startswith(unread(tmp_path, "BOOKSTACK_MCP_READ_ONLY"))
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_is_not_refused_when_the_variable_names_another_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    assert load_error().startswith(unread(tmp_path, "BOOKSTACK_MCP_SCOPE"))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(tmp_path / "bookstack.env"))
+    settings = Settings.load()
+    assert (settings.read_only, settings.scope, settings.env_file_off) == (True, None, False)
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unreadable_unnamed_dotenv_is_ignored(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_bytes(b"\xff\xfeBOOKSTACK_MCP_SCOPE=book:1=read\n")
+    settings = Settings.load()
+    assert (settings.scope, settings.env_file) == (None, None)
+
+
+def test_env_file_cannot_name_another(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # BOOKSTACK_MCP_ENV_FILE comes from the environment only, never from a file.
+    (tmp_path / "other.env").write_text("BOOKSTACK_MCP_READ_ONLY=true\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(
+        "BOOKSTACK_MCP_ENV_FILE=other.env\nBOOKSTACK_URL=https://docs.example.com\n"
+        f"BOOKSTACK_TOKEN_ID=id\nBOOKSTACK_TOKEN_SECRET={SECRET}\n",
         encoding="utf-8",
     )
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    settings = Settings.load()
+    assert settings.url == "https://docs.example.com"
+    assert settings.read_only is False
+    assert settings.env_file == tmp_path / "bookstack.env"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_env_file_named_by_the_variable_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, absolute: bool
+) -> None:
+    (tmp_path / "conf").mkdir()
+    env_file = tmp_path / "conf" / "bookstack.env"
+    env_file.write_text(FILE_SETTINGS, encoding="utf-8")
+    named = str(env_file) if absolute else "conf/bookstack.env"
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", named)
+    settings = Settings.load()
+    assert settings.url == "https://from-file.example"
+    assert settings.token_secret.get_secret_value() == SECRET
+    assert settings.toolsets == {Toolset.CORE, Toolset.ADMIN}
+    assert (settings.read_only, settings.allow_delete, settings.verify_tls) == (True, True, False)
+    assert settings.env_file == env_file
+
+
+def test_environment_wins_over_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
     monkeypatch.setenv("BOOKSTACK_URL", "https://from-env.example")
-    assert Settings.load().url == "https://from-env.example"
+    monkeypatch.setenv("BOOKSTACK_MCP_TOOLSETS", "core")
+    monkeypatch.setenv("BOOKSTACK_MCP_READ_ONLY", "false")
+    monkeypatch.setenv("BOOKSTACK_MCP_VERIFY_TLS", "true")
+    settings = Settings.load()
+    assert settings.url == "https://from-env.example"
+    assert settings.toolsets == {Toolset.CORE}
+    assert (settings.read_only, settings.verify_tls) == (False, True)
+    assert settings.allow_delete is True  # left unset in the environment
 
 
-def test_dotenv_can_be_skipped(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text("BOOKSTACK_URL=https://from-file.example\n", encoding="utf-8")
-    assert "BOOKSTACK_URL: is required" in load_error_without_dotenv()
+@pytest.mark.parametrize("newline", ["\r\n", "\r"])
+def test_env_file_line_breaks_in_a_quoted_value_become_newlines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, newline: str
+) -> None:
+    content = FILE_SETTINGS.replace(f"BOOKSTACK_TOKEN_SECRET={SECRET}\n", "")
+    content += 'BOOKSTACK_TOKEN_SECRET="first line\nsecond line\nthird line"\n'
+    (tmp_path / "bookstack.env").write_bytes(content.replace("\n", newline).encode())
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    settings = Settings.load()
+    assert settings.token_secret.get_secret_value() == "first line\nsecond line\nthird line"
+    assert settings.url == "https://from-file.example"
 
 
-def load_error_without_dotenv() -> str:
-    with pytest.raises(ConfigError) as info:
-        Settings.load(env_file=None)
-    return str(info.value)
+@pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
+def test_token_in_the_environment_wins_over_a_token_file_in_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
+) -> None:
+    from_file = tmp_path / "token"
+    from_file.write_text("from-the-file\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(f"{var}_FILE={from_file}\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv("BOOKSTACK_URL", "https://docs.example.com")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id-from-env")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_SECRET", "secret-from-env")
+    settings = Settings.load()
+    assert settings.token_id.get_secret_value() == "id-from-env"
+    assert settings.token_secret.get_secret_value() == "secret-from-env"
+
+
+@pytest.mark.parametrize("var", ["BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"])
+def test_token_file_in_the_environment_wins_over_a_token_in_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, var: str
+) -> None:
+    from_file = tmp_path / "token"
+    from_file.write_text("from-the-token-file\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv(f"{var}_FILE", str(from_file))
+    settings = Settings.load()
+    field = settings.token_id if var == "BOOKSTACK_TOKEN_ID" else settings.token_secret
+    assert field.get_secret_value() == "from-the-token-file"
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("missing.env", "does not exist"),
+        ("settings.d", "is not a file"),
+        ("latin1.env", "is not UTF-8 text"),
+    ],
+)
+def test_env_file_that_cannot_be_read_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, problem: str
+) -> None:
+    (tmp_path / "settings.d").mkdir()
+    (tmp_path / "latin1.env").write_bytes("BOOKSTACK_URL=https://grüße.example\n".encode("latin-1"))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    message = load_error()
+    assert message == (
+        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file, "
+        f"but {(tmp_path / value).absolute()} {problem}"
+    )
+    assert "example" not in message
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize("value", ["", "  "])
+def test_blank_env_file_variable_stops_startup(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", value)
+    assert load_error() == (
+        "invalid configuration: BOOKSTACK_MCP_ENV_FILE: must name a readable UTF-8 text file; "
+        f"unset it, or set it to {os.devnull}, to read none"
+    )
+
+
+def test_env_file_variable_is_read_in_any_letter_case(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("BOOKSTACK_MCP_SCOPE=book:1=read\n", encoding="utf-8")
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("bookstack_mcp_env_file", "bookstack.env")
+    settings = Settings.load()
+    assert (settings.read_only, settings.scope) == (True, None)
+    assert settings.env_file == tmp_path / "bookstack.env"
+
+
+def test_env_file_path_may_start_with_the_home_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "~/bookstack.env")
+    assert Settings.load().env_file == tmp_path / "bookstack.env"
+
+
+@contextmanager
+def named_pipe(path: Path, content: str) -> Iterator[None]:
+    """A named pipe at `path` whose first reader gets `content`. A later reader gets an empty
+    file instead of waiting for a writer forever, so a second read shows as missing settings
+    rather than a test that hangs."""
+    os.mkfifo(path)
+    done = threading.Event()
+
+    def serve() -> None:
+        data = content.encode()
+        while not done.is_set():
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:  # no reader waiting yet
+                done.wait(0.01)
+                continue
+            try:
+                os.set_blocking(fd, True)
+                while data:
+                    data = data[os.write(fd, data) :]
+            finally:
+                os.close(fd)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(5)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_env_file_that_is_a_named_pipe_is_read_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Some secret managers mount the file as a named pipe, which gives its content only once.
+    pipe = tmp_path / "bookstack.env"
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(pipe))
+    with named_pipe(pipe, f"{FILE_SETTINGS}BOOKSTACK_MCP_SCOPE=book:1=read\n"):
+        settings = Settings.load()
+    assert settings.url == "https://from-file.example"
+    assert (settings.read_only, len(settings.scope or ())) == (True, 1)
+    assert settings.env_file == pipe
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_unnamed_dotenv_that_is_a_named_pipe_stops_startup_unread(tmp_path: Path) -> None:
+    # The server used to read one; reading it now could block, or use up what it holds.
+    dotenv = tmp_path / ".env"
+    with named_pipe(dotenv, ""):
+        message = load_error()
+    assert message == (
+        f"invalid configuration: {dotenv} is a named pipe, so it was neither read nor checked "
+        "for BookStack settings: the server reads an env file only when BOOKSTACK_MCP_ENV_FILE "
+        f"names it. Set BOOKSTACK_MCP_ENV_FILE={dotenv} to use it, set BOOKSTACK_MCP_ENV_FILE="
+        f"{os.devnull} to read no env file, or remove it"
+    )
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_linked_to_the_null_device_is_ignored(tmp_path: Path) -> None:
+    # A common way to keep a tool from reading `.env`; the server never read a device.
+    if not Path(os.devnull).is_char_device():
+        pytest.skip("needs a null device file")
+    (tmp_path / ".env").symlink_to(os.devnull)
+    settings = Settings.load()
+    assert (settings.env_file, settings.env_file_off) == (None, False)
+    assert unreadable_dotenv_note() is None
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_that_is_a_directory_is_ignored(tmp_path: Path) -> None:
+    (tmp_path / ".env").mkdir()
+    assert Settings.load().env_file is None
+
+
+FIELD_NAMES = {
+    "SCOPE": "book:1=read",
+    "read_only": "true",
+    "VERIFY_TLS": "false",
+    "LOG_LEVEL": "DEBUG",
+    "HOST": "host.example",
+    "PORT": "3000",
+}
+"""Settings under their field names instead of their variables, as a hosting platform, another
+tool or a project's `.env` may set them for something else."""
+
+REQUIRED_FIELD_NAMES = {"URL": "https://other.example", "TOKEN_ID": "id", "TOKEN_SECRET": SECRET}
+
+
+def lines(values: dict[str, str]) -> str:
+    return "".join(f"{name}={value}\n" for name, value in values.items())
+
+
+def assert_defaults(settings: Settings) -> None:
+    assert settings.url == "https://docs.example.com"
+    assert (settings.scope, settings.read_only, settings.verify_tls) == (None, False, True)
+    assert (settings.log_level, settings.host, settings.port) == ("INFO", "127.0.0.1", 8000)
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(("name", "value"), FIELD_NAMES.items())
+def test_field_names_in_the_environment_set_nothing(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    assert_defaults(Settings.load())
+
+
+@pytest.mark.usefixtures("base_env")
+def test_field_names_in_the_env_file_set_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / "bookstack.env"
+    env_file.write_text(lines(FIELD_NAMES), encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(env_file))
+    settings = Settings.load()
+    assert_defaults(settings)
+    assert settings.env_file == env_file
+
+
+@pytest.mark.parametrize("source", ["environment", "env file"])
+def test_field_names_do_not_stand_in_for_required_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
+    if source == "environment":
+        for name, value in REQUIRED_FIELD_NAMES.items():
+            monkeypatch.setenv(name, value)
+    else:
+        (tmp_path / "bookstack.env").write_text(lines(REQUIRED_FIELD_NAMES), encoding="utf-8")
+        monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    assert load_error() == (
+        "invalid configuration: BOOKSTACK_URL: is required; BOOKSTACK_TOKEN_ID: is required; "
+        "BOOKSTACK_TOKEN_SECRET: is required"
+    )
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_with_field_names_only_is_ignored(tmp_path: Path) -> None:
+    # Such names are common in a project's `.env`, and the server never takes them from it.
+    (tmp_path / ".env").write_text(lines(FIELD_NAMES | REQUIRED_FIELD_NAMES), encoding="utf-8")
+    settings = Settings.load()
+    assert_defaults(settings)
+    assert settings.env_file is None
+
+
+@pytest.mark.usefixtures("base_env")
+def test_variables_are_read_in_any_letter_case(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text("Bookstack_Mcp_Port=3000\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv("bookstack_mcp_read_only", "true")
+    settings = Settings.load()
+    assert (settings.port, settings.read_only) == (3000, True)
 
 
 @pytest.mark.usefixtures("base_env")
@@ -272,6 +692,16 @@ def test_max_binary_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     for raw in ("0", str(100 * 1024 * 1024 + 1), "ten"):
         monkeypatch.setenv("BOOKSTACK_MCP_MAX_BINARY_BYTES", raw)
         assert "BOOKSTACK_MCP_MAX_BINARY_BYTES" in load_error()
+
+
+@pytest.mark.usefixtures("base_env")
+def test_max_json_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings.load().max_json_bytes == MAX_JSON_BYTES
+    monkeypatch.setenv("BOOKSTACK_MCP_MAX_JSON_BYTES", str(256 * 1024 * 1024))
+    assert Settings.load().max_json_bytes == 256 * 1024 * 1024
+    for raw in (str(1024 * 1024 - 1), str(1024 * 1024 * 1024 + 1), "64MiB"):
+        monkeypatch.setenv("BOOKSTACK_MCP_MAX_JSON_BYTES", raw)
+        assert "BOOKSTACK_MCP_MAX_JSON_BYTES" in load_error()
 
 
 @pytest.mark.usefixtures("base_env")
