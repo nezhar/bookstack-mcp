@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from bookstack_mcp.client.http import MAX_JSON_BYTES
-from bookstack_mcp.config import ConfigError, Settings, Toolset
+from bookstack_mcp.config import ConfigError, Settings, Toolset, unreadable_dotenv_note
 
 SECRET = "s3cr3t-value-never-shown"  # noqa: S105
 
@@ -566,20 +566,22 @@ def test_unnamed_dotenv_that_is_a_named_pipe_stops_startup_unread(tmp_path: Path
     with named_pipe(dotenv, ""):
         message = load_error()
     assert message == (
-        f"invalid configuration: {dotenv} is not a regular file (a named pipe, device or "
-        "socket), so it was neither read nor checked for BookStack settings: the server reads "
-        f"an env file only when BOOKSTACK_MCP_ENV_FILE names it. Set BOOKSTACK_MCP_ENV_FILE="
-        f"{dotenv} to use it, set BOOKSTACK_MCP_ENV_FILE={os.devnull} to read no env file, or "
-        "remove it"
+        f"invalid configuration: {dotenv} is a named pipe, so it was neither read nor checked "
+        "for BookStack settings: the server reads an env file only when BOOKSTACK_MCP_ENV_FILE "
+        f"names it. Set BOOKSTACK_MCP_ENV_FILE={dotenv} to use it, set BOOKSTACK_MCP_ENV_FILE="
+        f"{os.devnull} to read no env file, or remove it"
     )
 
 
 @pytest.mark.usefixtures("base_env")
-def test_unnamed_dotenv_that_is_a_device_stops_startup_unread(tmp_path: Path) -> None:
+def test_unnamed_dotenv_linked_to_the_null_device_is_ignored(tmp_path: Path) -> None:
+    # A common way to keep a tool from reading `.env`; the server never read a device.
     if not Path(os.devnull).is_char_device():
         pytest.skip("needs a null device file")
     (tmp_path / ".env").symlink_to(os.devnull)
-    assert "is not a regular file" in load_error()
+    settings = Settings.load()
+    assert (settings.env_file, settings.env_file_off) == (None, False)
+    assert unreadable_dotenv_note() is None
 
 
 @pytest.mark.usefixtures("base_env")

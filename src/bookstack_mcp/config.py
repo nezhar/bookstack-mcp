@@ -722,9 +722,9 @@ def _used(values: Mapping[str, str | None]) -> set[str]:
 def _dotenv_names(settings_cls: type[BaseSettings]) -> set[str] | None:
     """The settings' variables `.env` in the working directory sets, in lower case, parsed as
     the server used to read it (see `_used`); its values are never used. Empty when there is no
-    such file (or a directory there, which it never read), `None` when it cannot be read.
-    Raises `ConfigError` when it is not a regular file, such as a named pipe: reading one
-    could block or use it up, and the server used to read a named pipe."""
+    such file, or a directory, device or socket there (such as a link to the null device), which
+    it never read; `None` when it cannot be read. Raises `ConfigError` when it is a named pipe:
+    the server used to read one, and reading it now could block or use it up."""
     path = Path(_DOTENV).absolute()
     try:
         mode = path.stat().st_mode
@@ -732,15 +732,15 @@ def _dotenv_names(settings_cls: type[BaseSettings]) -> set[str] | None:
         return set()
     except OSError:
         return None
-    if stat.S_ISDIR(mode):
-        return set()
-    if not stat.S_ISREG(mode):
+    if stat.S_ISFIFO(mode):
         raise ConfigError(
-            f"invalid configuration: {path} is not a regular file (a named pipe, device or "
-            "socket), so it was neither read nor checked for BookStack settings: the server "
-            f"reads an env file only when {ENV_FILE_VAR} names it. Set {ENV_FILE_VAR}={path} "
-            f"to use it, set {ENV_FILE_VAR}={os.devnull} to read no env file, or remove it"
+            f"invalid configuration: {path} is a named pipe, so it was neither read nor checked "
+            f"for BookStack settings: the server reads an env file only when {ENV_FILE_VAR} names "
+            f"it. Set {ENV_FILE_VAR}={path} to use it, set {ENV_FILE_VAR}={os.devnull} to read no "
+            "env file, or remove it"
         )
+    if not stat.S_ISREG(mode):
+        return set()
     try:
         content = _read_env_text(path)
     except ValueError:
@@ -763,8 +763,8 @@ def _left_to_a_file(settings_cls: type[Settings], names: Iterable[str]) -> list[
 
 def _refuse_unnamed_dotenv(settings_cls: type[Settings]) -> None:
     """Raise `ConfigError` when `.env` in the working directory sets a setting the environment
-    leaves unset, which the server used to take from it, or is not a regular file. The message
-    names those settings and the file, never a value."""
+    leaves unset, which the server used to take from it, or is a named pipe. The message names
+    those settings and the file, never a value."""
     settings = _left_to_a_file(settings_cls, _dotenv_names(settings_cls) or ())
     if not settings:
         return
@@ -785,7 +785,7 @@ def unreadable_dotenv_note() -> str | None:
     try:
         if _dotenv_names(Settings) is not None:
             return None
-    except ConfigError:  # not a regular file: startup has refused it already
+    except ConfigError:  # a named pipe: startup has refused it already
         return None
     return (
         f"{Path(_DOTENV).absolute()} could not be read, so it was not checked for BookStack "
