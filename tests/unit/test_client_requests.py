@@ -333,6 +333,20 @@ async def test_answer_without_page_content_has_a_lower_ceiling() -> None:
     assert "BOOKSTACK_URL" in info.value.hint
 
 
+async def test_path_outside_the_registry_has_the_lower_ceiling() -> None:
+    # Only the endpoints the registry marks as large may answer with more than 8 MiB.
+    answer = json.dumps({"id": 1, "html": "x" * MAX_SMALL_JSON_BYTES}).encode()
+    rec = Recorder(httpx2.Response(200, content=answer))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackError) as info:
+            await client.get_json("/users/1")
+        assert (await client.get_json("/pages/1"))["id"] == 1
+    assert info.value.message == (
+        "BookStack's answer to GET /api/users/1 is larger than 8 MiB, the most the server reads "
+        "as JSON without page content."
+    )
+
+
 @pytest.mark.parametrize("path", ["/books/1", "/chapters/1", "/shelves/1", "/revisions/1"])
 async def test_reads_with_unpaged_contents_or_a_page_have_the_page_ceiling(path: str) -> None:
     rec = Recorder(httpx2.Response(200, content=b'{"id": 1}'))

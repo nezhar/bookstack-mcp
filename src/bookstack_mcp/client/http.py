@@ -83,8 +83,8 @@ MAX_SMALL_JSON_BYTES = 8 * _MIB
 list pages (500 rows at most), search results, `/api/system` (startup and the health check),
 the details of an image or attachment, and the answers to writes other than a page's. They stay
 far below it. Parsing JSON of many small objects takes some 25 times its size in memory, so
-these answers are cut off long before the page ceiling. A path the endpoint registry does not
-list is read up to `max_json_bytes`, as nothing says it is small."""
+these answers are cut off long before the page ceiling. So is the answer to a path the endpoint
+registry does not list: only the endpoints marked `large_answer` may answer with more."""
 
 DEFAULT_TIMEOUT = 30.0
 
@@ -316,9 +316,10 @@ class BookStackClient:
     # The single request path.
 
     def _json_ceiling(self, method: str, api_path: str) -> tuple[int, bool]:
-        """The most of a JSON answer to read, and whether it is the large answers' ceiling."""
+        """The most of a JSON answer to read, and whether it is the large answers' ceiling:
+        `max_json_bytes` only for an endpoint marked `large_answer`."""
         endpoint = find(method, api_path)
-        if endpoint is None or endpoint.large_answer:
+        if endpoint is not None and endpoint.large_answer:
             return self._max_json_bytes, True
         return min(MAX_SMALL_JSON_BYTES, self._max_json_bytes), False
 
