@@ -72,5 +72,7 @@ jobs:
       - name: TruffleHog OSS
         uses: trufflesecurity/trufflehog@31ce31ee1abbcc7dc8eee5764c17121c3044c8b2 # v3.99.7
         with:
-          version: 3.99.7
+          # The image the action runs (ghcr.io/trufflesecurity/trufflehog:<version>), by digest:
+          # its multi-arch index for the action's release. Dependabot bumps only the action above.
+          version: "3.99.7@sha256:0d003fc3abc4e1565eca8462b992001314de51451e96e3c44de80d116794d5d1"
           extra_args: --results=verified,unknown
