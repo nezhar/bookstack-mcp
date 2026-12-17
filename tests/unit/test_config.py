@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from bookstack_mcp.client.http import MAX_JSON_BYTES
 from bookstack_mcp.config import ConfigError, Settings, Toolset
 
 SECRET = "s3cr3t-value-never-shown"  # noqa: S105
@@ -595,6 +596,16 @@ def test_max_binary_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     for raw in ("0", str(100 * 1024 * 1024 + 1), "ten"):
         monkeypatch.setenv("BOOKSTACK_MCP_MAX_BINARY_BYTES", raw)
         assert "BOOKSTACK_MCP_MAX_BINARY_BYTES" in load_error()
+
+
+@pytest.mark.usefixtures("base_env")
+def test_max_json_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings.load().max_json_bytes == MAX_JSON_BYTES
+    monkeypatch.setenv("BOOKSTACK_MCP_MAX_JSON_BYTES", str(256 * 1024 * 1024))
+    assert Settings.load().max_json_bytes == 256 * 1024 * 1024
+    for raw in (str(1024 * 1024 - 1), str(1024 * 1024 * 1024 + 1), "64MiB"):
+        monkeypatch.setenv("BOOKSTACK_MCP_MAX_JSON_BYTES", raw)
+        assert "BOOKSTACK_MCP_MAX_JSON_BYTES" in load_error()
 
 
 @pytest.mark.usefixtures("base_env")

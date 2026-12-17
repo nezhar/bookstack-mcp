@@ -123,6 +123,7 @@ def make_client(
         verify=settings.ca_bundle or settings.verify_tls,
         requests_per_minute=requests_per_minute or settings.requests_per_minute,
         retry=retry,
+        max_json_bytes=settings.max_json_bytes,
     )
 
 

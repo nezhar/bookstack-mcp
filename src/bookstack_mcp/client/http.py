@@ -57,19 +57,22 @@ MAX_ERROR_BODY_BYTES = 64 * 1024
 """How much of an error response is read to find BookStack's message."""
 
 MAX_JSON_BYTES = 64 * 1024 * 1024
-"""The largest JSON answer the client reads. A larger one is refused by its Content-Length
-before any of it is read, or else as soon as the streamed body passes the ceiling.
+"""The default ceiling on a JSON answer (`BOOKSTACK_MCP_MAX_JSON_BYTES`). A larger answer is
+refused by its Content-Length before any of it is read, or else as soon as the streamed body
+passes the ceiling. It bounds the bytes read, not the memory parsing them takes, which is
+several times more.
 
-The largest answers hold a page: a page or revision read, and a page write, which answers with
-the page. They carry its content three times (rendered `html`, stored `raw_html`, `markdown`),
-and BookStack's JSON escapes every `/` and non-ASCII character (`\\u0436`: six bytes for
-two). Tools cut a page into chunks only after reading it whole, so the ceiling must stay above
-the largest page. 64 MiB is three times the 20 MiB a page's text export may have
-(`tools.export.MAX_TEXT_BYTES`); on MariaDB's default `max_allowed_packet` (16 MiB for the
-HTML, plain text and markdown of one save) BookStack cannot store a mostly-ASCII page whose
-answer comes near it. List pages (500 rows at most) and search results hold no page content
-and stay far below it. Text and binary reads (`get_text`, `get_bytes`: exports, files,
-attachments) have limits of their own."""
+The largest answers hold a page: a page or revision read, and a page create or update, which
+answers with the page. They carry its content three times (stored `raw_html`, `markdown`, and
+`html` rendered with its includes), and BookStack's JSON escapes every `/` and non-ASCII
+character (`\\u0436`: six bytes for two). No storage limit bounds them: the rendered `html`
+holds every page an include tag names, three levels deep (`Page::forJsonDisplay`,
+`PageContent::render`), so a small page can answer with more than one save may hold
+(`max_allowed_packet`: 16 MiB on MariaDB, 64 MiB on MySQL 8). Tools cut a page into chunks only
+after reading it whole, so the ceiling is a bound on memory rather than on page size: 64 MiB
+holds three times the 20 MiB a page's text export may have (`tools.export.MAX_TEXT_BYTES`), and
+a larger page can be read with a larger setting. Text and binary reads (`get_text`,
+`get_bytes`: exports, files, attachments) have limits of their own."""
 
 _MIB = 1024 * 1024
 
@@ -640,8 +643,10 @@ def _json_too_large(method: str, api_path: str, limit: int) -> BookStackError:
         return BookStackError(
             f"BookStack's answer to {method} {api_path} is larger than {size}, the most the "
             "server reads as JSON.",
-            hint="An item this large can only be read in BookStack itself. If no page there is "
-            "that large, check that BOOKSTACK_URL points at BookStack.",
+            hint="An answer with a page holds its content three times, and its HTML holds every "
+            "page its include tags name. Raise BOOKSTACK_MCP_MAX_JSON_BYTES to read it, or read "
+            "it in BookStack itself; if no page is that large, check that BOOKSTACK_URL points "
+            "at BookStack.",
         )
     return BookStackError(
         f"BookStack accepted {method} {api_path}, but its answer is larger than {size}, the "

@@ -74,6 +74,14 @@ def run_main(argv: list[str]) -> int:
     return code if isinstance(code, int) else 1
 
 
+def test_client_reads_json_up_to_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "BookStackClient", lambda *_args, **kwargs: built.update(kwargs))
+    values: dict[str, Any] = {"max_json_bytes": 3 * 1024 * 1024}
+    cli.make_client(settings().model_copy(update=values))
+    assert built["max_json_bytes"] == 3 * 1024 * 1024
+
+
 def test_version_goes_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
     assert run_main(["--version"]) == 0
     captured = capsys.readouterr()

@@ -314,6 +314,13 @@ class Settings(BaseSettings):
         validation_alias="BOOKSTACK_MCP_MAX_BINARY_BYTES",
     )
     """The largest PDF `export` returns, in bytes."""
+    max_json_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1024 * 1024,
+        le=1024 * 1024 * 1024,
+        validation_alias="BOOKSTACK_MCP_MAX_JSON_BYTES",
+    )
+    """The largest JSON answer read from BookStack, in bytes (`client.http.MAX_JSON_BYTES`)."""
     url_fetch: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_URL_FETCH")
     """Whether the server may fetch images from public URLs (`fetch.guarded`)."""
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")

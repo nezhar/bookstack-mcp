@@ -295,6 +295,8 @@ async def test_json_past_the_declared_ceiling_is_refused_unread() -> None:
         "BookStack's answer to GET /api/pages/1 is larger than 64 MiB, the most the server "
         "reads as JSON."
     )
+    assert "include tags" in info.value.hint
+    assert "BOOKSTACK_MCP_MAX_JSON_BYTES" in info.value.hint
     assert "BOOKSTACK_URL" in info.value.hint
     assert body.taken == 0
 
