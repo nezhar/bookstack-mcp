@@ -588,6 +588,87 @@ def test_unnamed_dotenv_that_is_a_directory_is_ignored(tmp_path: Path) -> None:
     assert Settings.load().env_file is None
 
 
+FIELD_NAMES = {
+    "SCOPE": "book:1=read",
+    "read_only": "true",
+    "VERIFY_TLS": "false",
+    "LOG_LEVEL": "DEBUG",
+    "HOST": "host.example",
+    "PORT": "3000",
+}
+"""Settings under their field names instead of their variables, as a hosting platform, another
+tool or a project's `.env` may set them for something else."""
+
+REQUIRED_FIELD_NAMES = {"URL": "https://other.example", "TOKEN_ID": "id", "TOKEN_SECRET": SECRET}
+
+
+def lines(values: dict[str, str]) -> str:
+    return "".join(f"{name}={value}\n" for name, value in values.items())
+
+
+def assert_defaults(settings: Settings) -> None:
+    assert settings.url == "https://docs.example.com"
+    assert (settings.scope, settings.read_only, settings.verify_tls) == (None, False, True)
+    assert (settings.log_level, settings.host, settings.port) == ("INFO", "127.0.0.1", 8000)
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(("name", "value"), FIELD_NAMES.items())
+def test_field_names_in_the_environment_set_nothing(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    assert_defaults(Settings.load())
+
+
+@pytest.mark.usefixtures("base_env")
+def test_field_names_in_the_env_file_set_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / "bookstack.env"
+    env_file.write_text(lines(FIELD_NAMES), encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(env_file))
+    settings = Settings.load()
+    assert_defaults(settings)
+    assert settings.env_file == env_file
+
+
+@pytest.mark.parametrize("source", ["environment", "env file"])
+def test_field_names_do_not_stand_in_for_required_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
+    if source == "environment":
+        for name, value in REQUIRED_FIELD_NAMES.items():
+            monkeypatch.setenv(name, value)
+    else:
+        (tmp_path / "bookstack.env").write_text(lines(REQUIRED_FIELD_NAMES), encoding="utf-8")
+        monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    assert load_error() == (
+        "invalid configuration: BOOKSTACK_URL: is required; BOOKSTACK_TOKEN_ID: is required; "
+        "BOOKSTACK_TOKEN_SECRET: is required"
+    )
+
+
+@pytest.mark.usefixtures("base_env")
+def test_unnamed_dotenv_with_field_names_only_is_ignored(tmp_path: Path) -> None:
+    # Such names are common in a project's `.env`, and the server never takes them from it.
+    (tmp_path / ".env").write_text(lines(FIELD_NAMES | REQUIRED_FIELD_NAMES), encoding="utf-8")
+    settings = Settings.load()
+    assert_defaults(settings)
+    assert settings.env_file is None
+
+
+@pytest.mark.usefixtures("base_env")
+def test_variables_are_read_in_any_letter_case(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bookstack.env").write_text("Bookstack_Mcp_Port=3000\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "bookstack.env")
+    monkeypatch.setenv("bookstack_mcp_read_only", "true")
+    settings = Settings.load()
+    assert (settings.port, settings.read_only) == (3000, True)
+
+
 @pytest.mark.usefixtures("base_env")
 def test_max_binary_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings.load().max_binary_bytes == 10 * 1024 * 1024

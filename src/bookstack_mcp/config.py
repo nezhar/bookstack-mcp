@@ -2,7 +2,9 @@
 
 Every field is bound to one environment variable through `validation_alias`. To add a
 setting, add a field with an alias; `Settings.load()` maps its validation errors to the
-variable name automatically.
+variable name automatically. Only those `BOOKSTACK_…` names, in any letter case, set a setting
+from the environment or an env file; a field's own name (`PORT`, `SCOPE`, `read_only`) does
+not, though constructor arguments may use it.
 
 `Settings.load()` reads a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it,
 never `.env` in the working directory on its own: an MCP client may start the server inside a
@@ -146,9 +148,41 @@ _ENV_FILE_CONTENT: ContextVar[str | None] = ContextVar("_ENV_FILE_CONTENT", defa
 """The content of the env file `Settings.load()` read, while it builds the settings from it."""
 
 
+def _variables(settings_cls: type[BaseSettings]) -> dict[str, str]:
+    """The variable of each setting (its `validation_alias`), keyed by its name in lower case."""
+    return {
+        info.validation_alias.lower(): info.validation_alias
+        for info in settings_cls.model_fields.values()
+        if isinstance(info.validation_alias, str)
+    }
+
+
+def _documented(
+    settings_cls: type[BaseSettings], values: Mapping[str, str | None]
+) -> dict[str, str | None]:
+    """The `values` named by a setting's variable, in any letter case; the rest are dropped.
+
+    `validate_by_name` lets constructor arguments use field names (`Settings(url=...)`), and
+    pydantic-settings then also takes a field's bare name, in any letter case, from the
+    environment and env files: a hosting platform's `PORT`, another tool's `URL` or `SCOPE`, or
+    `read_only=true` in a project's `.env` would set this server's settings."""
+    variables = _variables(settings_cls)
+    return {name: value for name, value in values.items() if name.lower() in variables}
+
+
+class _DocumentedEnv(EnvSettingsSource):
+    """The environment's settings, from the variables `Settings` documents only (see
+    `_documented`)."""
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        return _documented(self.settings_cls, super()._load_env_vars())
+
+
 class _EnvFileContent(DotEnvSettingsSource):
     """An env file's settings, parsed from its content rather than read from its path: the
-    file is read once (`_read_env_text`), and a named pipe could not be read again."""
+    file is read once (`_read_env_text`), and a named pipe could not be read again. Only the
+    variables `Settings` documents are taken from it (see `_documented`); pydantic-settings
+    would pass any other line on, and a field's bare name would set that field."""
 
     def __init__(
         self, settings_cls: type[BaseSettings], content: str, env_ignore_empty: bool | None = None
@@ -158,11 +192,14 @@ class _EnvFileContent(DotEnvSettingsSource):
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
         values = dotenv_values(stream=io.StringIO(self._content))
-        return {
-            name if self.case_sensitive else name.lower(): value
-            for name, value in values.items()
-            if not (self.env_ignore_empty and value == "")
-        }
+        return _documented(
+            self.settings_cls,
+            {
+                name if self.case_sensitive else name.lower(): value
+                for name, value in values.items()
+                if not (self.env_ignore_empty and value == "")
+            },
+        )
 
 
 class _BlankScope(PydanticBaseSettingsSource):
@@ -273,6 +310,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         env_ignore_empty=True,
         extra="ignore",
+        # Field names as constructor arguments (`Settings(url=...)`); the environment and env
+        # files set a setting through its variable only (see `_documented`).
         validate_by_name=True,
     )
 
@@ -361,17 +400,18 @@ class Settings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """The default sources, with a blank `BOOKSTACK_MCP_SCOPE` kept (see `_BlankScope`),
-        and the env file `load()` read instead of `dotenv_settings`, with a token and its
-        `_FILE` form taken from the environment or the env file as one (see
-        `_EnvFileBehindEnvironment`)."""
+        the environment read for the settings' variables only (see `_documented`), and the env
+        file `load()` read instead of `dotenv_settings`, with a token and its `_FILE` form taken
+        from the environment or the env file as one (see `_EnvFileBehindEnvironment`)."""
         content = _ENV_FILE_CONTENT.get()
         blank_scope = _BlankScope(settings_cls, content)
+        env = _DocumentedEnv(settings_cls)
         if content is None:
-            return init_settings, blank_scope, env_settings, file_secret_settings
+            return init_settings, blank_scope, env, file_secret_settings
         env_file = _EnvFileBehindEnvironment(
-            settings_cls, env_settings, _EnvFileContent(settings_cls, content)
+            settings_cls, env, _EnvFileContent(settings_cls, content)
         )
-        return init_settings, blank_scope, env_settings, env_file, file_secret_settings
+        return init_settings, blank_scope, env, env_file, file_secret_settings
 
     @classmethod
     def load(cls) -> Self:
@@ -680,8 +720,8 @@ def _used(values: Mapping[str, str | None]) -> set[str]:
 
 
 def _dotenv_names(settings_cls: type[BaseSettings]) -> set[str] | None:
-    """The variable names `.env` in the working directory sets, in lower case, parsed as the
-    server used to read it (see `_used`); its values are never used. Empty when there is no
+    """The settings' variables `.env` in the working directory sets, in lower case, parsed as
+    the server used to read it (see `_used`); its values are never used. Empty when there is no
     such file (or a directory there, which it never read), `None` when it cannot be read.
     Raises `ConfigError` when it is not a regular file, such as a named pipe: reading one
     could block or use it up, and the server used to read a named pipe."""
@@ -712,11 +752,7 @@ def _left_to_a_file(settings_cls: type[Settings], names: Iterable[str]) -> list[
     """The settings among `names` (in lower case) that an env file would set: the ones the
     server knows that the environment leaves unset or empty (see `_used`). A token and its
     `_FILE` form count as one: when the environment sets either, a file sets neither."""
-    known = {
-        info.validation_alias.lower(): info.validation_alias
-        for info in settings_cls.model_fields.values()
-        if isinstance(info.validation_alias, str)
-    }
+    known = _variables(settings_cls)
     in_env = _used(EnvSettingsSource(settings_cls, env_ignore_empty=False).env_vars)
     for var in _SECRET_VARS:
         pair = {var.lower(), f"{var}_FILE".lower()}
