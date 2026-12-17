@@ -36,7 +36,11 @@ class Endpoint:
     write, the query of a search. `listing` marks BookStack's list endpoints, which also take
     the list parameters (`count`, `offset`, `sort`, `filter[...]`) its API docs do not list as
     fields. `needs` names the `Features` flag a version needs for the endpoint, and
-    `field_needs` the flag for each field that only newer versions take.
+    `field_needs` the flag for each field that only newer versions take. `large_answer` marks
+    the endpoints whose JSON answer may be large: one with a page's content, or with an item's
+    whole contents, which BookStack does not page. The client reads those up to
+    `BOOKSTACK_MCP_MAX_JSON_BYTES` and every other JSON answer up to `MAX_SMALL_JSON_BYTES`
+    (`client.http`).
     """
 
     method: Method
@@ -45,6 +49,7 @@ class Endpoint:
     needs: str | None = None
     field_needs: Mapping[str, str] = field(default_factory=dict)
     listing: bool = False
+    large_answer: bool = False
 
     def __str__(self) -> str:
         return f"{self.method} {self.uri}"
@@ -90,10 +95,15 @@ def _add(
     needs: str | None = None,
     field_needs: Mapping[str, str] | None = None,
     listing: bool = False,
+    large_answer: bool = False,
 ) -> Endpoint:
-    endpoint = Endpoint(method, uri, frozenset(fields), needs, dict(field_needs or {}), listing)
+    endpoint = Endpoint(
+        method, uri, frozenset(fields), needs, dict(field_needs or {}), listing, large_answer
+    )
     if listing and method != "GET":
         raise ValueError(f"{endpoint}: only GET endpoints list")
+    if listing and large_answer:
+        raise ValueError(f"{endpoint}: a list page is never a large answer")
     flags = set(endpoint.field_needs.values()) | ({needs} if needs is not None else set())
     if not flags <= _FEATURES:
         raise ValueError(
@@ -110,13 +120,14 @@ def _add(
 SYSTEM_READ = _add("GET", "api/system")
 
 SHELVES_LIST = _add("GET", "api/shelves", listing=True)
-SHELVES_READ = _add("GET", "api/shelves/{id}")
+# A shelf, book or chapter read lists all its books, chapters or pages, without paging.
+SHELVES_READ = _add("GET", "api/shelves/{id}", large_answer=True)
 SHELVES_UPDATE = _add("PUT", "api/shelves/{id}", ("name", "description", "tags", "books"))
 SHELVES_DELETE = _add("DELETE", "api/shelves/{id}")
 
 BOOKS_LIST = _add("GET", "api/books", listing=True)
 BOOKS_CREATE = _add("POST", "api/books", ("name", "description", "tags", "default_template_id"))
-BOOKS_READ = _add("GET", "api/books/{id}")
+BOOKS_READ = _add("GET", "api/books/{id}", large_answer=True)
 BOOKS_UPDATE = _add("PUT", "api/books/{id}", ("name", "description", "tags"))
 BOOKS_DELETE = _add("DELETE", "api/books/{id}")
 
@@ -126,18 +137,27 @@ CHAPTERS_CREATE = _add(
     "api/chapters",
     ("book_id", "name", "description", "tags", "priority", "default_template_id"),
 )
-CHAPTERS_READ = _add("GET", "api/chapters/{id}")
+CHAPTERS_READ = _add("GET", "api/chapters/{id}", large_answer=True)
 CHAPTERS_UPDATE = _add("PUT", "api/chapters/{id}", ("book_id", "name", "description", "tags"))
 CHAPTERS_DELETE = _add("DELETE", "api/chapters/{id}")
 
 _PAGE_FIELDS = ("book_id", "chapter_id", "name", "markdown", "html", "tags", "priority")
 PAGES_LIST = _add("GET", "api/pages", listing=True)
+# A page read, and a page create or update, answer with the page's content (three times).
 PAGES_CREATE = _add(
-    "POST", "api/pages", (*_PAGE_FIELDS, "changelog"), field_needs={"changelog": "changelog"}
+    "POST",
+    "api/pages",
+    (*_PAGE_FIELDS, "changelog"),
+    field_needs={"changelog": "changelog"},
+    large_answer=True,
 )
-PAGES_READ = _add("GET", "api/pages/{id}")
+PAGES_READ = _add("GET", "api/pages/{id}", large_answer=True)
 PAGES_UPDATE = _add(
-    "PUT", "api/pages/{id}", (*_PAGE_FIELDS, "changelog"), field_needs={"changelog": "changelog"}
+    "PUT",
+    "api/pages/{id}",
+    (*_PAGE_FIELDS, "changelog"),
+    field_needs={"changelog": "changelog"},
+    large_answer=True,
 )
 PAGES_DELETE = _add("DELETE", "api/pages/{id}")
 
@@ -165,7 +185,7 @@ IMAGE_GALLERY_DATA = _add("GET", "api/image-gallery/{id}/data", needs="image_dat
 IMAGE_GALLERY_UPDATE = _add("PUT", "api/image-gallery/{id}", ("name", "image"))
 
 REVISIONS_LIST = _add("GET", "api/revisions", needs="revisions_api", listing=True)
-REVISIONS_READ = _add("GET", "api/revisions/{id}", needs="revisions_api")
+REVISIONS_READ = _add("GET", "api/revisions/{id}", needs="revisions_api", large_answer=True)
 
 _SEARCH_FIELDS = ("query", "page", "count")
 SEARCH_ALL = _add("GET", "api/search", _SEARCH_FIELDS)

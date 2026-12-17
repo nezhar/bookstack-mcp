@@ -235,6 +235,22 @@ def test_every_endpoint_is_registered_once_with_known_features() -> None:
         assert not endpoint.listing or endpoint.method == "GET"
 
 
+def test_large_answers_hold_a_page_or_unpaged_contents() -> None:
+    # The client reads these up to BOOKSTACK_MCP_MAX_JSON_BYTES, every other answer up to
+    # MAX_SMALL_JSON_BYTES.
+    assert {str(e) for e in ENDPOINTS if e.large_answer} == {
+        "POST api/pages",
+        "GET api/pages/{id}",
+        "PUT api/pages/{id}",
+        "GET api/revisions/{id}",
+        "GET api/books/{id}",
+        "GET api/chapters/{id}",
+        "GET api/shelves/{id}",
+    }
+    with pytest.raises(ValueError, match="a list page is never a large answer"):
+        endpoints._add("GET", "api/not-registered", listing=True, large_answer=True)
+
+
 @pytest.mark.parametrize(
     "gates",
     [

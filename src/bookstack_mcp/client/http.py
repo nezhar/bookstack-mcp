@@ -27,7 +27,7 @@ import httpx2
 from pydantic import BaseModel, ConfigDict
 
 from bookstack_mcp import __version__
-from bookstack_mcp.client.endpoints import SYSTEM_READ
+from bookstack_mcp.client.endpoints import SYSTEM_READ, find
 from bookstack_mcp.client.errors import (
     API_ACCESS_MESSAGE,
     BookStackError,
@@ -71,10 +71,20 @@ holds every page an include tag names, three levels deep (`Page::forJsonDisplay`
 (`max_allowed_packet`: 16 MiB on MariaDB, 64 MiB on MySQL 8). Tools cut a page into chunks only
 after reading it whole, so the ceiling is a bound on memory rather than on page size: 64 MiB
 holds three times the 20 MiB a page's text export may have (`tools.export.MAX_TEXT_BYTES`), and
-a larger page can be read with a larger setting. Text and binary reads (`get_text`,
-`get_bytes`: exports, files, attachments) have limits of their own."""
+a larger page can be read with a larger setting. Only the endpoints marked `large_answer`
+(`client.endpoints`) are read up to it; every other JSON answer up to `MAX_SMALL_JSON_BYTES`.
+Text and binary reads (`get_text`, `get_bytes`: exports, files, attachments) have limits of
+their own."""
 
 _MIB = 1024 * 1024
+
+MAX_SMALL_JSON_BYTES = 8 * _MIB
+"""The ceiling on a JSON answer without page content, or `max_json_bytes` if that is lower:
+list pages (500 rows at most), search results, `/api/system` (startup and the health check),
+the details of an image or attachment, and the answers to writes other than a page's. They stay
+far below it. Parsing JSON of many small objects takes some 25 times its size in memory, so
+these answers are cut off long before the page ceiling. A path the endpoint registry does not
+list is read up to `max_json_bytes`, as nothing says it is small."""
 
 DEFAULT_TIMEOUT = 30.0
 
@@ -99,7 +109,8 @@ class RawResponse:
 
     status_code: int
     headers: httpx2.Headers
-    content: bytes
+    content: bytes | bytearray
+    """`bytes` for a text or binary read; a JSON answer stays in the buffer it was read into."""
 
     @property
     def date(self) -> datetime | None:
@@ -304,6 +315,13 @@ class BookStackClient:
 
     # The single request path.
 
+    def _json_ceiling(self, method: str, api_path: str) -> tuple[int, bool]:
+        """The most of a JSON answer to read, and whether it is the large answers' ceiling."""
+        endpoint = find(method, api_path)
+        if endpoint is None or endpoint.large_answer:
+            return self._max_json_bytes, True
+        return min(MAX_SMALL_JSON_BYTES, self._max_json_bytes), False
+
     async def _request(
         self,
         method: str,
@@ -329,13 +347,14 @@ class BookStackClient:
         its own ``timeout``). Logs one line per attempt
         and one per retry. The body is streamed and the read stops past a limit, or before it
         starts when the Content-Length is larger: ``max_bytes`` raises
-        ``BookStackResponseTooLarge``; without it the limit is the JSON ceiling
-        (``max_json_bytes``), past which a ``BookStackError`` says so. ``timeout`` replaces the
+        ``BookStackResponseTooLarge``; without it the limit is the endpoint's JSON ceiling
+        (``_json_ceiling``), past which a ``BookStackError`` says so. ``timeout`` replaces the
         client's timeout for this request, retries included. With ``resend_slow=False`` a
         request that timed out after it was sent, or got a 504 from a proxy, is not sent again:
         BookStack may still be working on it, as on a large export.
         """
         api_path = _api_path(path)
+        json_ceiling = self._json_ceiling(method, api_path)
         file_positions = _file_positions(files)
         await self._limiter.acquire()
         started = self._clock()
@@ -358,6 +377,7 @@ class BookStackClient:
                     data=data,
                     files=files,
                     max_bytes=max_bytes,
+                    json_ceiling=json_ceiling,
                     timeout=attempt_timeout,
                 )
             except BookStackError as error:
@@ -404,6 +424,7 @@ class BookStackClient:
         data: Mapping[str, str] | None,
         files: Mapping[str, FileSpec] | None,
         max_bytes: int | None,
+        json_ceiling: tuple[int, bool],
         timeout: float,
     ) -> RawResponse:
         """One attempt: send, read, map errors, and log one line."""
@@ -422,17 +443,21 @@ class BookStackClient:
                 status = response.status_code
                 if status >= 300:
                     try:
-                        body = await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                        error_body = bytes(
+                            await _read_limited(response, MAX_ERROR_BODY_BYTES, truncate=True)
+                        )
                     except httpx2.DecodingError:  # map the status without BookStack's message
-                        body = b""
-                    raise error_for_status(status, response.headers, body)
+                        error_body = b""
+                    raise error_for_status(status, response.headers, error_body)
+                body: bytes | bytearray
                 if max_bytes is not None:
-                    body = await _read_limited(response, max_bytes)
+                    body = bytes(await _read_limited(response, max_bytes))
                 else:
+                    limit, large = json_ceiling
                     try:
-                        body = await _read_limited(response, self._max_json_bytes)
+                        body = await _read_limited(response, limit)
                     except BookStackResponseTooLarge:
-                        raise _json_too_large(method, api_path, self._max_json_bytes) from None
+                        raise _json_too_large(method, api_path, limit, large=large) from None
                 return RawResponse(status, response.headers, body)
         except httpx2.DecodingError as exc:
             raise BookStackError(
@@ -536,7 +561,7 @@ class BookStackClient:
         raw = await self._request(
             "GET", path, max_bytes=max_bytes, timeout=timeout, resend_slow=resend_slow
         )
-        return raw.content
+        return bytes(raw.content)  # already bytes: no copy
 
     # Lists.
 
@@ -637,16 +662,23 @@ def _rewind_files(
     return True
 
 
-def _json_too_large(method: str, api_path: str, limit: int) -> BookStackError:
+def _json_too_large(method: str, api_path: str, limit: int, *, large: bool) -> BookStackError:
     size = f"{limit // _MIB} MiB" if limit % _MIB == 0 else f"{limit} bytes"
     if method.upper() in IDEMPOTENT_METHODS:
+        if not large:
+            return BookStackError(
+                f"BookStack's answer to {method} {api_path} is larger than {size}, the most the "
+                "server reads as JSON without page content.",
+                hint="Lists, search results and the like stay far below that; check that "
+                "BOOKSTACK_URL points at BookStack.",
+            )
         return BookStackError(
             f"BookStack's answer to {method} {api_path} is larger than {size}, the most the "
             "server reads as JSON.",
             hint="An answer with a page holds its content three times, and its HTML holds every "
-            "page its include tags name. Raise BOOKSTACK_MCP_MAX_JSON_BYTES to read it, or read "
-            "it in BookStack itself; if no page is that large, check that BOOKSTACK_URL points "
-            "at BookStack.",
+            "page its include tags name; a book, chapter or shelf lists all its contents. Raise "
+            "BOOKSTACK_MCP_MAX_JSON_BYTES to read it, or read it in BookStack itself; if nothing "
+            "there is that large, check that BOOKSTACK_URL points at BookStack.",
         )
     return BookStackError(
         f"BookStack accepted {method} {api_path}, but its answer is larger than {size}, the "
@@ -657,32 +689,37 @@ def _json_too_large(method: str, api_path: str, limit: int) -> BookStackError:
 
 async def _read_limited(
     response: httpx2.Response, max_bytes: int, *, truncate: bool = False
-) -> bytes:
-    """Read the body, stopping past ``max_bytes``: truncate, or raise if not ``truncate``.
-
-    Without ``truncate``, a Content-Length past ``max_bytes`` is refused before reading."""
+) -> bytearray:
+    """Read the (decoded) body, stopping past ``max_bytes``: truncate, or raise if not
+    ``truncate``. Without ``truncate``, a Content-Length past ``max_bytes`` is refused before
+    reading. The chunks go straight into one buffer, so the body is not held twice."""
     if not truncate:
         declared = response.headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > max_bytes:
             raise BookStackResponseTooLarge(max_bytes)
-    chunks: list[bytes] = []
-    size = 0
+    body = bytearray()
     async for chunk in response.aiter_bytes():
-        size += len(chunk)
-        if size > max_bytes:
+        if len(body) + len(chunk) > max_bytes:
             if truncate:
-                chunks.append(chunk[: max_bytes - (size - len(chunk))])
+                body += chunk[: max_bytes - len(body)]
                 break
             raise BookStackResponseTooLarge(max_bytes)
-        chunks.append(chunk)
-    return b"".join(chunks)
+        body += chunk
+    return body
 
 
 def _json(raw: RawResponse) -> Any:
-    if not raw.content.strip():
+    """Parse a JSON answer. The text is decoded as `json.loads` decodes bytes, and the buffer
+    it was read into is then emptied, so the bytes, the text and the parsed value are never
+    all held at once: a large answer takes about twice its size while it is parsed, not three
+    times."""
+    if not raw.content or raw.content.isspace():  # no copy, unlike strip()
         return None
     try:
-        return json.loads(raw.content)
+        text = raw.content.decode(json.detect_encoding(raw.content), "surrogatepass")
+        if isinstance(raw.content, bytearray):
+            raw.content.clear()
+        return json.loads(text)
     except ValueError:
         raise BookStackError(
             "BookStack answered with a body that is not JSON.",
