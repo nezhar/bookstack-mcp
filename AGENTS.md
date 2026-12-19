@@ -140,31 +140,33 @@ async def rename_page(
   it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
   false and every check passes without a request, except a delete check, which passes only
   with `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
-  - Entries are `read`, `write` or `delete`, each including the ones before; a book gets
-    its book entry's mode, or else the widest of the shelf entries it is on.
+  - Entries are `read`, `write` or `delete`, shorthand for the rights `r`, `rcu` and `rcud`
+    (read, create inside, update, delete); a book gets its book entry's rights, or else the
+    union of the rights of the shelf entries it is on.
   - After reading an item, check its book: `await deps.scope.require(page["book_id"],
-    via="page")`, with `write=True` before a write and `delete=True` before a delete (plus
-    `fresh=True` before a real one, see "Writing a destructive tool"). With only an id,
-    `await deps.scope.page(page_id, write=..., delete=...)` or `deps.scope.chapter(...)`
+    via="page")`, with `need="u"` before changing the item, `need="c"` before creating
+    content in the book (or chapter), and `need="d"` before a delete (plus `fresh=True` before
+    a real one, see "Writing a destructive tool"); `need` defaults to `"r"`. With only an
+    id, `await deps.scope.page(page_id, need=...)` or `deps.scope.chapter(...)`
     reads the item, checks it and returns it. For a book id the
-    caller gave, `await deps.scope.require(book_id, write=...)`; for a shelf,
-    `deps.scope.require_shelf(shelf_id, write=..., delete=...)`. After changing a shelf, pass
+    caller gave, `await deps.scope.require(book_id, need=...)`; for a shelf,
+    `deps.scope.require_shelf(shelf_id, need=...)`. After changing a shelf, pass
     its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting one, call
     `deps.scope.shelf_deleted(shelf_id)`.
   - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
     BookStack gives for a missing item of that kind, so the caller learns nothing about it.
-    A write to a `read` book, or to a book id the caller named outside the scope, raises
-    `ScopeError`, which says so; check before the first write request. So does a delete in a
-    book or of a shelf whose mode is not `delete`.
+    A write to a book lacking the right it needs, or to a book id the caller named outside the
+    scope, raises `ScopeError`, which says so; check before the first write request. So does a
+    delete in a book or of a shelf without `d`.
   - No write may widen what the scope allows on an item, judged on fresh shelf lists. A book
-    joining a shelf entry gets that entry's mode: read the shelves again
+    joining a shelf entry gets that entry's rights: read the shelves again
     (`await deps.scope.refresh()`, once for all books), then check each with
     `await deps.scope.require_join(book_id, shelf_id)`; leaving needs only
-    `require(book_id, write=True)`. A page or chapter moving to another book gets that book's
-    mode: `await deps.scope.require_move(kind, item_id, from_book, to_book)` reads the shelves
-    again itself, checks `write` on both books and refuses a move into a book allowing
-    `delete` from one that does not; pass `to_via="chapter"` when a chapter named the new
-    book, so that it looks missing outside the scope. Creating content needs `write` only.
+    `require(book_id, need="u")`. A page or chapter moving to another book gets that book's
+    rights: `await deps.scope.require_move(kind, item_id, from_book, to_book)` reads the shelves
+    again itself, checks `u` on the current book and `c` on the new one and refuses a move into a book
+    allowing anything the current one does not; pass `to_via="chapter"` when a chapter named the new
+    book, so that it looks missing outside the scope. Creating content needs `c` only.
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
@@ -214,13 +216,13 @@ possible; `delete_item` is the pattern.
   `StrictBool`, so a string such as `"false"` or a number is refused, not read as a boolean.
 - The dry run reads the item and says what goes with it (BookStack deletes a book's or a
   chapter's contents with it, also those the API user cannot see), so the user can decide.
-- Check the scope with `delete=True` for the dry run as well, so a refused delete shows at
+- Check the scope with `need="d"` for the dry run as well, so a refused delete shows at
   once. Outside the scope the item looks missing, as for reads: pass `via=<kind>` to
   `require` for a book named by id, and call `require_shelf(shelf_id)` before
-  `require_shelf(shelf_id, delete=True)` for a shelf.
-- Before a real delete, add `fresh=True` to the `delete=True` check (`require`, `page`,
+  `require_shelf(shelf_id, need="d")` for a shelf.
+- Before a real delete, add `fresh=True` to the `need="d"` check (`require`, `page`,
   `chapter`): a grant through a shelf may come from a book list minutes old, so the scope reads
-  again the `delete` shelf entries holding the book. A book entry or a shelf's own entry
+  again the shelf entries with `d` holding the book. A book entry or a shelf's own entry
   decides without any list, so then nothing is read.
 - Say in the result how to undo it: deleted pages, chapters, books and shelves go to
   BookStack's recycle bin.

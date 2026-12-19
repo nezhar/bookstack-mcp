@@ -245,7 +245,7 @@ async def _new_book_list(
             notes.append(f"Books {_ids(absent)} were not on the shelf.")
         wanted = [b for b in current if b not in remove] + [b for b in add if b not in current]
     if wanted is not None and current is not None and deps.scope.active:
-        # A book joining or leaving a scoped shelf changes the scope: each needs write already,
+        # A book joining or leaving a scoped shelf changes the scope: each needs `u` already,
         # and one joining needs the shelf entry's mode too, so no write widens a book's mode.
         joining = [b for b in wanted if b not in current]
         leaving = [b for b in current if b not in wanted]

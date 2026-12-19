@@ -16,7 +16,15 @@ import httpx2
 import pytest
 
 from bookstack_mcp.client import BookStackClient, BookStackNotFound, RetryPolicy
-from bookstack_mcp.config import LADDER, ConfigError, GrantEntry, Settings, parse_scope
+from bookstack_mcp.config import (
+    LADDER,
+    AccessMode,
+    ConfigError,
+    GrantEntry,
+    GrantKind,
+    Settings,
+    parse_scope,
+)
 from bookstack_mcp.scope import SHELF_REFRESH_S, SHELF_RETRY_S, Scope, ScopeError
 
 BASE_URL = "https://docs.example.com"
@@ -25,21 +33,17 @@ MODEL_NOT_FOUND = "The requested resource could not be found."
 # -- parsing ---------------------------------------------------------------------------
 
 
-def entry(kind: str, item_id: int, mode: str) -> GrantEntry:
-    return GrantEntry.model_validate({"kind": kind, "id": item_id, "rights": LADDER[mode]})  # type: ignore[index]
+def entry(kind: GrantKind, item_id: int, mode: AccessMode) -> GrantEntry:
+    return GrantEntry(kind=kind, id=item_id, rights=LADDER[mode])
 
 
-def mode_of(scope: Scope, book_id: object) -> Any:
+async def mode_of(scope: Scope, book_id: object) -> AccessMode | None:
     """The ladder mode a book's rights stand for, `None` outside the grant."""
-    return _mode(scope.book_rights(book_id))
-
-
-async def _mode(pending: Any) -> str | None:
-    rights = await pending
+    rights = await scope.book_rights(book_id)
     if rights is None:
         return None
-    for mode in ("delete", "write", "read"):
-        if LADDER[mode] == rights:  # type: ignore[index]
+    for mode, ladder_rights in LADDER.items():
+        if ladder_rights == rights:
             return mode
     raise AssertionError(f"rights {sorted(rights)} are not a ladder mode")
 

@@ -650,7 +650,7 @@ async def _listed(deps: Deps, image_id: int) -> Mapping[str, Any]:
 
 
 async def _require_page(deps: Deps, image: Mapping[str, Any], *, write: bool = False) -> None:
-    """Pass when the scope may read (with `write`, change) the image's page; outside the scope
+    """Pass when the scope may read (with `write`, update) the image's page; outside the scope
     the image looks missing."""
     page_id = _id(image.get("uploaded_to"))
     if page_id is None or page_id < 1:

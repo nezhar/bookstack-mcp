@@ -1,22 +1,23 @@
-"""`BOOKSTACK_MCP_SCOPE` at run time: which books this server may read, write or delete in.
+"""`BOOKSTACK_MCP_SCOPE` at run time: which books this server may read, create in, update or
+delete in.
 
-The setting lists shelves and books, each `read`, `write` or `delete` (`config.parse_scope`);
-each mode includes the ones before it. A book entry covers that book. A shelf entry covers the
+The setting lists shelves and books, each `read`, `write` or `delete` (`config.parse_scope`),
+shorthand for the rights `r` (read), `rcu` (also create inside and update) and `rcud` (also
+delete); `config.LADDER` maps them. A book entry covers that book. A shelf entry covers the
 books on the shelf, as `GET /api/shelves/{id}` lists them; shelves are read at startup and again
 on the first check after `SHELF_REFRESH_S`, so a book added to a shelf is covered after the next
 refresh. A shelf this server changes itself is refreshed right after the change
 (`refresh_shelf`), and one it deletes covers no books from then on (`shelf_deleted`). Before a
-real delete, the `delete` shelf entries holding the book are read again (`require(fresh=True)`),
-and all shelves before a page or chapter moves to another book (`require_move`). A book's mode:
+real delete, the shelf entries with `d` holding the book are read again (`require(fresh=True)`),
+and all shelves before a page or chapter moves to another book (`require_move`). A book's rights:
 
 1. A book entry decides for its book, whatever shelves the book is on.
-2. Otherwise the book gets the widest mode of the shelf entries it is on: `delete` over `write`
-   over `read`.
+2. Otherwise the book gets the union of the rights of the shelf entries it is on.
 3. Otherwise the book is outside the scope.
 
-`BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `read`. Pages and chapters belong to the
+`BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `r`. Pages and chapters belong to the
 scope of their book. A shelf is in the scope only when it is listed itself; deleting the shelf
-needs its own entry to be `delete`.
+needs its own entry to have `d`.
 
 Without a scope, deletes are allowed only with `BOOKSTACK_MCP_ALLOW_DELETE=true` and never in
 read-only mode; with one, `BOOKSTACK_MCP_ALLOW_DELETE` changes nothing.
@@ -95,8 +96,8 @@ raise `NotFoundException` (`lang/en/errors.php` plus the period
 
 
 class ScopeError(Exception):
-    """A write or delete the scope does not allow. The message says why, and that nothing was
-    written or deleted."""
+    """A create, update or delete the scope does not allow. The message says why, and that
+    nothing was written or deleted."""
 
 
 def not_found(kind: ItemKind) -> BookStackNotFound:
@@ -300,7 +301,7 @@ class Scope:
             self._shelf_books = books
 
     async def _reread_delete_shelves(self, book: int) -> None:
-        """Read again the `delete` shelf entries whose cached list holds book `book`, before a
+        """Read again the shelf entries with `d` whose cached list holds book `book`, before a
         real delete: those lists alone can make the book deletable, and they may be minutes
         old. A shelf that cannot be read covers no books, as in `refresh`; when the lists are
         due anyway, all shelves are read."""
@@ -348,10 +349,13 @@ class Scope:
         return frozenset().union(*held) if held else None
 
     async def can_read(self, book_id: object) -> bool:
+        """Whether the grant allows reading book `book_id` (always, without a grant)."""
         rights = await self.book_rights(book_id)
         return rights is not None and "r" in rights
 
     async def can_delete(self, book_id: object) -> bool:
+        """Whether the grant allows deleting book `book_id` (without a grant, only when deletes
+        are allowed)."""
         rights = await self.book_rights(book_id)
         return rights is not None and "d" in rights
 
@@ -410,7 +414,9 @@ class Scope:
     def _lacks(self, item: str, need: Right, rights: Rights, entry: str) -> ScopeError:
         """The error for `need` missing where the grant gives `rights`."""
         verb, done = _RIGHT_WORDS[need]
-        if not self._active:
+        if not self._active and need == "d":
+            # Without a grant the unscoped rights always hold r, c and u, so only `d` can be
+            # missing; any other right falls through to the general message.
             return ScopeError(
                 "Deletes are off on this server: without a grant they need "
                 "BOOKSTACK_MCP_ALLOW_DELETE=true, and BOOKSTACK_MCP_READ_ONLY=true turns them "
