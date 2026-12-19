@@ -155,7 +155,7 @@ async def update_item(
         )
 
     if kind == "book":
-        await deps.scope.require(item_id, write=True)
+        await deps.scope.require(item_id, need="u")
         stored = await deps.client.put_json(BOOKS_UPDATE.path(item_id), body)
         url = deps.links.book(str(stored.get("slug", "")))
         return _result(kind, item_id, url, body, stored, [])
@@ -167,9 +167,9 @@ async def update_item(
 async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> UpdatedItem:
     book_id = body.get("book_id")
     if book_id is not None:
-        await deps.scope.require(book_id, write=True)
+        await deps.scope.require(book_id, need="c")
     if deps.scope.active:
-        chapter = await deps.scope.chapter(chapter_id, write=True)
+        chapter = await deps.scope.chapter(chapter_id, need="u")
         if book_id is not None:
             await deps.scope.require_move("chapter", chapter_id, chapter.get("book_id"), book_id)
     if book_id is not None:
@@ -194,7 +194,7 @@ async def _update_shelf(
     add_books: list[int] | None,
     remove_books: list[int] | None,
 ) -> UpdatedItem:
-    deps.scope.require_shelf(shelf_id, write=True)
+    deps.scope.require_shelf(shelf_id, need="u")
     # One read-modify-write per shelf at a time in this server, so two add_books or
     # remove_books calls cannot lose each other's change. Other BookStack users can still race.
     async with deps.shelf_locks(shelf_id):
@@ -256,7 +256,7 @@ async def _new_book_list(
         for book in joining:
             await deps.scope.require_join(book, shelf_id)
         for book in leaving:
-            await deps.scope.require(book, write=True)
+            await deps.scope.require(book, need="u")
     return wanted, notes
 
 

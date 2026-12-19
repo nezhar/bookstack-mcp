@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from enum import StrEnum
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -44,13 +44,18 @@ from pydantic_settings import (
 
 __all__ = [
     "ENV_FILE_VAR",
+    "LADDER",
     "AccessMode",
     "ConfigError",
+    "GrantEntry",
+    "GrantKind",
     "LogLevel",
-    "ScopeEntry",
+    "Right",
+    "Rights",
     "Settings",
     "Toolset",
     "Transport",
+    "format_rights",
     "parse_scope",
     "unreadable_dotenv_note",
 ]
@@ -74,19 +79,55 @@ class Toolset(StrEnum):
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 AccessMode = Literal["read", "write", "delete"]
-"""What a `BOOKSTACK_MCP_SCOPE` entry allows: reading only; reading and writing; or reading,
-writing and deleting (sending items to BookStack's recycle bin). Each includes the ones before."""
+"""A `BOOKSTACK_MCP_SCOPE` mode: reading only; reading and writing; or reading, writing and
+deleting (sending items to BookStack's recycle bin). Each is a shorthand for rights (`LADDER`)."""
+
+Right = Literal["r", "c", "u", "d"]
+"""Read, create (inside the item), update (the item), delete (the item)."""
+
+Rights = frozenset[Right]
+
+RIGHT_ORDER: tuple[Right, ...] = ("r", "c", "u", "d")
+
+LADDER: Mapping[AccessMode, Rights] = {
+    "read": frozenset({"r"}),
+    "write": frozenset({"r", "c", "u"}),
+    "delete": frozenset({"r", "c", "u", "d"}),
+}
+"""What each `BOOKSTACK_MCP_SCOPE` mode grants."""
+
+GrantKind = Literal["shelf", "book", "chapter", "page"]
 
 
-class ScopeEntry(BaseModel, frozen=True):
-    """One `BOOKSTACK_MCP_SCOPE` entry, such as `shelf:3=read`."""
+def format_rights(rights: Rights) -> str:
+    """`rights` as letters in the order r, c, u, d; empty for none."""
+    return "".join(right for right in RIGHT_ORDER if right in rights)
 
-    kind: Literal["shelf", "book"]
+
+class GrantEntry(BaseModel, frozen=True):
+    """One grant entry, such as `book:12=rcu` or `page:42=` (hidden)."""
+
+    kind: GrantKind
     id: int
-    mode: AccessMode
+    rights: Rights
+
+    @field_validator("rights", mode="after")
+    @classmethod
+    def _imply_read(cls, rights: Rights) -> Rights:
+        return rights | {"r"} if rights else rights
+
+    @model_validator(mode="after")
+    def _no_create_in_a_page(self) -> GrantEntry:
+        if self.kind == "page" and "c" in self.rights:
+            raise ValueError("c is not allowed on a page: nothing is created inside a page")
+        return self
+
+    def read_only(self) -> GrantEntry:
+        """This entry with only its read right left (`BOOKSTACK_MCP_READ_ONLY`)."""
+        return self.model_copy(update={"rights": self.rights & {"r"}})
 
     def __str__(self) -> str:
-        return f"{self.kind}:{self.id}={self.mode}"
+        return f"{self.kind}:{self.id}={format_rights(self.rights)}"
 
 
 _SCOPE_ENTRY = re.compile(r"(?P<kind>[a-z]+)\s*:\s*(?P<id>[0-9]+)\s*=\s*(?P<mode>[a-z]+)")
@@ -94,7 +135,7 @@ _SCOPE_FORM = "shelf:<id>=read|write|delete or book:<id>=read|write|delete"
 _MAX_ID_DIGITS = 18
 
 
-def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
+def parse_scope(value: str) -> tuple[GrantEntry, ...]:
     """Parse `BOOKSTACK_MCP_SCOPE`, such as `shelf:3=read,book:12=write,book:14=delete`.
 
     Kinds and modes are case-insensitive and spaces around the separators are ignored.
@@ -108,7 +149,7 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
             "the API token's user can reach), unset the variable instead of leaving it empty"
         )
     problems: list[str] = []
-    entries: list[ScopeEntry] = []
+    entries: list[GrantEntry] = []
     seen: dict[tuple[str, int], int] = {}
     for number, part in enumerate(parts, 1):
         match = _SCOPE_ENTRY.fullmatch(part.lower())
@@ -132,7 +173,9 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
             )
             continue
         seen[key] = number
-        entries.append(ScopeEntry.model_validate({"kind": kind, "id": key[1], "mode": mode}))
+        entries.append(
+            GrantEntry(kind=cast(GrantKind, kind), id=key[1], rights=LADDER[cast(AccessMode, mode)])
+        )
     if problems:
         raise ValueError("; ".join(problems))
     return tuple(entries)
@@ -368,7 +411,7 @@ class Settings(BaseSettings):
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
-    scope: Annotated[tuple[ScopeEntry, ...] | None, NoDecode] = Field(
+    scope: Annotated[tuple[GrantEntry, ...] | None, NoDecode] = Field(
         default=None, validation_alias=_SCOPE_VAR
     )
     """The shelves and books the server may reach, or `None` for no limit."""

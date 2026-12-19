@@ -184,9 +184,9 @@ async def create_page(
 
     if deps.scope.active:
         if book_id is not None:
-            await deps.scope.require(book_id, write=True)
+            await deps.scope.require(book_id, need="c")
         else:
-            await deps.scope.chapter(chapter_id or 0, write=True)
+            await deps.scope.chapter(chapter_id or 0, need="c")
 
     notes: list[str] = []
     field: SourceField

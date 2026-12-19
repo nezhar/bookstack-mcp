@@ -41,7 +41,7 @@ from typing import Any, Literal
 from bookstack_mcp.client import BookStackClient, BookStackError, BookStackNotFound
 from bookstack_mcp.client.endpoints import CHAPTERS_READ, PAGES_READ, SHELVES_READ
 from bookstack_mcp.client.http import MAX_COUNT, ParamValue
-from bookstack_mcp.config import AccessMode, ScopeEntry, Settings
+from bookstack_mcp.config import GrantEntry, Right, Rights, Settings, format_rights
 
 __all__ = [
     "NOT_FOUND_MESSAGES",
@@ -69,8 +69,16 @@ ItemKind = Literal["page", "chapter", "book", "shelf", "attachment", "image"]
 
 _MODEL_NOT_FOUND = "The requested resource could not be found."
 
-_RANK: Mapping[AccessMode, int] = {"read": 0, "write": 1, "delete": 2}
-"""The modes from narrowest to widest; each allows what the ones before it allow."""
+_ALL: Rights = frozenset({"r", "c", "u", "d"})
+_RCU: Rights = frozenset({"r", "c", "u"})
+_RIGHT_WORDS: Mapping[Right, tuple[str, str]] = {
+    "r": ("read", "read"),
+    "c": ("create", "created"),
+    "u": ("update", "written"),
+    "d": ("delete", "deleted"),
+}
+"""Each right as a verb, and what "Nothing was ..." says when it is missing."""
+_GRANT_VARS = "BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE"
 
 NOT_FOUND_MESSAGES: Mapping[ItemKind, str] = {
     "page": "Page not found.",
@@ -149,10 +157,6 @@ def _shelf_book_ids(shelf_id: int, shelf: object) -> frozenset[int]:
     )
 
 
-def _allows(mode: AccessMode | None, needed: AccessMode) -> bool:
-    return mode is not None and _RANK[mode] >= _RANK[needed]
-
-
 def _log_unreadable(shelf_id: int, exc: BookStackError) -> None:
     logger.warning(
         "a shelf in BOOKSTACK_MCP_SCOPE could not be read; it covers no books until it can be",
@@ -169,7 +173,7 @@ class Scope:
 
     def __init__(
         self,
-        entries: Sequence[ScopeEntry] | None,
+        entries: Sequence[GrantEntry] | None,
         client: BookStackClient,
         *,
         read_only: bool = False,
@@ -179,17 +183,12 @@ class Scope:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._active = entries is not None
-        self._unscoped: AccessMode = "delete" if allow_delete and not read_only else "write"
-        """The mode of every book without a scope."""
-        self._entries = tuple(
-            entry.model_copy(update={"mode": "read"}) if read_only else entry
-            for entry in entries or ()
-        )
-        self._books: dict[int, AccessMode] = {
-            e.id: e.mode for e in self._entries if e.kind == "book"
-        }
-        self._shelves: dict[int, AccessMode] = {
-            e.id: e.mode for e in self._entries if e.kind == "shelf"
+        self._unscoped: Rights = _ALL if allow_delete and not read_only else _RCU
+        """The rights on every item without a grant."""
+        self._entries = tuple(e.read_only() if read_only else e for e in entries or ())
+        self._books: dict[int, Rights] = {e.id: e.rights for e in self._entries if e.kind == "book"}
+        self._shelves: dict[int, Rights] = {
+            e.id: e.rights for e in self._entries if e.kind == "shelf"
         }
         self._client = client
         self._refresh_s = refresh_s
@@ -219,16 +218,16 @@ class Scope:
 
     @property
     def grants_write(self) -> bool:
-        """Whether any entry allows writing (always true without a scope)."""
-        return not self._active or any(_allows(e.mode, "write") for e in self._entries)
+        """Whether any entry allows creating or updating (always true without a scope)."""
+        return not self._active or any(e.rights & {"c", "u"} for e in self._entries)
 
     @property
     def grants_delete(self) -> bool:
         """Whether any entry allows deleting; without a scope, whether
         `BOOKSTACK_MCP_ALLOW_DELETE=true` allows it outside read-only mode."""
         if not self._active:
-            return self._unscoped == "delete"
-        return any(e.mode == "delete" for e in self._entries)
+            return "d" in self._unscoped
+        return any("d" in e.rights for e in self._entries)
 
     @property
     def shelf_ids(self) -> frozenset[int]:
@@ -236,7 +235,7 @@ class Scope:
         return frozenset(self._shelves)
 
     def describe(self) -> list[str]:
-        """The entries as `kind:id=mode`, with read-only mode applied: ids and modes only."""
+        """The entries as `kind:id=rights`, with read-only mode applied: ids and rights only."""
         return [str(entry) for entry in self._entries]
 
     # -- shelves -----------------------------------------------------------------------
@@ -311,7 +310,7 @@ class Scope:
                 return
             books = dict(self._shelf_books)
             for shelf_id, held in self._shelf_books.items():
-                if self._shelves[shelf_id] != "delete" or book not in held:
+                if "d" not in self._shelves[shelf_id] or book not in held:
                     continue
                 try:
                     books[shelf_id] = _shelf_book_ids(
@@ -333,12 +332,10 @@ class Scope:
 
     # -- checks ------------------------------------------------------------------------
 
-    async def mode(self, book_id: object) -> AccessMode | None:
-        """What the scope allows on book `book_id`, `None` outside it. Without a scope:
-        `delete` when `BOOKSTACK_MCP_ALLOW_DELETE=true` allows deletes, otherwise `write`.
-
-        An id that is not an integer is outside the scope.
-        """
+    async def book_rights(self, book_id: object) -> Rights | None:
+        """What the grant allows on book `book_id`: its book entry's rights, else the union of
+        the shelf entries holding it; `None` when no entry covers it. Without a grant, the
+        unscoped rights. An id that is not an integer is outside the grant."""
         if not self._active:
             return self._unscoped
         book = _id(book_id)
@@ -347,87 +344,122 @@ class Scope:
         if book in self._books:
             return self._books[book]
         shelf_books = await self._current_shelf_books()
-        modes = [self._shelves[shelf] for shelf, books in shelf_books.items() if book in books]
-        return max(modes, key=_RANK.__getitem__, default=None)
+        held = [self._shelves[shelf] for shelf, books in shelf_books.items() if book in books]
+        return frozenset().union(*held) if held else None
 
     async def can_read(self, book_id: object) -> bool:
-        return await self.mode(book_id) is not None
-
-    async def can_write(self, book_id: object) -> bool:
-        return _allows(await self.mode(book_id), "write")
+        rights = await self.book_rights(book_id)
+        return rights is not None and "r" in rights
 
     async def can_delete(self, book_id: object) -> bool:
-        return _allows(await self.mode(book_id), "delete")
+        rights = await self.book_rights(book_id)
+        return rights is not None and "d" in rights
 
     async def readable_books(self) -> frozenset[int]:
-        """Every book in the scope, whatever its mode. Empty without a scope: check `active`."""
+        """Every book the grant may read. Empty without a grant: check `active`."""
+        rights = await self.book_rights_map()
+        return frozenset(book for book, held in rights.items() if "r" in held)
+
+    async def book_rights_map(self) -> Mapping[int, Rights]:
+        """The rights of every book a book or shelf entry covers (carve-outs included, as
+        empty rights). Empty without a grant: check `active`."""
         shelf_books = await self._current_shelf_books()
-        return frozenset(self._books).union(*shelf_books.values())
+        rights: dict[int, Rights] = {}
+        for shelf, books in shelf_books.items():
+            for book in books:
+                rights[book] = rights.get(book, frozenset()) | self._shelves[shelf]
+        rights.update(self._books)
+        return rights
 
     async def require(
         self,
         book_id: object,
         *,
-        write: bool = False,
-        delete: bool = False,
+        need: Right = "r",
         via: ItemKind | None = None,
         fresh: bool = False,
     ) -> None:
-        """Pass when the scope allows reading book `book_id`, with `write` writing it, with
-        `delete` deleting it or items in it (which includes writing).
+        """Pass when the grant allows `need` on book `book_id` (`r` reading it; `c` creating
+        chapters or pages in it; `u` changing it; `d` deleting it).
 
-        `fresh` with `delete`, before a real delete: unless a book entry decides for the book,
-        first read again the `delete` shelf entries it is on, so a grant does not come from a
-        list minutes old.
+        `fresh` with `need="d"`, before a real delete: unless a book entry decides for the
+        book, first read again the shelf entries with `d` it is on.
 
-        - `via` names the item `book_id` was read from (a page or chapter), or `book` for the
-          book itself. Outside the scope that item looks missing: this raises the error
-          BookStack gives for a missing one.
-        - Without `via` the caller named the book. Outside the scope a read fails like a
-          missing book; a write or delete raises `ScopeError` saying the book is not in the
-          scope, which says nothing about whether it exists.
-        - A write to a `read` book raises `ScopeError` saying it is read-only; a delete in a book
-          without `delete` raises `ScopeError` saying it allows no deletes.
+        - `via` names the item `book_id` was read from, or `book` for the book itself; outside
+          the grant that item looks missing.
+        - Without `via` the caller named the book: outside the grant a read fails like a missing
+          book; anything else raises `ScopeError` saying the book is not in the grant.
+        - With `r` but not `need`: `ScopeError` naming the missing right.
         """
         book = _id(book_id)
-        if fresh and delete and self._active and book is not None and book not in self._books:
+        if fresh and need == "d" and self._active and book is not None and book not in self._books:
             await self._reread_delete_shelves(book)
-        mode = await self.mode(book_id)
-        if mode is None:
-            if (write or delete) and via is None:
-                action, done = ("delete", "deleted") if delete else ("write", "written")
+        rights = await self.book_rights(book_id)
+        if rights is None or "r" not in rights:
+            if need != "r" and via is None:
+                verb, done = _RIGHT_WORDS[need]
                 raise ScopeError(
-                    f"Book {book_id} is not in this server's scope (BOOKSTACK_MCP_SCOPE), so "
-                    f"it cannot {action} there. Nothing was {done}; use a book the scope makes "
-                    f"{'deletable' if delete else 'writable'}, or ask the server's operator to "
-                    "add this one."
+                    f"Book {book_id} is not in this server's grant ({_GRANT_VARS}), so it cannot "
+                    f"{verb} there. Nothing was {done}; use a book the grant allows {verb} in, "
+                    "or ask the server's operator to add this one."
                 )
             raise not_found(via or "book")
-        if delete and mode != "delete":
-            raise self._no_delete(f"Book {book_id}", mode, f"book:{book_id}=delete")
-        if write and mode == "read":
-            raise ScopeError(
-                f"Book {book_id} is read-only for this server: BOOKSTACK_MCP_SCOPE lets it read "
-                "the book but not change it. Nothing was written; use a book the scope makes "
-                "writable, or ask the server's operator to allow writing here."
+        if need not in rights:
+            raise self._lacks(f"Book {book_id}", need, rights, f"book:{book_id}")
+
+    def _lacks(self, item: str, need: Right, rights: Rights, entry: str) -> ScopeError:
+        """The error for `need` missing where the grant gives `rights`."""
+        verb, done = _RIGHT_WORDS[need]
+        if not self._active:
+            return ScopeError(
+                "Deletes are off on this server: without a grant they need "
+                "BOOKSTACK_MCP_ALLOW_DELETE=true, and BOOKSTACK_MCP_READ_ONLY=true turns them "
+                "off. Nothing was deleted; ask the server's operator to allow deletes."
             )
+        return ScopeError(
+            f"{item} does not allow {verb} on this server: its grant gives "
+            f"{format_rights(rights)}, not {need}. Nothing was {done}; ask the server's "
+            f"operator for an entry such as {entry}={format_rights(rights | {need})} if that "
+            "should be allowed."
+        )
+
+    def require_shelf(self, shelf_id: int, *, need: Right = "r") -> None:
+        """Pass when shelf `shelf_id` has its own entry with `need` (any shelf without a grant;
+        `d` then only when deletes are allowed). Outside the grant a read fails like a missing
+        shelf; anything else raises `ScopeError` saying the shelf is not in the grant."""
+        if not self._active:
+            if need not in self._unscoped:
+                raise self._lacks(f"Shelf {shelf_id}", need, self._unscoped, "")
+            return
+        rights = self._shelves.get(shelf_id)
+        if rights is None or "r" not in rights:
+            if need != "r":
+                verb, done = _RIGHT_WORDS[need]
+                raise ScopeError(
+                    f"Shelf {shelf_id} is not in this server's grant ({_GRANT_VARS}), so it "
+                    f"cannot {verb} it. Nothing was {done}; use a shelf the grant allows that "
+                    "on, or ask the server's operator to add this one."
+                )
+            raise not_found("shelf")
+        if need not in rights:
+            raise self._lacks(f"Shelf {shelf_id}", need, rights, f"shelf:{shelf_id}")
 
     async def require_join(self, book_id: int, shelf_id: int) -> None:
-        """Pass when book `book_id` may join shelf `shelf_id`: it needs `write`, and the shelf
-        entry's mode unless a book entry decides for the book, because on the shelf the book
-        gets that mode. No write may widen what the scope allows on a book, so a `write` book
-        cannot join a `delete` shelf. Leaving a shelf needs `write` only (`require`)."""
-        await self.require(book_id, write=True)
-        shelf_mode = self._shelves.get(shelf_id)
-        if not self._active or shelf_mode is None or book_id in self._books:
+        """Pass when book `book_id` may join shelf `shelf_id`: `u` on the book, and unless a book
+        entry decides for it, the shelf's rights must already be the book's (on the shelf it
+        gets their union, and no write may widen what a book allows). Leaving needs `u` only."""
+        await self.require(book_id, need="u")
+        shelf_rights = self._shelves.get(shelf_id)
+        if not self._active or shelf_rights is None or book_id in self._books:
             return
-        mode = await self.mode(book_id)
-        if mode is not None and _RANK[shelf_mode] > _RANK[mode]:
+        current = await self.book_rights(book_id) or frozenset()
+        if extra := shelf_rights - current:
             raise ScopeError(
-                f"Book {book_id} cannot join shelf {shelf_id}: on it, BOOKSTACK_MCP_SCOPE would "
-                f"allow {shelf_mode} in the book, where it allows only {mode} now. Nothing was "
-                "written; leave the book off this shelf, or ask the server's operator for an "
-                f"entry such as book:{book_id}={shelf_mode} if that should be allowed."
+                f"Book {book_id} cannot join shelf {shelf_id}: on it, the grant would allow "
+                f"{format_rights(current | extra)} in the book, where it allows only "
+                f"{format_rights(current)} now. Nothing was written; leave the book off this "
+                "shelf, or ask the server's operator for an entry such as "
+                f"book:{book_id}={format_rights(current | extra)} if that should be allowed."
             )
 
     async def require_move(
@@ -439,98 +471,39 @@ class Scope:
         *,
         to_via: ItemKind | None = None,
     ) -> None:
-        """Pass when page or chapter `item_id` may move from book `from_book` to book `to_book`:
-        `write` on both, and in the new book the scope may not allow more on it than in its
-        own, so moving into a `delete` book needs `delete` on the current one. Copying or
-        creating content needs no more than `write`.
-
-        A move between books reads the shelf entries again first (`refresh`): on lists minutes
-        old, a move could take content out of a book that lost its grant, or into one that
-        gained `delete`, without the fresh read a real delete makes. Outside the scope the
-        item looks missing (`kind`); the new book does too with `to_via` (the chapter it was
-        named by), or else `ScopeError` says it is not in the scope.
-        """
+        """Pass when page or chapter `item_id` may move from book `from_book` to `to_book`: `u`
+        on the current book, `c` on the new one, and the new book may not allow anything the
+        current one does not. Reads the shelves again first."""
         if not self._active or from_book == to_book:
             return
         await self.refresh()
-        await self.require(from_book, write=True, via=kind)
-        await self.require(to_book, write=True, via=to_via)
-        # Both books allow writing now, so only `delete` can be wider.
-        if await self.can_delete(to_book) and not await self.can_delete(from_book):
+        await self.require(from_book, need="u", via=kind)
+        await self.require(to_book, need="c", via=to_via)
+        before = await self.book_rights(from_book) or frozenset()
+        after = await self.book_rights(to_book) or frozenset()
+        if extra := after - before:
             raise ScopeError(
                 f"{kind.capitalize()} {item_id} cannot move from book {from_book} to book "
-                f"{to_book}: BOOKSTACK_MCP_SCOPE allows deletes in book {to_book} but not in book "
-                f"{from_book}. Nothing was written; copy the content into the new book instead, "
-                f"or ask the server's operator for an entry such as book:{from_book}=delete if "
-                "moving should be allowed."
+                f"{to_book}: the grant allows {format_rights(extra)} more in book {to_book} than "
+                f"in book {from_book}. Nothing was written; copy the content into the new book "
+                "instead, or ask the server's operator for a wider entry on book "
+                f"{from_book} if moving should be allowed."
             )
-
-    def require_shelf(self, shelf_id: int, *, write: bool = False, delete: bool = False) -> None:
-        """Pass for a shelf listed in the scope (any shelf without one), with `write` only for a
-        `write` or `delete` entry, with `delete` only for a `delete` entry (without a scope, only
-        when deletes are allowed).
-
-        Outside the scope a read fails like a missing shelf; a write or delete raises
-        `ScopeError` saying the shelf is not in the scope, which says nothing about whether it
-        exists. A write to a `read` shelf raises `ScopeError` saying it is read-only, a delete of
-        a shelf whose entry is not `delete` one saying it allows no deletes.
-        """
-        if not self._active:
-            if delete and self._unscoped != "delete":
-                raise self._no_delete(f"Shelf {shelf_id}", self._unscoped, "")
-            return
-        mode = self._shelves.get(shelf_id)
-        if mode is None:
-            if write or delete:
-                action, done = ("delete", "deleted") if delete else ("change", "written")
-                raise ScopeError(
-                    f"Shelf {shelf_id} is not in this server's scope (BOOKSTACK_MCP_SCOPE), so "
-                    f"it cannot {action} it. Nothing was {done}; use a shelf the scope makes "
-                    f"{'deletable' if delete else 'writable'}, or ask the server's operator to "
-                    "add this one."
-                )
-            raise not_found("shelf")
-        if delete and mode != "delete":
-            raise self._no_delete(f"Shelf {shelf_id}", mode, f"shelf:{shelf_id}=delete")
-        if write and mode == "read":
-            raise ScopeError(
-                f"Shelf {shelf_id} is read-only for this server: BOOKSTACK_MCP_SCOPE lets it read "
-                "the shelf but not change it. Nothing was written; ask the server's operator to "
-                "allow writing here."
-            )
-
-    def _no_delete(self, item: str, mode: AccessMode, entry: str) -> ScopeError:
-        """The error for a delete where `mode` allows none."""
-        if not self._active:
-            return ScopeError(
-                "Deletes are off on this server: without BOOKSTACK_MCP_SCOPE they need "
-                "BOOKSTACK_MCP_ALLOW_DELETE=true, and BOOKSTACK_MCP_READ_ONLY=true turns them "
-                "off. Nothing was deleted; ask the server's operator to allow deletes."
-            )
-        return ScopeError(
-            f"{item} allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants {mode}, not "
-            f"delete. Nothing was deleted; ask the server's operator for an entry such as "
-            f"{entry} if deletes should be allowed there."
-        )
 
     async def page(
-        self, page_id: int, *, write: bool = False, delete: bool = False, fresh: bool = False
+        self, page_id: int, *, need: Right = "r", fresh: bool = False
     ) -> Mapping[str, Any]:
-        """`GET /pages/{page_id}`, then `require` its book (`write` for a write, `delete` for a
-        delete, `fresh` before a real one)."""
+        """`GET /pages/{page_id}`, then check `need` on it (`fresh` before a real delete)."""
         page = await self._client.get_json(PAGES_READ.path(page_id))
-        await self.require(_book_id(page), write=write, delete=delete, via="page", fresh=fresh)
+        await self.require(_book_id(page), need=need, via="page", fresh=fresh)
         return page if isinstance(page, Mapping) else {}
 
     async def chapter(
-        self, chapter_id: int, *, write: bool = False, delete: bool = False, fresh: bool = False
+        self, chapter_id: int, *, need: Right = "r", fresh: bool = False
     ) -> Mapping[str, Any]:
-        """`GET /chapters/{chapter_id}`, then `require` its book (`write` for a write, `delete`
-        for a delete, `fresh` before a real one)."""
+        """`GET /chapters/{chapter_id}`, then check `need` on it."""
         chapter = await self._client.get_json(CHAPTERS_READ.path(chapter_id))
-        await self.require(
-            _book_id(chapter), write=write, delete=delete, via="chapter", fresh=fresh
-        )
+        await self.require(_book_id(chapter), need=need, via="chapter", fresh=fresh)
         return chapter if isinstance(chapter, Mapping) else {}
 
     def search_hit_in_scope(self, hit: Mapping[str, Any], readable: frozenset[int]) -> bool:
@@ -541,7 +514,7 @@ class Scope:
         """
         kind = hit.get("type")
         if kind == "bookshelf":
-            return _id(hit.get("id")) in self._shelves
+            return "r" in self._shelves.get(_id(hit.get("id")) or 0, frozenset())
         if kind == "book":
             return _id(hit.get("id")) in readable
         if kind in ("page", "chapter"):

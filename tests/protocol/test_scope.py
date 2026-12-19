@@ -568,7 +568,9 @@ async def test_writes_to_a_read_book_fail_before_writing(
         ("update_page", {"name": "Renamed", "dry_run": True}),
     ):
         message = await error(server, tool, page_id=10, **args)
-        assert message.startswith("Book 1 is read-only for this server: BOOKSTACK_MCP_SCOPE")
+        assert message.startswith(
+            "Book 1 does not allow update on this server: its grant gives r, not u"
+        )
         assert "Nothing was written" in message
     assert sent(library, "PUT") == []
 
@@ -591,13 +593,15 @@ async def test_create_page_needs_a_writable_target(
 ) -> None:
     server = make_server(tools=[create_page], scope=SCOPE)
     read_only = await error(server, "create_page", name="New", book_id=1, markdown="x")
-    assert read_only.startswith("Book 1 is read-only for this server")
+    assert read_only.startswith("Book 1 does not allow create on this server")
     on_shelf = await error(server, "create_page", name="New", book_id=3, markdown="x")
-    assert on_shelf.startswith("Book 3 is read-only for this server")
+    assert on_shelf.startswith("Book 3 does not allow create on this server")
     outside = await error(server, "create_page", name="New", book_id=9, markdown="x")
-    assert outside.startswith("Book 9 is not in this server's scope (BOOKSTACK_MCP_SCOPE)")
+    assert outside.startswith(
+        "Book 9 is not in this server's grant (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE)"
+    )
     chapter = await error(server, "create_page", name="New", chapter_id=11, markdown="x")
-    assert chapter.startswith("Book 1 is read-only for this server")
+    assert chapter.startswith("Book 1 does not allow create on this server")
     outside_chapter = await error(server, "create_page", name="New", chapter_id=91, markdown="x")
     assert outside_chapter == await error(
         server, "create_page", name="New", chapter_id=99, markdown="x"
@@ -630,13 +634,13 @@ async def test_move_needs_write_on_both_books(
 ) -> None:
     server = make_server(tools=[update_page], scope=SCOPE)
     to_read = await error(server, "update_page", page_id=20, book_id=1)
-    assert to_read.startswith("Book 1 is read-only for this server")
+    assert to_read.startswith("Book 1 does not allow create on this server")
     into_read_chapter = await error(server, "update_page", page_id=20, chapter_id=11)
-    assert into_read_chapter.startswith("Book 1 is read-only for this server")
+    assert into_read_chapter.startswith("Book 1 does not allow create on this server")
     outside = await error(server, "update_page", page_id=20, book_id=9)
-    assert outside.startswith("Book 9 is not in this server's scope")
+    assert outside.startswith("Book 9 is not in this server's grant")
     from_read = await error(server, "update_page", page_id=10, book_id=2)
-    assert from_read.startswith("Book 1 is read-only for this server")
+    assert from_read.startswith("Book 1 does not allow update on this server")
     assert sent(library, "PUT") == []
 
 
@@ -676,8 +680,8 @@ async def test_move_into_a_delete_book_needs_delete_on_the_page_book(
     server = make_server(tools=[update_page], scope=MOVE_SCOPE)
     message = await error(server, "update_page", page_id=20, **args)
     assert message.startswith(
-        f"Page 20 cannot move from book 2 to book {target}: BOOKSTACK_MCP_SCOPE allows deletes "
-        f"in book {target} but not in book 2. Nothing was written"
+        f"Page 20 cannot move from book 2 to book {target}: the grant allows d more "
+        f"in book {target} than in book 2. Nothing was written"
     )
     assert sent(library, "PUT") == []
 

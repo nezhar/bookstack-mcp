@@ -188,7 +188,7 @@ async def write_page(
     """
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(PAGES_READ.path(page_id))
-        await deps.scope.require(page.get("book_id"), write=True, via="page")
+        await deps.scope.require(page.get("book_id"), need="u", via="page")
         if move_to is not None:
             await move_to.check(deps, page_id, page)
         try:

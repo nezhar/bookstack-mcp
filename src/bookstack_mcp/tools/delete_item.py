@@ -162,7 +162,7 @@ def _not_deleted(*, dry_run: bool, confirm: bool) -> str:
 
 
 async def _page(deps: Deps, page_id: int, fresh: bool) -> DeleteOutcome:
-    page = await deps.scope.page(page_id, delete=True, fresh=fresh)
+    page = await deps.scope.page(page_id, need="d", fresh=fresh)
     return DeleteOutcome(
         kind="page",
         id=page_id,
@@ -175,7 +175,7 @@ async def _page(deps: Deps, page_id: int, fresh: bool) -> DeleteOutcome:
 
 
 async def _chapter(deps: Deps, chapter_id: int, fresh: bool) -> DeleteOutcome:
-    chapter = await deps.scope.chapter(chapter_id, delete=True, fresh=fresh)
+    chapter = await deps.scope.chapter(chapter_id, need="d", fresh=fresh)
     pages = [_listed("page", p) for p in _rows(chapter.get("pages"))]
     return DeleteOutcome(
         kind="chapter",
@@ -191,7 +191,7 @@ async def _chapter(deps: Deps, chapter_id: int, fresh: bool) -> DeleteOutcome:
 
 
 async def _book(deps: Deps, book_id: int, fresh: bool) -> DeleteOutcome:
-    await deps.scope.require(book_id, delete=True, via="book", fresh=fresh)
+    await deps.scope.require(book_id, need="d", via="book", fresh=fresh)
     book = await deps.client.get_json(BOOKS_READ.path(book_id))
     items: list[ListedItem] = []
     chapters = 0
@@ -218,7 +218,7 @@ async def _book(deps: Deps, book_id: int, fresh: bool) -> DeleteOutcome:
 async def _shelf(deps: Deps, shelf_id: int, fresh: bool) -> DeleteOutcome:
     # A shelf entry decides by itself, without any shelf's book list: `fresh` changes nothing.
     deps.scope.require_shelf(shelf_id)  # outside the scope, the shelf looks missing
-    deps.scope.require_shelf(shelf_id, delete=True)
+    deps.scope.require_shelf(shelf_id, need="d")
     shelf = await deps.client.get_json(SHELVES_READ.path(shelf_id))
     books = [
         _listed("book", b)

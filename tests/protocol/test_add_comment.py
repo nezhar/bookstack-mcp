@@ -336,7 +336,7 @@ async def test_read_only_book_refuses_before_writing(
         await error(srv, page_id=6, archive_comment_id=10, archived=True),
     ]
     for message in messages:
-        assert message.startswith("Book 1 is read-only for this server")
+        assert message.startswith("Book 1 does not allow update on this server")
     assert writes(bookstack) == []
 
 

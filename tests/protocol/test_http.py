@@ -504,7 +504,7 @@ async def test_a_refused_call_still_names_who_made_it(
         )
 
     assert result.is_error
-    assert "read-only for this server" in str(result.content[0].text)  # type: ignore[union-attr]
+    assert "does not allow update on this server" in str(result.content[0].text)  # type: ignore[union-attr]
     assert [r.method for r in fake_bookstack.requests] == ["GET"]
     [call] = [line for line in json_logs() if line["msg"] == "tool call"]
     assert (call["tool"], call["outcome"]) == ("update_page", "ScopeError")

@@ -438,7 +438,7 @@ def test_check_reports_the_scope(
     use_handler(monkeypatch, scoped_handler())
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
-    assert "Scope: shelf:3=read, book:12=read" in err
+    assert "Scope: shelf:3=r, book:12=r" in err
     assert "Scope shelf 3: 2 book(s)" in err
     tools = next(line for line in err.splitlines() if line.startswith("Tools ("))
     assert "list_tags" not in tools
@@ -479,7 +479,7 @@ async def test_serve_logs_the_scope_as_ids_and_modes_only(
     await cli.serve(scoped)
 
     [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
-    assert start.scope == ["shelf:3=write", "book:12=read"]  # type: ignore[attr-defined]
+    assert start.scope == ["shelf:3=rcu", "book:12=r"]  # type: ignore[attr-defined]
     shelf_reads = [r for r in caplog.records if getattr(r, "shelf_id", None) == 3]
     assert [r.count for r in shelf_reads] == [2]  # type: ignore[attr-defined]
     logged = " ".join(str(r.__dict__) for r in caplog.records)

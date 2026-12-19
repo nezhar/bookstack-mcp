@@ -416,13 +416,19 @@ async def test_scope_books_and_chapters(
     server = _server(make_server, scope=SCOPE)
 
     for args, message in (
-        ({"kind": "book", "id": 1}, "Book 1 is read-only for this server"),
-        ({"kind": "book", "id": 4}, "Book 4 is read-only for this server"),
-        ({"kind": "book", "id": 9}, "Book 9 is not in this server's scope"),
-        ({"kind": "chapter", "id": 11}, "Book 1 is read-only for this server"),
-        ({"kind": "chapter", "id": 21, "book_id": 1}, "Book 1 is read-only for this server"),
-        ({"kind": "chapter", "id": 21, "book_id": 9}, "Book 9 is not in this server's scope"),
-        ({"kind": "chapter", "id": 11, "book_id": 2}, "Book 1 is read-only for this server"),
+        ({"kind": "book", "id": 1}, "Book 1 does not allow update on this server"),
+        ({"kind": "book", "id": 4}, "Book 4 does not allow update on this server"),
+        ({"kind": "book", "id": 9}, "Book 9 is not in this server's grant"),
+        ({"kind": "chapter", "id": 11}, "Book 1 does not allow update on this server"),
+        (
+            {"kind": "chapter", "id": 21, "book_id": 1},
+            "Book 1 does not allow create on this server",
+        ),
+        ({"kind": "chapter", "id": 21, "book_id": 9}, "Book 9 is not in this server's grant"),
+        (
+            {"kind": "chapter", "id": 11, "book_id": 2},
+            "Book 1 does not allow update on this server",
+        ),
     ):
         assert (await _error(server, name="x", **args)).startswith(message)
     outside = await _error(server, kind="chapter", id=91, name="x")
@@ -452,8 +458,8 @@ async def test_scope_shelf_needs_its_own_write_entry(
     server = _server(make_server, scope=SCOPE)
     read_only = await _error(server, kind="shelf", id=6, name="x")
     outside = await _error(server, kind="shelf", id=8, name="x")
-    assert read_only.startswith("Shelf 6 is read-only for this server")
-    assert outside.startswith("Shelf 8 is not in this server's scope")
+    assert read_only.startswith("Shelf 6 does not allow update on this server")
+    assert outside.startswith("Shelf 8 is not in this server's grant")
     assert "Nothing was written" in read_only and "Nothing was written" in outside
     assert fake_bookstack.requests == []
 
@@ -461,12 +467,12 @@ async def test_scope_shelf_needs_its_own_write_entry(
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        ({"add_books": [9]}, "Book 9 is not in this server's scope"),
-        ({"add_books": [1]}, "Book 1 is read-only for this server"),
-        ({"remove_books": [4]}, "Book 4 is read-only for this server"),
-        ({"books": [3, 1]}, "Book 1 is read-only for this server"),
-        ({"books": [3]}, "Book 4 is read-only for this server"),
-        ({"books": []}, "Book 4 is read-only for this server"),
+        ({"add_books": [9]}, "Book 9 is not in this server's grant"),
+        ({"add_books": [1]}, "Book 1 does not allow update on this server"),
+        ({"remove_books": [4]}, "Book 4 does not allow update on this server"),
+        ({"books": [3, 1]}, "Book 1 does not allow update on this server"),
+        ({"books": [3]}, "Book 4 does not allow update on this server"),
+        ({"books": []}, "Book 4 does not allow update on this server"),
     ],
 )
 async def test_scope_books_joining_or_leaving_a_shelf_need_write(
@@ -489,7 +495,7 @@ async def test_scope_book_taken_off_its_shelf_cannot_come_back(
 
     store.books = [3]  # someone takes book 5 off shelf 7 while the scope's list is cached
     message = await _error(server, kind="shelf", id=7, add_books=[5])
-    assert message.startswith("Book 5 is not in this server's scope")
+    assert message.startswith("Book 5 is not in this server's grant")
     assert _paths(fake_bookstack, "PUT") == ["/api/books/5"]
     assert store.books == [3]
 
@@ -506,7 +512,7 @@ async def test_scope_book_taken_off_another_shelf_cannot_join(
 
     shelf6.clear()  # someone takes book 5 off shelf 6
     message = await _error(server, kind="shelf", id=7, add_books=[5])
-    assert message.startswith("Book 5 is not in this server's scope")
+    assert message.startswith("Book 5 is not in this server's grant")
     assert store.books == [3]
 
 
@@ -525,7 +531,7 @@ async def test_scope_shelf_change_refreshes_the_scope(
     assert [b["id"] for b in out["books"]] == [4, 2]
     # Book 3 left the shelf: it is outside the scope at once, not after the next refresh.
     gone = await _error(server, kind="book", id=3, name="x")
-    assert gone.startswith("Book 3 is not in this server's scope")
+    assert gone.startswith("Book 3 is not in this server's grant")
     assert (await _ok(server, kind="book", id=2, name="x"))["id"] == 2
     assert _paths(fake_bookstack, "PUT") == ["/api/shelves/7", "/api/books/2"]
 
@@ -544,7 +550,7 @@ async def test_scope_shelf_read_back_failure_drops_its_books(
     assert out["verified"] is None
     # Until the shelves are read again, shelf 7 covers no books.
     assert (await _error(server, kind="book", id=3, name="x")).startswith(
-        "Book 3 is not in this server's scope"
+        "Book 3 is not in this server's grant"
     )
 
 
@@ -582,8 +588,8 @@ async def test_scope_a_book_cannot_join_a_shelf_that_would_widen_its_mode(
     server = _server(make_server, scope=WIDEN_SCOPE)
     message = await _error(server, kind="shelf", id=7, **args)
     assert message.startswith(
-        "Book 5 cannot join shelf 7: on it, BOOKSTACK_MCP_SCOPE would allow delete in the book, "
-        "where it allows only write now. Nothing was written"
+        "Book 5 cannot join shelf 7: on it, the grant would allow rcud in the book, "
+        "where it allows only rcu now. Nothing was written"
     )
     assert _paths(fake_bookstack, "PUT") == []
     assert store.books == [3]
@@ -616,8 +622,8 @@ async def test_scope_a_chapter_cannot_move_into_a_book_where_it_could_be_deleted
     server = _server(make_server, scope=MOVE_SCOPE)
     message = await _error(server, kind="chapter", id=21, book_id=target)
     assert message.startswith(
-        f"Chapter 21 cannot move from book {source} to book {target}: BOOKSTACK_MCP_SCOPE "
-        f"allows deletes in book {target} but not in book {source}. Nothing was written"
+        f"Chapter 21 cannot move from book {source} to book {target}: the grant "
+        f"allows d more in book {target} than in book {source}. Nothing was written"
     )
     assert _paths(fake_bookstack, "PUT") == []
 

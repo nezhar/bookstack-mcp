@@ -141,8 +141,8 @@ async def test_create_chapter_needs_write_on_the_book(
     )
     read_only = await _call(server, "create_chapter", {"book_id": 1, "name": "x"})
     outside = await _call(server, "create_chapter", {"book_id": 9, "name": "x"})
-    assert read_only.content[0].text.startswith("Book 1 is read-only for this server")
-    assert outside.content[0].text.startswith("Book 9 is not in this server's scope")
+    assert read_only.content[0].text.startswith("Book 1 does not allow create on this server")
+    assert outside.content[0].text.startswith("Book 9 is not in this server's grant")
     assert fake_bookstack.requests == []
 
 

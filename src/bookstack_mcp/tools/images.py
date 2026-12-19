@@ -421,11 +421,11 @@ async def upload_image(
     inline = _inline_source(source, deps.settings.max_upload_bytes)
     if inline is not None:
         _check_type(type, inline.kind)
-    await deps.scope.page(page_id, write=True)
+    await deps.scope.page(page_id, need="u")
     image = inline or await _fetch(deps, source)
     if inline is None and deps.scope.active:
         # A fetch may take up to half a minute: the page may have left the scope meanwhile.
-        await deps.scope.page(page_id, write=True)
+        await deps.scope.page(page_id, need="u")
     _check_type(type, image.kind)
     name = name or image.filename or f"image.{image.kind.extensions[0]}"
     filename = upload_filename(name, image.kind, deps.links.base_url)
@@ -659,7 +659,7 @@ async def _require_page(deps: Deps, image: Mapping[str, Any], *, write: bool = F
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("image") from None
-    await deps.scope.require(_book_id(page), write=write, via="image")
+    await deps.scope.require(_book_id(page), need="u" if write else "r", via="image")
 
 
 def _summary(image: Mapping[str, Any], notes: list[str] | None = None) -> ImageSummary:

@@ -398,7 +398,7 @@ async def add_attachment(
             file_base64 or "", filename or _plain_name(name), deps.settings.max_upload_bytes
         )
 
-    await deps.scope.page(page_id, write=True)
+    await deps.scope.page(page_id, need="u")
     if upload is None:
         body = {"name": name, "uploaded_to": page_id, "link": link}
         created = await deps.client.post_json(ATTACHMENTS_CREATE.path(), body)

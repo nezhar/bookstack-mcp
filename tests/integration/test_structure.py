@@ -561,11 +561,11 @@ async def test_scope_refuses_writes_it_does_not_allow(
     found = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
     assert found["data"] == []
     for what, message in refused.items():
-        assert " is read-only for this server" in message, what
-        assert "Nothing was written" in message, what
+        assert " does not allow " in message, what
+        assert "Nothing was " in message, what
     for what, message in outside.items():
-        assert " is not in this server's scope" in message, what
-        assert "Nothing was written" in message, what
+        assert " is not in this server's grant" in message, what
+        assert "Nothing was " in message, what
     assert get(admin_client, f"/chapters/{scoped.read_chapter}")["name"] == "R"
     for book_id in (scoped.read_book, scoped.pinned, scoped.outside_book):
         assert get(admin_client, f"/books/{book_id}")["name"].startswith("it-")
@@ -602,6 +602,6 @@ async def test_scope_allows_writes_and_follows_the_shelf(
     assert shelf_books(admin_client, shelf) == [scoped.pinned, scoped.write_book]
     assert [b["id"] for b in shelf_out["books"]] == [scoped.pinned, scoped.write_book]
     assert shelf_out["verified"] is True
-    assert gone.startswith(f"Book {scoped.on_shelf} is not in this server's scope")
+    assert gone.startswith(f"Book {scoped.on_shelf} is not in this server's grant")
     assert get(admin_client, f"/books/{scoped.on_shelf}")["name"] == "On it"
     assert still["verified"] is True
