@@ -385,14 +385,12 @@ async def test_writes_to_the_read_book_fail_clearly(
                 mcp, "create_page", name="New", chapter_id=library.read_chapter, markdown="x"
             ),
         ]
-    for message in messages:
-        assert message.startswith(
-            (
-                f"Book {library.read_book} does not allow update on this server",
-                f"Book {library.read_book} does not allow create on this server",
-            )
-        )
-        assert "Nothing was " in message
+    for message in messages[:5]:
+        assert message.startswith(f"Book {library.read_book} does not allow update on this server")
+        assert "Nothing was written" in message
+    for message in messages[5:]:
+        assert message.startswith(f"Book {library.read_book} does not allow create on this server")
+        assert "Nothing was created" in message
 
     after = stored(admin_client, library.read_page)
     assert (after["markdown"], after["name"], after["revision_count"]) == (

@@ -560,12 +560,22 @@ async def test_scope_refuses_writes_it_does_not_allow(
     assert "create_book" in create_book
     found = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
     assert found["data"] == []
+    creating = {"chapter in read book", "move to read"}
     for what, message in refused.items():
-        assert " does not allow " in message, what
-        assert "Nothing was " in message, what
+        if what in creating:
+            assert " does not allow create on this server" in message, what
+            assert "Nothing was created" in message, what
+        else:
+            assert " does not allow update on this server" in message, what
+            assert "Nothing was written" in message, what
     for what, message in outside.items():
         assert " is not in this server's grant" in message, what
-        assert "Nothing was " in message, what
+        if what in {"chapter outside", "move outside"}:
+            assert " cannot create there. Nothing was created" in message, what
+        elif what == "shelf outside":
+            assert " cannot update it. Nothing was written" in message, what
+        else:
+            assert " cannot update there. Nothing was written" in message, what
     assert get(admin_client, f"/chapters/{scoped.read_chapter}")["name"] == "R"
     for book_id in (scoped.read_book, scoped.pinned, scoped.outside_book):
         assert get(admin_client, f"/books/{book_id}")["name"].startswith("it-")
