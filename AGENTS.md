@@ -156,6 +156,27 @@ async def rename_page(
     `BOOKSTACK_MCP_SCOPE`, `read`, `write` and `delete`, are `r`, `rcu` and `rcud` on shelves
     and books only. The most specific entry decides: page, then its chapter, then its book, then the union of
     the shelf entries the book is on. A shelf itself has only its own entry.
+  - Layers: a `Scope` resolves over one or more `GrantLayer`s, each resolved on its own with
+    the rule above; an item's rights are the intersection over the layers, and it is outside
+    (looks missing) when any layer leaves it outside, so a carve-out in any layer hides it.
+    `Scope(...)` holds the env grant, or without one the universal layer of the unscoped
+    rights (`rcu`, plus `d` with `BOOKSTACK_MCP_ALLOW_DELETE=true`, only `r` in read-only
+    mode): that layer is the ceiling. `scope.narrowed([grant, allowance])` gives a request's
+    scope: always active, the same client, `ShelfIndex` and `variable` (so the
+    `BOOKSTACK_MCP_SCOPE` shorthand still hides `create_book`), read-only mode applied to the
+    new layers. Every check above goes through the intersection: reads, writes, `require_shelf`
+    (`shelf_rights` without raising), lists (`book_rights_map()` returns `BookRights`, which
+    carries each layer's map for `row_readable`), container deletes and chapter moves
+    (`require_contents`: an item with an entry of its own or its chapter's in any layer is
+    checked on its intersected rights; hidden in any layer counts as hidden), and `c` on a
+    shelf for `create_book`. Moves and shelf joins may widen no layer, each judged on its own
+    on fresh shelves. `grants_write` and `grants_delete` need every layer to hold the right
+    somewhere; `has_item_entries` is true when any layer has chapter or page entries;
+    `shelf_ids` is the union; `describe()` lists the first layer. A refusal names the outermost
+    layer lacking the right (env, then allowance, then grant) and suggests an entry there
+    only: the operator for the env grant (or deletes or read-only mode for the universal
+    layer), an admin for the allowance, the grant's issuer for the grant; a book or shelf
+    outside a narrowed scope is "not in this grant".
   - After reading a page or chapter, check the item: `await deps.scope.require_item("page",
     page, need=...)` (`via=` names the kind that should look missing, e.g. `"attachment"`),
     with `need="u"` before changing the item, `need="c"` before creating content in it, and
