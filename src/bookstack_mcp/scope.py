@@ -562,11 +562,16 @@ class Scope:
         if rights is None or "r" not in rights:
             raise not_found(via or kind)
         if need not in rights:
-            if book is not None and not self._decided_by_item(kind, item):
-                # The book's rights decide: name the book, as `require` does.
-                raise self._lacks(f"Book {book}", need, rights, f"book:{book}")
             item_id = item.get("id")
-            raise self._lacks(f"{kind.capitalize()} {item_id}", need, rights, f"{kind}:{item_id}")
+            if kind == "page" and _id(item_id) in self._pages:
+                name, entry = f"Page {item_id}", f"page:{item_id}"
+            elif (
+                chapter_id := item_id if kind == "chapter" else _id(item.get("chapter_id"))
+            ) in self._chapters:
+                name, entry = f"Chapter {chapter_id}", f"chapter:{chapter_id}"
+            else:  # the book's rights decide: name the book, as `require` does
+                name, entry = f"Book {book}", f"book:{book}"
+            raise self._lacks(name, need, rights, entry)
 
     async def page(
         self, page_id: int, *, need: Right = "r", fresh: bool = False

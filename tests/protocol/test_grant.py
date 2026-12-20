@@ -12,7 +12,7 @@ from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools.edit_page import edit_page
 from bookstack_mcp.tools.read_page import read_page
 
-from .conftest import FakeBookStack, MakeServer, library, page  # noqa: F401
+from .conftest import FakeBookStack, MakeServer, page
 
 EDIT = [{"old_string": "content", "new_string": "text"}]
 
@@ -22,7 +22,7 @@ def grant(kind: str, item_id: int, rights: str) -> GrantEntry:
 
 
 @pytest.fixture
-def grant_library(library: FakeBookStack) -> FakeBookStack:  # noqa: F811
+def grant_library(library: FakeBookStack) -> FakeBookStack:
     """`library`, plus page 42 in book 12 and page 43 in book 12, chapter 7."""
     library.add("GET", "/api/pages/42", page(42, 12))
     library.add("GET", "/api/pages/43", page(43, 12, chapter_id=7))

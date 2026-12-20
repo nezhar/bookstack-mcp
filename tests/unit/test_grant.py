@@ -62,10 +62,16 @@ def test_parse_scope_gives_grant_entries() -> None:
 BASE_URL = "https://docs.example.com"
 
 
-def make_scope(entries: list[GrantEntry], shelves: dict[int, list[int]] | None = None) -> Scope:
+def make_scope(
+    entries: list[GrantEntry],
+    shelves: dict[int, list[int]] | None = None,
+    requests: list[str] | None = None,
+) -> Scope:
     shelves = shelves or {}
 
     def handler(request: httpx2.Request) -> httpx2.Response:
+        if requests is not None:
+            requests.append(request.url.path)
         shelf_id = int(request.url.path.rsplit("/", 1)[1])
         books = [{"id": b} for b in shelves.get(shelf_id, [])]
         return httpx2.Response(200, json={"id": shelf_id, "books": books})
@@ -137,3 +143,32 @@ async def test_rights_from_the_book_name_the_book_when_refusing() -> None:
     scope = make_scope([grant("book", 12, "r"), grant("page", 7, "ru")])
     with pytest.raises(ScopeError, match=r"Book 12 does not allow update.*book:12=ru"):
         await scope.require_item("page", page(42, 12), need="u")
+
+
+async def test_chapter_entry_is_named_when_it_decides() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("chapter", 7, "r")])
+    with pytest.raises(ScopeError, match=r"Chapter 7 does not allow update.*chapter:7=ru"):
+        await scope.require_item("page", page(43, 12, chapter_id=7), need="u")
+    with pytest.raises(ScopeError, match=r"Chapter 7 does not allow update.*chapter:7=ru"):
+        await scope.require_item("chapter", {"id": 7, "book_id": 12}, need="u")
+
+
+async def test_fresh_delete_reads_no_shelf_when_an_item_entry_decides() -> None:
+    gets: list[str] = []
+    entries = [grant("shelf", 3, "rcud"), grant("page", 42, "rd"), grant("chapter", 7, "rd")]
+    scope = make_scope(entries, shelves={3: [12]}, requests=gets)
+    await scope.refresh()
+    gets.clear()
+    await scope.require_item("page", page(42, 12), need="d", fresh=True)
+    await scope.require_item("page", page(43, 12, chapter_id=7), need="d", fresh=True)
+    await scope.require_item("chapter", {"id": 7, "book_id": 12}, need="d", fresh=True)
+    assert gets == []
+
+
+async def test_fresh_delete_reads_the_shelf_when_the_shelf_decides() -> None:
+    gets: list[str] = []
+    scope = make_scope([grant("shelf", 3, "rcud")], shelves={3: [12]}, requests=gets)
+    await scope.refresh()
+    gets.clear()
+    await scope.require_item("page", page(43, 12), need="d", fresh=True)
+    assert gets == ["/api/shelves/3"]
