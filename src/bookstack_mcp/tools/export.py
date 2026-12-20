@@ -1,8 +1,9 @@
 """The export tool: a page, chapter or book as markdown, plain text, HTML or PDF.
 
-While `BOOKSTACK_MCP_SCOPE` is set, a chapter or book is exported only as HTML (see below), and
-an export that BookStack renders is checked first, because rendering resolves page includes
-(`{{@id}}`, `{{@id#section}}`) as the API user, pages outside the scope included. Rendered are
+While a grant is set (`BOOKSTACK_MCP_GRANT`, or `BOOKSTACK_MCP_SCOPE`), a chapter or book is
+exported only as HTML (see below), and an export that BookStack renders is checked first,
+because rendering resolves page includes (`{{@id}}`, `{{@id#section}}`) as the API user, pages
+outside the grant included. Rendered are
 the HTML, plain-text and PDF exports. The check reads every page the token can see in the
 exported item, whatever chapter it is in, and refuses the export when one of them may hold an
 include at all (see `content/includes.py`), rather than following the tags. HTML and PDF exports
@@ -499,7 +500,7 @@ async def _kept(
                 return kept.text.decode()
             deps.exports.drop(key)
             notes.append(
-                "A page an image in this export belongs to has left BOOKSTACK_MCP_SCOPE since "
+                "A page an image in this export belongs to has left the server's grant since "
                 "the export earlier chunks came from, so this chunk comes from a new export, "
                 "checked again; read again from offset=0 for chunks of one export."
             )
@@ -578,10 +579,10 @@ def _not_kept_note(kind: ExportKind, why: str) -> str:
 
 def _no_page_ids(kind: ExportKind, format: ExportFormat) -> ToolError:
     return ToolError(
-        f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in format "
+        f"Export refused: while this server has a grant, a {kind} is exported only in format "
         f'"html". Its "{format}" export does not show which pages it holds, so a page moved '
         f"into the {kind} and out again while BookStack makes the export, or one hidden from the "
-        "API user and shown again, would go unchecked, from a book outside the scope too. Use "
+        "API user and shown again, would go unchecked, from a book outside the grant too. Use "
         f'format "html" for the {kind}, whose export shows the id of each page in it, or export '
         'its pages one at a time (kind "page"), in any format.'
     )
@@ -589,8 +590,8 @@ def _no_page_ids(kind: ExportKind, format: ExportFormat) -> ToolError:
 
 def _too_many(advice: str) -> ToolError:
     return ToolError(
-        "Export refused: while BOOKSTACK_MCP_SCOPE is set, this server reads every page an "
-        "export renders, to make sure no page include reaches outside the scope; this export "
+        "Export refused: while this server has a grant, it reads every page an export "
+        "renders, to make sure no page include reaches outside the grant; this export "
         f"covers more than {SCOPE_CHECK_MAX_READS} pages. Export a chapter or a page instead. "
         f"{advice}"
     )
@@ -785,7 +786,7 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
             what = "this page" if kind == "page" else f"pages in this {kind}"
             raise ToolError(
                 f"Export refused: {what} changed while BookStack made the export, so it may "
-                "contain content this server did not check against BOOKSTACK_MCP_SCOPE. "
+                "contain content this server did not check against its grant. "
                 "Try again."
             )
 
@@ -832,7 +833,7 @@ def _check_page(page: Mapping[str, Any]) -> None:
         raise ToolError(
             f"Export refused: page {page_id} may contain a page include ({{{{@…}}}}), and "
             "BookStack fills in includes in this export as the API user, from pages outside "
-            f"BOOKSTACK_MCP_SCOPE too. {SCOPE_ADVICE}"
+            f"the server's grant too. {SCOPE_ADVICE}"
         )
 
 
@@ -865,8 +866,8 @@ async def _check_images(
     paths = await asyncio.to_thread(_images_shown, sources)  # in a thread, as `_check_pages`
     if len(paths) > SCOPE_CHECK_MAX_IMAGES:
         raise ToolError(
-            "Export refused: while BOOKSTACK_MCP_SCOPE is set, this server looks up every image "
-            "an HTML or PDF export embeds, to make sure each belongs to a page in the scope; "
+            "Export refused: while this server has a grant, it looks up every image an HTML "
+            "or PDF export embeds, to make sure each belongs to a page in the grant; "
             f"this export shows more than {SCOPE_CHECK_MAX_IMAGES}. Export a chapter or a page "
             f"instead. {IMAGE_ADVICE}"
         )
@@ -928,6 +929,6 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: s
 def _image_refused(where: str) -> ToolError:
     return ToolError(
         f"Export refused: {where} shows an image from BookStack's storage (uploads/images) that "
-        "this server cannot match to a page inside BOOKSTACK_MCP_SCOPE, and BookStack embeds "
+        "this server cannot match to a page inside its grant, and BookStack embeds "
         f"the images of HTML and PDF exports in them. {IMAGE_ADVICE}"
     )

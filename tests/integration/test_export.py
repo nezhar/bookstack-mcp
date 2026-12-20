@@ -330,7 +330,7 @@ async def test_chapter_and_book_exports_without_page_ids_are_refused(
 
     for (kind, fmt), message in refusals.items():
         assert message.startswith(
-            f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in "
+            f"Export refused: while this server has a grant, a {kind} is exported only in "
             f'format "html". Its "{fmt}" export does not show which pages it holds'
         )
     assert all("Plain." in result["content"] for result in html)

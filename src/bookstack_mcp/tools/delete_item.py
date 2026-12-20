@@ -40,8 +40,8 @@ HIDDEN_GO_TOO = (
 )
 SHELF_ONLY = "Only the shelf goes: its books stay, with their chapters and pages."
 SCOPE_SHELF = (
-    "This shelf is an entry of the server's scope (BOOKSTACK_MCP_SCOPE): once it is deleted, the "
-    "books that are in the scope only through it are out of the scope."
+    "This shelf is an entry of the server's grant: once it is deleted, the books that are in "
+    "the grant only through it are out of the grant."
 )
 RESTORE = (
     "Sent to BookStack's recycle bin{what}. Someone allowed to manage settings and permissions "

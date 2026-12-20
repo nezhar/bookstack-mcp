@@ -258,11 +258,11 @@ async def _scoped_search(
     if capped:
         within = ""
         if deps.features.scoped_search and path == SEARCH_ALL.path():
-            within = ", or search one book in the scope with book_id"
+            within = ", or search one book in the grant with book_id"
         notes.append(
             f"BookStack has more than {SCOPED_MAX_HITS} results; only the first "
             f"{SCOPED_MAX_HITS} were checked against the server's grant, so results in the "
-            "scope after those are not shown. Narrow the search: add words or a filter such "
+            "grant after those are not shown. Narrow the search: add words or a filter such "
             f"as {{type:page}} or [tag]{within}."
         )
     return SearchResults(

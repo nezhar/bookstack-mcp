@@ -599,6 +599,18 @@ def test_from_settings_names_the_variable_in_use() -> None:
         assert Scope.from_settings(base.model_copy(update=update), client).variable == variable
 
 
+async def test_refused_move_from_a_shelf_book_suggests_a_book_entry_in_ladder_form(
+    make_scope: Any,
+) -> None:
+    scope = make_scope("shelf:6=write,book:2=delete", Shelves(s6=[1]))
+    with pytest.raises(ScopeError) as info:
+        await scope.require_move_item("page", item(10, 1), to_book=2, to_chapter=None)
+    message = str(info.value)
+    assert message.startswith("Page 10 cannot move from book 1 to book 2: the grant allows d more")
+    assert "an entry such as book:1=delete in BOOKSTACK_MCP_SCOPE if moving" in message
+    parse_scope("book:1=delete")  # the suggestion is a valid entry
+
+
 async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
     make_scope: Any,
 ) -> None:

@@ -35,8 +35,8 @@ class PageComment(BaseModel):
     quote_status: QuoteStatus | None = Field(
         description="For an anchored comment: 'resolved' (quote holds the text), 'outdated' "
         "(the anchored text changed since) or 'missing' (it is no longer on the page); null "
-        "for a comment without an anchor. While this server is limited to some books "
-        "(BOOKSTACK_MCP_SCOPE), changed text is reported as 'missing' too."
+        "for a comment without an anchor. While this server has a grant (it is limited to "
+        "some items), changed text is reported as 'missing' too."
     )
     replies: list[PageComment]
 

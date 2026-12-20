@@ -725,23 +725,23 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
             raise AnchorError(
                 "The quote is in a part of the page that BookStack shows differently from its "
                 "stored source, or may: it removes buttons, form fields, scripts and javascript: "
-                "links, and rearranges HTML it does not allow. With BOOKSTACK_MCP_SCOPE set, a "
-                "page with includes is anchored by its stored source, and only in paragraphs, "
+                "links, and rearranges HTML it does not allow. While this server has a grant, "
+                "a page with includes is anchored by its stored source, and only in paragraphs, "
                 "headings, lists, tables and the like that BookStack shows as stored; quote "
                 "another passage, or leave out quote."
             )
         if not all(page.above_limit(e) for e in containing):
             if page.first_include is None:
                 raise AnchorError(
-                    "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted: "
+                    "While this server has a grant, only the title of this page can be quoted: "
                     "its stored source may include another page where this server cannot tell, "
                     "as it shows {{@ (how an include tag starts) outside the page's text or in "
                     "another form, or has a <meta> naming a charset, in which BookStack may read "
                     "one. Quote the title, or leave out quote."
                 )
             raise AnchorError(
-                "The quote is not above the page's first page include ({{@...}}). With "
-                "BOOKSTACK_MCP_SCOPE set, a comment on a page with includes can only be anchored "
+                "The quote is not above the page's first page include ({{@...}}). While "
+                "this server has a grant, a comment on a page with includes can only be anchored "
                 "to text above the include, outside the paragraph holding it, and only when the "
                 "HTML up to the include is regular: no comments, scripts or <meta> tags, and "
                 "every element closed by its own end tag. Quote a passage from there, or leave "

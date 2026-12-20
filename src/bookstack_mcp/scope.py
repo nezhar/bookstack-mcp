@@ -253,10 +253,16 @@ class Scope:
         """An entry giving `rights` on an item, in the form of the setting in use, named: for
         `BOOKSTACK_MCP_SCOPE` (shelves and books only) the narrowest mode holding `rights`, else
         letters for `BOOKSTACK_MCP_GRANT`."""
-        if self._variable == "BOOKSTACK_MCP_SCOPE" and kind in ("shelf", "book"):
+        entry = f"{kind}:{item_id}={format_rights(rights)} in BOOKSTACK_MCP_GRANT"
+        if self._variable != "BOOKSTACK_MCP_SCOPE":
+            return entry
+        if kind in ("shelf", "book"):
             mode = next(mode for mode, held in LADDER.items() if rights <= held)
             return f"{kind}:{item_id}={mode} in BOOKSTACK_MCP_SCOPE"
-        return f"{kind}:{item_id}={format_rights(rights)} in BOOKSTACK_MCP_GRANT"
+        # Not reached today: `BOOKSTACK_MCP_SCOPE` has no chapter or page entries, and its
+        # refusals name books and shelves. Should one get here, the two variables cannot be set
+        # together, so say the grant must replace the scope.
+        return f"{entry} (in place of BOOKSTACK_MCP_SCOPE)"
 
     @property
     def grants_write(self) -> bool:

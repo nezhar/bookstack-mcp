@@ -312,8 +312,8 @@ async def test_shelf_keeps_its_books(make_server: MakeServer, library: FakeBookS
     assert [i["id"] for i in out["items"]] == [4, 5]
     assert out["notes"][:2] == [
         "Only the shelf goes: its books stay, with their chapters and pages.",
-        "This shelf is an entry of the server's scope (BOOKSTACK_MCP_SCOPE): once it is deleted, "
-        "the books that are in the scope only through it are out of the scope.",
+        "This shelf is an entry of the server's grant: once it is deleted, the books that are "
+        "in the grant only through it are out of the grant.",
     ]
     out = await _ok(_server(make_server, allow_delete=True), kind="shelf", id=8)
     assert out["notes"][0] == "Only the shelf goes: its books stay, with their chapters and pages."

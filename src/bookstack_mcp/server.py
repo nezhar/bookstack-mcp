@@ -8,10 +8,11 @@ visibility filters, in this order (a later filter wins):
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
 3. `mcp.disable(tags={"destructive"})` unless deletes are possible (`Scope.grants_delete`): a
-   `BOOKSTACK_MCP_SCOPE` entry allows `delete`, or, without a scope,
-   `BOOKSTACK_MCP_ALLOW_DELETE=true`.
-4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
-   `mcp.disable(tags={"write"})` when no entry allows writing.
+   grant entry allows `d` (`BOOKSTACK_MCP_GRANT`, or `delete` in its shorthand
+   `BOOKSTACK_MCP_SCOPE`), or, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE=true`.
+4. While a grant is set (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`):
+   `mcp.disable(names=...)` for `instance_wide` tools, and `mcp.disable(tags={"write"})` when
+   no entry allows writing.
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in

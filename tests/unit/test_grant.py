@@ -175,6 +175,18 @@ def test_grant_and_scope_together_stop_startup(monkeypatch: pytest.MonkeyPatch) 
     )
 
 
+@pytest.mark.usefixtures("env")
+def test_scope_in_the_environment_and_grant_in_the_env_file_stop_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "grant.env").write_text("BOOKSTACK_MCP_GRANT=page:42=\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", str(tmp_path / "grant.env"))
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=read")
+    assert refused().startswith(
+        "invalid configuration: set BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE, not both"
+    )
+
+
 BLANK_GRANT_REFUSED = (
     "invalid configuration: BOOKSTACK_MCP_GRANT: must list at least one entry of the form "
     "<shelf|book|chapter|page>:<id>=<rights>, rights from r, c, u, d (empty hides it); for no "
@@ -450,6 +462,16 @@ async def test_refused_chapter_move_suggests_the_chapters_own_entry() -> None:
         await scope.require_move_item(
             "chapter", {"id": 7, "book_id": 12}, to_book=13, to_chapter=None
         )
+
+
+def test_item_suggestion_under_the_scope_setting_says_to_replace_it() -> None:
+    scope = Scope([grant("book", 12, "r")], None, variable="BOOKSTACK_MCP_SCOPE")  # type: ignore[arg-type]
+    assert scope._suggest("page", 42, frozenset({"r", "u"})) == (
+        "page:42=ru in BOOKSTACK_MCP_GRANT (in place of BOOKSTACK_MCP_SCOPE)"
+    )
+    assert (
+        scope._suggest("book", 12, frozenset({"r", "u"})) == "book:12=write in BOOKSTACK_MCP_SCOPE"
+    )
 
 
 async def test_move_into_a_chapter_is_for_pages_only() -> None:

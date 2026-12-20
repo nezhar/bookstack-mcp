@@ -575,7 +575,7 @@ async def test_list_images_reads_the_instance_pages_newest_first_for_many_books(
     assert SECRET not in str(result.content)
     [note] = result.structured_content["notes"]
     assert note.startswith("BookStack lists more than 5000 pages; only images on the 5000 newest")
-    assert "newest were checked against the server's grant, so images on older pages" in note
+    assert "against the server's grant, so images on older pages in the grant are not" in note
     assert set(page_lists(gallery)) == {(None, "-id")}
 
 
@@ -604,7 +604,7 @@ async def test_list_images_says_when_the_images_were_too_many_to_check(
     assert result.structured_content["total"] == 5000
     [note] = result.structured_content["notes"]
     assert note.startswith("BookStack lists more than 5000 images; only the 5000 newest were")
-    assert "were checked against the server's grant, so older images" in note
+    assert "against the server's grant, so older images in the grant are not listed" in note
 
 
 async def test_read_image_outside_fails_like_a_missing_one(

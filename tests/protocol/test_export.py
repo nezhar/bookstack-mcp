@@ -716,7 +716,7 @@ async def test_a_chapter_or_book_export_without_page_ids_is_refused_under_a_scop
     message = await error(server, kind=kind, id=item_id, format=fmt, offset=offset)
 
     assert message.startswith(
-        f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in "
+        f"Export refused: while this server has a grant, a {kind} is exported only in "
         f'format "html". Its "{fmt}" export does not show which pages it holds'
     )
     assert f'Use format "html" for the {kind}' in message
@@ -1066,7 +1066,7 @@ async def test_too_many_pages_to_check_are_refused_before_reading_them(
 
     message = await error(server, kind="book", id=3, format="html")
 
-    assert message.startswith("Export refused: while BOOKSTACK_MCP_SCOPE is set")
+    assert message.startswith("Export refused: while this server has a grant")
     assert f"covers more than {SCOPE_CHECK_MAX_READS} pages" in message
     assert not [r for r in library.requests if r.url.path.startswith("/api/pages/")]
 

@@ -167,7 +167,8 @@ class Deps:
     time; a later answer replaces the fallback (see `switch_system`). A call reads it from
     its own snapshot (`snapshot`), so it works with one version from start to end."""
     scope: Scope
-    """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
+    """The grant (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`): what the
+    server may do on shelves, books, chapters and pages; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
     """Serialises page writes (`tools.page_write.write_page`) within this process."""
     shelf_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
@@ -389,7 +390,8 @@ def tool(
     - `needs`: `Features` field names the tool requires; on an older BookStack it is hidden.
     - `instance_wide`: the tool works on the whole instance in a way the scope cannot narrow
       to its books (such as listing every tag in use, or creating a book outside any scope
-      entry); it is hidden while `BOOKSTACK_MCP_SCOPE` is set.
+      entry); it is hidden while a grant is set (`BOOKSTACK_MCP_GRANT`, or its shorthand
+      `BOOKSTACK_MCP_SCOPE`).
     - `output`: for a tool that returns a FastMCP `ToolResult` (to add content blocks such as
       a file), the model of its structured content, advertised as the output schema.
     """
