@@ -147,9 +147,10 @@ class GrantTokenVerifier(TokenVerifier):
 
 
 def request_grant() -> ActiveGrant | None:
-    """The `ActiveGrant` of the current request, `None` without one (stdio, Keycloak)."""
-    try:
-        token = get_access_token()
-    except Exception:
-        return None
+    """The `ActiveGrant` of the current request, `None` without one (stdio, Keycloak).
+
+    `None` means the env grant applies, so nothing here swallows an error: if the request's
+    token cannot be read, the call fails rather than run without the grant's limits.
+    FastMCP's `get_access_token()` itself answers `None` outside an HTTP request (stdio)."""
+    token = get_access_token()
     return token.active if isinstance(token, GrantAccessToken) else None

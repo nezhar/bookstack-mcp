@@ -3,6 +3,7 @@ grant, checked against the store on every request."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -10,22 +11,26 @@ from typing import Any
 import httpx2
 import pytest
 from fastmcp.utilities.tests import asgi_server
+from pydantic import BaseModel
 
 from bookstack_mcp.accounts.store import Store
 from bookstack_mcp.accounts.tokens import token_hash
 from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.config import Toolset, parse_grant
 from bookstack_mcp.http_transport import MCP_PATH, build_auth, http_options
 from bookstack_mcp.server import build_server
+from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools.create_page import create_page
 from bookstack_mcp.tools.list_tags import list_tags
+from bookstack_mcp.tools.read_page import read_page
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import FakeBookStack, IssueGrant, StoreClock, system_info
+from .conftest import SECRET, FakeBookStack, IssueGrant, StoreClock, page, system_info
 from .http_helpers import (  # noqa: F401 - fixtures by name
     INITIALIZE,
     MCP_HEADERS,
     METADATA_PATH,
     PUBLIC_URL,
-    TAGS,
     MakeToken,
     bearer,
     http_settings,
@@ -188,14 +193,14 @@ async def test_a_call_logs_the_grant_and_its_owner_never_the_token(
     fake_bookstack: FakeBookStack,
     json_logs: Callable[[], list[dict[str, Any]]],
 ) -> None:
-    fake_bookstack.add("GET", "/api/tags/names", TAGS)
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1))
     token = await issue_grant("book:1=r", role="admin")
     user = await store.user_by_name("bob")
     assert user is not None
     grant = (await store.grants_of(user.id))[0]
 
-    async with serve_grants() as server, server.client(auth=token) as mcp:
-        await mcp.call_tool("list_tags", {})
+    async with serve_grants(tools=[read_page]) as server, server.client(auth=token) as mcp:
+        await mcp.call_tool("read_page", {"page_id": 4})
         async with server.http_client() as http:
             await http.post(
                 MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS | bearer("bsmcp_gt_" + "B" * 43)
@@ -207,3 +212,266 @@ async def test_a_call_logs_the_grant_and_its_owner_never_the_token(
     for secret in (token, token_hash(token).hex(), "B" * 43):
         assert secret not in logs
     assert token.removeprefix("bsmcp_gt_") not in logs
+
+
+# -- the request's scope and tool list ---------------------------------------------------
+
+
+async def tool_names(server: Any, token: str) -> set[str]:
+    async with server.client(auth=token) as mcp:
+        return {tool.name for tool in await mcp.list_tools()}
+
+
+async def test_tools_list_follows_the_grant(serve_grants: Any, issue_grant: IssueGrant) -> None:
+    reader = await issue_grant("book:1=r", allowance="book:1=rcu")
+    writer = await issue_grant("book:1=ru", allowance="book:1=rcu", username="eve")
+    async with serve_grants() as server:
+        assert await tool_names(server, reader) == set()  # list_tags: instance-wide; no c or u
+        assert await tool_names(server, writer) == {"update_page"}
+
+
+async def test_the_allowance_caps_the_grant(serve_grants: Any, issue_grant: IssueGrant) -> None:
+    token = await issue_grant("book:1=ru", allowance="book:1=r")
+    async with serve_grants() as server:
+        assert "update_page" not in await tool_names(server, token)
+
+
+async def test_a_hidden_tool_is_refused_like_an_unknown_one(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    token = await issue_grant("book:1=r", allowance="book:1=r")
+    async with serve_grants() as server, server.client(auth=token) as mcp:
+        with pytest.raises(Exception) as hidden:
+            await mcp.call_tool("update_page", {"page_id": 3, "markdown": "x"})
+        with pytest.raises(Exception) as unknown:
+            await mcp.call_tool("no_such_tool", {})
+        with pytest.raises(Exception) as instance_wide:
+            await mcp.call_tool("list_tags", {})
+    assert type(hidden.value) is type(unknown.value) is type(instance_wide.value)
+    assert str(hidden.value).replace("update_page", "X") == str(unknown.value).replace(
+        "no_such_tool", "X"
+    )
+    assert str(instance_wide.value).replace("list_tags", "X") == str(unknown.value).replace(
+        "no_such_tool", "X"
+    )
+    assert fake_bookstack.requests == []  # nothing reached BookStack
+
+
+async def test_tool_checks_use_the_intersection(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    # Page 4 is in chapter 8: the grant gives ru through book 1, the allowance only r through
+    # its chapter entry, so the update is refused and the refusal names the allowance.
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1, chapter_id=8))
+    token = await issue_grant("book:1=ru", allowance="book:1=ru,chapter:8=r")
+    async with serve_grants() as server, server.client(auth=token) as mcp:
+        result = await mcp.call_tool(
+            "update_page", {"page_id": 4, "markdown": "new"}, raise_on_error=False
+        )
+    assert result.is_error
+    assert "allowance" in result.content[0].text  # type: ignore[union-attr]
+    assert [r.method for r in fake_bookstack.requests] == ["GET"]
+
+
+async def test_a_lower_allowance_applies_at_the_next_request(
+    serve_grants: Any, issue_grant: IssueGrant, store: Store
+) -> None:
+    token = await issue_grant("book:1=ru", allowance="book:1=ru")
+    async with serve_grants() as server:
+        assert "update_page" in await tool_names(server, token)
+        bob = await store.user_by_name("bob")
+        assert bob is not None
+        await store.set_allowance(bob.id, parse_grant("book:1=r"), {}, by=None)
+        assert "update_page" not in await tool_names(server, token)
+
+
+async def test_an_edited_grant_applies_at_the_next_call(
+    serve_grants: Any, issue_grant: IssueGrant, store: Store, fake_bookstack: FakeBookStack
+) -> None:
+    # The same client session: the next call is a new HTTP request, checked on fresh entries.
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 2))
+    token = await issue_grant("book:1=r,book:2=r", allowance="book:1=r,book:2=r")
+    bob = await store.user_by_name("bob")
+    assert bob is not None
+    grant = (await store.grants_of(bob.id))[0]
+    async with (
+        serve_grants(tools=[read_page]) as server,
+        server.client(auth=token) as mcp,
+    ):
+        assert not (await mcp.call_tool("read_page", {"page_id": 4})).is_error
+        await store.set_grant_entries(grant.id, parse_grant("book:1=r"), {})
+        result = await mcp.call_tool("read_page", {"page_id": 4}, raise_on_error=False)
+    assert result.is_error
+    assert "not found" in result.content[0].text.lower()  # type: ignore[union-attr]
+
+
+async def test_a_grant_narrower_than_the_env_refuses_a_call_outside_it(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    # The env grant reads books 1 and 2, the grant token only book 1: page 5 in book 2 must
+    # look missing over the grant token, as it would without the env grant reading it.
+    fake_bookstack.add("GET", "/api/pages/5", page(5, 2))
+    token = await issue_grant("book:1=r", role="admin")
+    async with (
+        serve_grants(tools=[read_page], grant="book:1=r,book:2=r") as server,
+        server.client(auth=token) as mcp,
+    ):
+        result = await mcp.call_tool("read_page", {"page_id": 5}, raise_on_error=False)
+    assert result.is_error
+    text = result.content[0].text  # type: ignore[union-attr]
+    assert "Page not found" in text
+    assert SECRET not in text
+
+
+async def test_a_grant_request_whose_scope_cannot_be_built_is_refused(
+    serve_grants: Any,
+    issue_grant: IssueGrant,
+    fake_bookstack: FakeBookStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fail closed: an error building the request's scope never falls back to the env grant.
+    import bookstack_mcp.tools._base as base
+
+    def broken(active: Any) -> Any:
+        raise RuntimeError("the layers could not be built")
+
+    monkeypatch.setattr(base, "layers_for", broken)
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1))
+    token = await issue_grant("book:1=r", role="admin")
+    async with (
+        serve_grants(tools=[read_page]) as server,
+        server.client(auth=token) as mcp,
+    ):
+        with pytest.raises(Exception) as listing:
+            await mcp.list_tools()
+        with pytest.raises(Exception) as calling:
+            await mcp.call_tool("read_page", {"page_id": 4})
+    assert "Internal server error" in str(listing.value)
+    assert "Internal server error" in str(calling.value)
+    assert fake_bookstack.requests == []
+
+
+async def test_keycloak_requests_keep_the_env_grant(
+    serve_grants: Any, make_token: MakeToken
+) -> None:
+    async with serve_grants(grant="book:1=ru") as server:
+        assert await tool_names(server, make_token()) == {"update_page"}
+
+
+async def test_the_env_grant_caps_a_grant_token(serve_grants: Any, issue_grant: IssueGrant) -> None:
+    token = await issue_grant("book:1=ru", role="admin")  # admins have no allowance
+    async with serve_grants(grant="book:1=r") as server:
+        assert await tool_names(server, token) == set()
+    async with serve_grants(grant="book:1=rcu") as server:
+        assert await tool_names(server, token) == {"update_page"}
+
+
+async def test_the_call_log_names_user_and_grant(
+    serve_grants: Any,
+    issue_grant: IssueGrant,
+    fake_bookstack: FakeBookStack,
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1, chapter_id=8))
+    token = await issue_grant("book:1=ru", allowance="book:1=ru,chapter:8=r")
+    async with serve_grants() as server, server.client(auth=token) as mcp:
+        await mcp.call_tool("update_page", {"page_id": 4, "markdown": "x"}, raise_on_error=False)
+    logs = json_logs()
+    [line] = [entry for entry in logs if entry["msg"] == "tool call"]
+    assert line["sub"].startswith("user:") and line["azp"].startswith("grant:")
+    assert token not in json.dumps(logs)
+
+
+# -- resources and prompts ---------------------------------------------------------------
+
+
+async def test_resources_honour_the_grant(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1))
+    fake_bookstack.add("GET", "/api/pages/5", page(5, 2))
+    token = await issue_grant("book:1=r", allowance="book:1=r,book:2=r")
+    async with (
+        serve_grants(grant="book:1=rcu,book:2=rcu") as server,
+        server.client(auth=token) as mcp,
+    ):
+        [inside] = await mcp.read_resource("bookstack://page/4")
+        with pytest.raises(Exception) as outside:
+            await mcp.read_resource("bookstack://page/5")
+        [info] = await mcp.read_resource("bookstack://instance")
+    assert "content of page 4" in inside.text  # type: ignore[union-attr]
+    assert "Page not found" in str(outside.value)
+    assert SECRET not in str(outside.value)
+    assert json.loads(info.text)["scope"] == ["book:1=r"]  # type: ignore[union-attr]
+
+
+async def test_keycloak_resources_keep_the_env_grant(
+    serve_grants: Any, make_token: MakeToken, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/5", page(5, 2))
+    async with (
+        serve_grants(grant="book:1=rcu,book:2=r") as server,
+        server.client(auth=make_token()) as mcp,
+    ):
+        [content] = await mcp.read_resource("bookstack://page/5")
+        [info] = await mcp.read_resource("bookstack://instance")
+    assert "content of page 5" in content.text  # type: ignore[union-attr]
+    assert json.loads(info.text)["scope"] == ["book:1=rcu", "book:2=r"]  # type: ignore[union-attr]
+
+
+async def test_a_prompt_names_only_the_requests_tools(
+    serve_grants: Any, issue_grant: IssueGrant, make_token: MakeToken
+) -> None:
+    tools = (list_tags, update_page, create_page)
+    reader = await issue_grant("book:1=r", allowance="book:1=rcu")
+    arguments = {"topic": "Backups", "book_id": "1"}
+    async with serve_grants(tools=tools) as server:
+        async with server.client(auth=reader) as mcp:
+            under_grant = (await mcp.get_prompt("draft-page", arguments)).messages[0]
+        async with server.client(auth=make_token()) as mcp:
+            under_keycloak = (await mcp.get_prompt("draft-page", arguments)).messages[0]
+    text = under_grant.content.text  # type: ignore[union-attr]
+    assert "create_page" not in text and "list_tags" not in text
+    assert "may not create pages" in text
+    keycloak_text = under_keycloak.content.text  # type: ignore[union-attr]
+    assert "create_page" in keycloak_text and "list_tags" in keycloak_text
+
+
+# -- concurrency ---------------------------------------------------------------------------
+
+
+class Entries(BaseModel):
+    entries: list[str]
+
+
+both_started = asyncio.Event()
+started: list[str] = []
+
+
+@tool(Toolset.CORE)
+async def grant_entries(label: str, deps: Deps = CurrentDeps()) -> Entries:
+    """Wait until two calls run, then return the scope's entries (a test double)."""
+    started.append(label)
+    if len(started) == 2:
+        both_started.set()
+    await asyncio.wait_for(both_started.wait(), timeout=5)
+    return Entries(entries=deps.scope.describe())
+
+
+async def test_interleaved_requests_keep_their_own_scope(
+    serve_grants: Any, issue_grant: IssueGrant
+) -> None:
+    both_started.clear()
+    started.clear()
+    first = await issue_grant("book:1=r", allowance="book:1=r,book:2=r")
+    second = await issue_grant("book:2=r", allowance="book:1=r,book:2=r", username="eve")
+
+    async def entries(server: Any, token: str, label: str) -> list[str]:
+        async with server.client(auth=token) as mcp:
+            result = await mcp.call_tool("grant_entries", {"label": label})
+        return list(result.structured_content["entries"])  # type: ignore[index]
+
+    async with serve_grants(tools=[grant_entries]) as server:
+        a, b = await asyncio.gather(entries(server, first, "a"), entries(server, second, "b"))
+    assert started == ["a", "b"] or started == ["b", "a"]
+    assert (a, b) == (["book:1=r"], ["book:2=r"])

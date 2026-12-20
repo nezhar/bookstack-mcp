@@ -266,3 +266,15 @@ def test_a_keycloak_token_cannot_pass_as_a_grant_token(monkeypatch: pytest.Monke
     )
     monkeypatch.setattr(tokens, "get_access_token", lambda: forged)
     assert request_grant() is None
+
+
+def test_request_grant_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # None would mean "run on the env grant": a token that cannot be read must not give it.
+    import bookstack_mcp.accounts.tokens as tokens
+
+    def broken() -> AccessToken | None:
+        raise TypeError("an access token FastMCP could not convert")
+
+    monkeypatch.setattr(tokens, "get_access_token", broken)
+    with pytest.raises(TypeError):
+        request_grant()

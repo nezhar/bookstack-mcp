@@ -131,13 +131,19 @@ async def rename_page(
   grant is set and the `write` tools that are not `destructive` when no grant entry holds `c`
   or `u` (`Scope.grants_write`; `book:5=rd` lists `delete_item` alone), minus
   `hidden_by_shorthand` tools under `BOOKSTACK_MCP_SCOPE`, minus tools the BookStack version
-  cannot serve.
+  cannot serve. The scope-dependent rules are one function, `server.scope_hidden(specs,
+  scope)`: `build_server` applies it to the env grant, and the `GrantVisibility` middleware to
+  the scope of a request with a grant token, hiding those tools from that request's
+  `tools/list` (prompts too) and refusing a call of one as an unknown tool.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
   hides the parameter from the schema. Never use module globals for these. Each call gets a
   snapshot taken as it starts (`Deps.snapshot`), so a call that spans that replacement works
-  with one version throughout; pass the call's `deps` on to helpers.
+  with one version throughout; pass the call's `deps` on to helpers. A request under a grant
+  token gets `Deps.scope` narrowed per request in that snapshot (`tools._base.request_deps`:
+  grant, issuer's allowance, env grant); tools, resources and prompts never read the store or
+  the access token themselves, and nothing falls back to the env grant when that fails.
 - Endpoints: build request paths from `client/endpoints.py` (`PAGES_READ.path(page_id)`).
   A new endpoint, or a new field sent to one, goes there first, with the `Features` flag
   a version needs for it: the protocol tests fail a request the registry does not list for

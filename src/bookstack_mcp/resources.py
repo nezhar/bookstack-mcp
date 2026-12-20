@@ -4,10 +4,12 @@
   server's read limit. A cut page ends with the `read_page` call that reads on.
 - `bookstack://book/{book_id}`: the book's chapters and pages as a nested list of links.
 - `bookstack://instance`: JSON with BookStack's version, name and URL, the toolsets, the
-  read-only and allow-delete flags, the grant (ids and rights only) and this server's version.
+  read-only and allow-delete flags, the grant (ids and rights only; over a grant token, that
+  grant's entries) and this server's version.
 
 Each carries the `core` tag, so the toolset allowlist keeps it. A page or book outside
-the grant (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`) fails exactly like a missing one.
+the grant (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`; over a grant token, the request's
+narrowed scope, through `tools.get_deps`) fails exactly like a missing one.
 `build_server` registers them through `register_resources`.
 """
 
@@ -175,8 +177,9 @@ class InstanceInfo(BaseModel):
     read_only: bool = Field(description="BOOKSTACK_MCP_READ_ONLY.")
     allow_delete: bool = Field(description="BOOKSTACK_MCP_ALLOW_DELETE.")
     scope: list[str] | None = Field(
-        description="The grant's entries (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE) as "
-        "kind:id=rights, read-only mode applied; null without a grant."
+        description="The grant's entries (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE; over a "
+        "grant token, that grant's, which its issuer's allowance and the server's grant may "
+        "narrow further) as kind:id=rights, read-only mode applied; null without a grant."
     )
     server_version: str = Field(description="This MCP server's version.")
 
