@@ -296,3 +296,35 @@ async def test_same_book_chapter_change_with_item_entries_reads_the_shelves_agai
         "page", page(42, 12), to_book=12, to_chapter={"id": 7, "book_id": 12}
     )
     assert requests == ["/api/shelves/3"]
+
+
+async def test_contents_without_delete_block_the_container() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("page", 42, "r")])
+    contents = [page(41, 12), page(42, 12)]
+    with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 42 inside"):
+        await scope.require_contents_deletable("book", 12, contents)
+    await scope.require_contents_deletable("book", 12, [page(41, 12)])
+
+
+async def test_a_chapter_entry_without_delete_blocks_its_book() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, "rcu")])
+    rows = [{"type": "chapter", "id": 7, "book_id": 12}, page(43, 12, 7)]
+    with pytest.raises(ScopeError, match="Book 12 cannot be deleted: chapter 7 inside"):
+        await scope.require_contents_deletable("book", 12, rows)
+    with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 43 inside"):
+        await scope.require_contents_deletable("book", 12, [page(43, 12, 7)])
+
+
+async def test_a_page_entry_with_delete_in_a_chapter_without_it_passes() -> None:
+    scope = make_scope(
+        [grant("book", 12, "rcud"), grant("chapter", 7, "rcu"), grant("page", 43, "rud")]
+    )
+    await scope.require_contents_deletable("chapter", 7, [page(43, 12, 7)])
+
+
+async def test_unreadable_contents_are_not_judged_and_book_grants_change_nothing() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("page", 42, "")])
+    await scope.require_contents_deletable("book", 12, [page(42, 12)])
+    await make_scope([grant("book", 12, "rcud")]).require_contents_deletable(
+        "book", 12, [page(42, 12)]
+    )

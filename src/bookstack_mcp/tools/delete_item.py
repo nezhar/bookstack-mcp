@@ -176,7 +176,16 @@ async def _page(deps: Deps, page_id: int, fresh: bool) -> DeleteOutcome:
 
 async def _chapter(deps: Deps, chapter_id: int, fresh: bool) -> DeleteOutcome:
     chapter = await deps.scope.chapter(chapter_id, need="d", fresh=fresh)
-    pages = [_listed("page", p) for p in _rows(chapter.get("pages"))]
+    pages_raw = _rows(chapter.get("pages"))
+    await deps.scope.require_contents_deletable(
+        "chapter",
+        chapter_id,
+        [
+            {**p, "type": "page", "book_id": chapter.get("book_id"), "chapter_id": chapter_id}
+            for p in pages_raw
+        ],
+    )
+    pages = [_listed("page", p) for p in pages_raw]
     return DeleteOutcome(
         kind="chapter",
         id=chapter_id,
@@ -194,14 +203,22 @@ async def _book(deps: Deps, book_id: int, fresh: bool) -> DeleteOutcome:
     await deps.scope.require(book_id, need="d", via="book", fresh=fresh)
     book = await deps.client.get_json(BOOKS_READ.path(book_id))
     items: list[ListedItem] = []
+    rows: list[Mapping[str, Any]] = []
     chapters = 0
     for entry in _rows(book.get("contents") if isinstance(book, Mapping) else None):
         if entry.get("type") == "chapter":
             chapters += 1
             items.append(_listed("chapter", entry))
-            items += [_listed("page", page) for page in _rows(entry.get("pages"))]
+            rows.append({**entry, "book_id": book_id})
+            for page in _rows(entry.get("pages")):
+                items.append(_listed("page", page))
+                rows.append(
+                    {**page, "type": "page", "book_id": book_id, "chapter_id": entry.get("id")}
+                )
         elif entry.get("type") == "page":
             items.append(_listed("page", entry))
+            rows.append({"chapter_id": 0, **entry, "book_id": book_id})
+    await deps.scope.require_contents_deletable("book", book_id, rows)
     return DeleteOutcome(
         kind="book",
         id=book_id,

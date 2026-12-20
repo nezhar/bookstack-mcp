@@ -610,6 +610,31 @@ class Scope:
                 name, label = f"Book {book}", f"book:{book}"
             raise self._lacks(name, need, rights, label)
 
+    async def require_contents_deletable(
+        self, kind: Literal["book", "chapter"], item_id: int, contents: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Pass when every chapter and page in `contents` (dicts with `type`, `id`, `book_id`,
+        `chapter_id`) that a page or chapter entry decides for allows `d`. Items without such an
+        entry follow the container's own rights, which the caller checked; items the grant
+        cannot read are not judged: BookStack deletes them too, which the dry run says."""
+        if not self._active or not self.has_item_entries:
+            return
+        for row in contents:
+            row_kind = row.get("type", "page")
+            if row_kind not in ("page", "chapter"):
+                continue
+            entry = self._item_entry(row_kind, row)
+            if entry is None:
+                continue
+            rights = entry[2]
+            if "r" in rights and "d" not in rights:
+                raise ScopeError(
+                    f"{kind.capitalize()} {item_id} cannot be deleted: {row_kind} {row.get('id')} "
+                    f"inside it has a grant entry without d ({entry[0]}:{entry[1]}="
+                    f"{format_rights(rights)}). Nothing was deleted; delete or move the other "
+                    "items one by one, or ask the server's operator for d there."
+                )
+
     async def page(
         self, page_id: int, *, need: Right = "r", fresh: bool = False
     ) -> Mapping[str, Any]:

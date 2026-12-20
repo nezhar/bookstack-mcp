@@ -10,6 +10,7 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import GrantEntry
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools.browse import browse
+from bookstack_mcp.tools.delete_item import delete_item
 from bookstack_mcp.tools.edit_page import edit_page
 from bookstack_mcp.tools.images import list_images
 from bookstack_mcp.tools.read_page import read_page
@@ -19,6 +20,7 @@ from bookstack_mcp.tools.update_page import update_page
 
 from .conftest import FakeBookStack, MakeServer, page
 
+STRUCTURE = "structure"
 EDIT = [{"old_string": "content", "new_string": "text"}]
 
 
@@ -264,3 +266,62 @@ async def test_update_page_into_a_chapter_needs_create_on_the_chapter(
     assert refused.is_error
     assert "Chapter 8 does not allow create" in refused.content[0].text  # type: ignore[union-attr]
     assert not writes(grant_library)
+
+
+async def test_book_delete_dry_run_refused_when_a_page_inside_lacks_delete(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    fake_bookstack.add(
+        "GET",
+        "/api/books/12",
+        {
+            "id": 12,
+            "name": "Manual",
+            "slug": "manual",
+            "contents": [
+                {"type": "page", "id": 41, "name": "Loose"},
+                {"type": "page", "id": 42, "name": "Kept"},
+            ],
+        },
+    )
+    fake_bookstack.add("DELETE", "/api/books/12", None, status=204)
+    scope = Scope([grant("book", 12, "rcud"), grant("page", 42, "r")], bookstack_client)
+    async with Client(make_server(tools=[delete_item], toolsets=STRUCTURE, scope=scope)) as mcp:
+        result = await mcp.call_tool(
+            "delete_item", {"kind": "book", "id": 12}, raise_on_error=False
+        )
+        real = await mcp.call_tool(
+            "delete_item",
+            {"kind": "book", "id": 12, "dry_run": False, "confirm": True},
+            raise_on_error=False,
+        )
+    for outcome in (result, real):
+        assert outcome.is_error
+        assert "page 42 inside" in outcome.content[0].text  # type: ignore[union-attr]
+    assert writes(fake_bookstack) == []
+
+
+async def test_chapter_delete_refused_when_a_page_inside_lacks_delete(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    fake_bookstack.add(
+        "GET",
+        "/api/chapters/7",
+        {
+            "id": 7,
+            "name": "Ch",
+            "slug": "ch",
+            "book_id": 12,
+            "book_slug": "manual",
+            "pages": [{"id": 43, "name": "Kept"}],
+        },
+    )
+    fake_bookstack.add("DELETE", "/api/chapters/7", None, status=204)
+    scope = Scope([grant("book", 12, "rcud"), grant("page", 43, "ru")], bookstack_client)
+    async with Client(make_server(tools=[delete_item], toolsets=STRUCTURE, scope=scope)) as mcp:
+        result = await mcp.call_tool(
+            "delete_item", {"kind": "chapter", "id": 7}, raise_on_error=False
+        )
+    assert result.is_error
+    assert "Chapter 7 cannot be deleted: page 43 inside" in result.content[0].text  # type: ignore[union-attr]
+    assert writes(fake_bookstack) == []
