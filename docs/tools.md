@@ -155,13 +155,14 @@ pages in order. With chapter_id: the chapter's pages. Pass at most one id. Each 
 
 - Toolset: `structure`
 - Kind: write
-- Creates what the scope cannot cover: hidden while `BOOKSTACK_MCP_SCOPE` is set
 
 Create a book.
 
 description is plain text. default_template_id must be a page marked as a template;
 otherwise BookStack leaves the book without one and the result says so. Returns the new
-book's id, name and link.
+book's id, name and link. shelf_id puts the book on that shelf; while the server has a
+grant it is required, and the grant must allow creating on the shelf. If the book is
+created but cannot be put on the shelf, the result says so and the book stays.
 
 | Input | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -171,6 +172,7 @@ book's id, name and link.
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `tags[].value` | string | no | `""` | Tag value, at most 191 characters (not counting whitespace or invisible characters at either end); empty for a name-only tag. |
 | `default_template_id` | integer (≥ 1) or null | no | `null` | A template page that new pages in this book start from. |
+| `shelf_id` | integer (≥ 1) or null | no | `null` | Put the new book on this shelf. Required while the server has a grant. |
 
 ## `create_chapter`
 

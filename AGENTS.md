@@ -112,8 +112,7 @@ async def rename_page(
     instance without them the tool is hidden and listed in one log line, at startup or when
     BookStack reports its version only after startup.
   - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
-    narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
-    outside the scope); it is hidden while a scope is set.
+    narrow to its books (such as `list_tags`); it is hidden while a scope is set.
   - `output=Model` for a tool that returns a FastMCP `ToolResult` to add content blocks
     (such as a file as an embedded resource): `Model` is its structured content, and its
     schema is advertised as the tool's output schema.

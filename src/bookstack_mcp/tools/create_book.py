@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Any
 
+from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from bookstack_mcp.client.endpoints import BOOKS_CREATE
+from bookstack_mcp.client.endpoints import BOOKS_CREATE, SHELVES_READ, SHELVES_UPDATE
+from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
-from bookstack_mcp.scope import ScopeError
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools._base import quote_error
 from bookstack_mcp.tools.create_page import NAME_LIMIT, TagInput, name_limit
 
 DESCRIPTION_MAX = 1900
@@ -21,6 +23,7 @@ class CreatedBook(BaseModel):
     book_id: int
     name: str
     url: str
+    shelf_id: int | None = Field(default=None, description="The shelf the book was put on, if any.")
     notes: list[str] = Field(default_factory=list, description="Things worth telling the user.")
 
 
@@ -41,7 +44,7 @@ def template_note(item: Mapping[str, Any], template_id: int | None, what: str) -
     ]
 
 
-@tool(Toolset.STRUCTURE, write=True, instance_wide=True)
+@tool(Toolset.STRUCTURE, write=True)
 async def create_book(
     name: Annotated[
         str,
@@ -62,20 +65,31 @@ async def create_book(
             ge=1,
         ),
     ] = None,
+    shelf_id: Annotated[
+        int | None,
+        Field(
+            description="Put the new book on this shelf. Required while the server has a grant.",
+            ge=1,
+        ),
+    ] = None,
     deps: Deps = CurrentDeps(),
 ) -> CreatedBook:
     """Create a book.
 
     description is plain text. default_template_id must be a page marked as a template;
     otherwise BookStack leaves the book without one and the result says so. Returns the new
-    book's id, name and link.
+    book's id, name and link. shelf_id puts the book on that shelf; while the server has a
+    grant it is required, and the grant must allow creating on the shelf. If the book is
+    created but cannot be put on the shelf, the result says so and the book stays.
     """
-    if deps.scope.active:  # the tool is hidden then; this guards against wiring mistakes
-        raise ScopeError(
-            "create_book is not available while BOOKSTACK_MCP_SCOPE is set: a new book would be "
-            "outside the scope, so this server could not use it. Nothing was written; ask the "
-            "server's operator to create the book and add it to the scope."
+    if deps.scope.active and shelf_id is None:
+        raise ToolError(
+            "Give shelf_id: this server's grant lets books be created only on a shelf it "
+            "allows c on. Nothing was written."
         )
+    if shelf_id is not None:
+        deps.scope.require_shelf(shelf_id)  # outside the grant the shelf looks missing
+        deps.scope.require_shelf(shelf_id, need="c")
     body: dict[str, Any] = {"name": name}
     if description is not None:
         body["description"] = description
@@ -86,9 +100,36 @@ async def create_book(
 
     book = await deps.client.post_json(BOOKS_CREATE.path(), body)
 
+    notes = template_note(book, default_template_id, "book")
+    placed: int | None = None
+    if shelf_id is not None:
+        try:
+            await _put_on_shelf(deps, shelf_id, book["id"])
+            placed = shelf_id
+        except BookStackError as exc:
+            notes.append(
+                f"Book {book['id']} was created but is not on shelf {shelf_id} "
+                f"({quote_error(exc)}). It was not deleted; put it on the shelf with "
+                "update_item (add_books) or ask the server's operator."
+            )
     return CreatedBook(
         book_id=book["id"],
         name=book["name"],
         url=deps.links.book(str(book.get("slug", ""))),
-        notes=template_note(book, default_template_id, "book"),
+        shelf_id=placed,
+        notes=notes,
     )
+
+
+async def _put_on_shelf(deps: Deps, shelf_id: int, book_id: int) -> None:
+    """Append `book_id` to the shelf's books, then refresh the scope's view of the shelf."""
+    async with deps.shelf_locks(shelf_id):
+        current = await deps.client.get_json(SHELVES_READ.path(shelf_id))
+        ids = [b["id"] for b in current.get("books", [])]
+        await deps.client.put_json(SHELVES_UPDATE.path(shelf_id), {"books": [*ids, book_id]})
+        try:
+            reread = await deps.client.get_json(SHELVES_READ.path(shelf_id))
+        except BookStackError:
+            await deps.scope.refresh_shelf(shelf_id, None)
+            return
+        await deps.scope.refresh_shelf(shelf_id, reread)
