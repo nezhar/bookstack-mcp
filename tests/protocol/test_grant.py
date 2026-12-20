@@ -488,3 +488,26 @@ async def test_delete_item_leaves_the_name_of_a_hidden_book_out(
         assert out["book"] is None
         assert "hidden-book" not in json.dumps(out).lower()
         assert "Hidden book" not in json.dumps(out)
+
+
+async def test_update_page_naming_its_own_book_or_chapter_needs_no_create(
+    make_server: MakeServer, grant_library: FakeBookStack
+) -> None:
+    grant_library.add("GET", "/api/chapters/7", {"id": 7, "book_id": 12, "name": "Ch"})
+    grant_library.add("PUT", "/api/pages/42", page(42, 12, name="New"))
+    grant_library.add("PUT", "/api/pages/43", page(43, 12, chapter_id=7, name="New"))
+    async with Client(make_server(tools=[update_page], grant="book:12=ru")) as mcp:
+        same_book = await mcp.call_tool(
+            "update_page", {"page_id": 42, "book_id": 12, "name": "New"}, raise_on_error=False
+        )
+        same_chapter = await mcp.call_tool(
+            "update_page", {"page_id": 43, "chapter_id": 7, "name": "New"}, raise_on_error=False
+        )
+        moved = await mcp.call_tool(
+            "update_page", {"page_id": 43, "book_id": 12}, raise_on_error=False
+        )
+    assert not same_book.is_error, same_book.content
+    assert not same_chapter.is_error, same_chapter.content
+    assert moved.is_error  # out of chapter 7 to the book's top level: a move, needs c
+    assert "Book 12 does not allow create" in moved.content[0].text  # type: ignore[union-attr]
+    assert [r.url.path for r in writes(grant_library)] == ["/api/pages/42", "/api/pages/43"]

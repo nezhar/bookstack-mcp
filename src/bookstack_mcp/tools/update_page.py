@@ -188,13 +188,13 @@ async def update_page(
         )
     move_to: Move | None = None
     if deps.scope.active:
-        # A move needs write on the target's book here, and on the page's own book, which
-        # both write paths below check after reading the page, together with `require_move_item`.
+        # Both write paths below check the move after reading the page and before writing
+        # (`Move.check`, `Scope.require_move_item`): `u` on the page and `c` at the destination,
+        # nothing when the page stays where it is. A chapter the grant hides looks missing here.
         if book_id is not None:
-            await deps.scope.require(book_id, need="c")
             move_to = Move(book_id)
         if chapter_id is not None:
-            chapter = await deps.scope.chapter(chapter_id, need="c")
+            chapter = await deps.scope.chapter(chapter_id)
             move_to = Move(chapter.get("book_id"), chapter=chapter, via="chapter")
 
     changed = [k for k in ("name",) if k in meta]
