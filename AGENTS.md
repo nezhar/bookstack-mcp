@@ -14,6 +14,7 @@ All code lives under `src/bookstack_mcp/`:
 - `config.py` reads settings from environment variables, and from the file `BOOKSTACK_MCP_ENV_FILE` names, if set (see `.env.example`); never from a `.env` file on its own.
 - `scope.py` enforces the grant (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`):
   which shelves, books, chapters and pages the server may read, create in, update or delete.
+  `ShelfIndex` there caches the books on the grant's shelves (`SHELF_REFRESH_S`, `SHELF_RETRY_S`).
 - `logs.py` writes JSON logs to stderr.
 - `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.

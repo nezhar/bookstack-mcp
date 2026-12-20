@@ -40,7 +40,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -67,6 +67,7 @@ __all__ = [
     "ScanResult",
     "Scope",
     "ScopeError",
+    "ShelfIndex",
     "ShelfStatus",
     "not_found",
 ]
@@ -178,14 +179,174 @@ def _log_unreadable(shelf_id: int, exc: BookStackError) -> None:
     )
 
 
+class ShelfIndex:
+    """The books on each shelf a grant names, read through `client`; one per process, shared by
+    the grants that name shelves.
+
+    Every shelf it reads is read again together once `refresh_s` has passed since the last full
+    read, or `retry_s` after a read failed; a shelf that could not be read covers no books until
+    a later read succeeds (fail closed). `pin` names shelves always read (the env grant's);
+    other shelves are read on their first use and, at a full read, only if asked for since the
+    previous one. One lock orders every read and change of the cache.
+    """
+
+    def __init__(
+        self,
+        client: BookStackClient,
+        *,
+        refresh_s: float = SHELF_REFRESH_S,
+        retry_s: float = SHELF_RETRY_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self._refresh_s = refresh_s
+        self._retry_s = min(retry_s, refresh_s)
+        self._clock = clock
+        self._pinned: dict[int, None] = {}
+        """Shelves every full read reads, in the order they were pinned."""
+        self._asked: set[int] = set()
+        """Shelves asked for since the last full read began."""
+        self._tried: set[int] = set()
+        """Shelves read, or tried, since the last full read."""
+        self._books: dict[int, frozenset[int]] = {}
+        self._next_refresh = -math.inf
+        self._lock = asyncio.Lock()
+
+    def pin(self, shelf_ids: Iterable[int]) -> None:
+        """Read `shelf_ids` at every full read, whether asked for or not."""
+        self._pinned.update(dict.fromkeys(shelf_ids))
+
+    @property
+    def cached(self) -> Mapping[int, frozenset[int]]:
+        """The books of every shelf read so far, without reading anything."""
+        return self._books
+
+    def _due(self) -> bool:
+        return self._clock() >= self._next_refresh
+
+    def _full_read_ids(self) -> list[int]:
+        return [*self._pinned, *sorted(self._asked - self._pinned.keys())]
+
+    async def _read(self, shelf_id: int) -> frozenset[int]:
+        return _shelf_book_ids(shelf_id, await self._client.get_json(SHELVES_READ.path(shelf_id)))
+
+    async def _read_shelves(
+        self, shelf_ids: Sequence[int]
+    ) -> tuple[dict[int, frozenset[int]], list[ShelfStatus]]:
+        statuses: list[ShelfStatus] = []
+        shelf_books: dict[int, frozenset[int]] = {}
+        for shelf_id in shelf_ids:
+            try:
+                ids = await self._read(shelf_id)
+            except BookStackError as exc:
+                _log_unreadable(shelf_id, exc)
+                statuses.append(ShelfStatus(shelf_id, None, str(exc)))
+                continue
+            shelf_books[shelf_id] = ids
+            statuses.append(ShelfStatus(shelf_id, len(ids)))
+            logger.debug(
+                "read a shelf in the grant",
+                extra={"shelf_id": shelf_id, "count": len(ids)},
+            )
+        return shelf_books, statuses
+
+    async def _full_read(self, shelf_ids: Sequence[int], asked: Iterable[int]) -> list[ShelfStatus]:
+        """Read `shelf_ids` (every shelf a full read reads) and replace the cache with them;
+        `asked` are the shelves of the call that started the read. Hold the lock."""
+        before = set(self._asked)
+        shelf_books, statuses = await self._read_shelves(shelf_ids)
+        failed = any(status.books is None for status in statuses)
+        self._books = shelf_books
+        self._tried = set(shelf_ids)
+        # Shelves asked for while the read ran stay asked for.
+        self._asked = set(asked) | (self._asked - before)
+        self._next_refresh = self._clock() + (self._retry_s if failed else self._refresh_s)
+        return statuses
+
+    async def _partial_read(self, shelf_ids: Sequence[int]) -> list[ShelfStatus]:
+        """Read `shelf_ids` into the cache; a failure drops the shelf and brings the next full
+        read forward to `retry_s`. Hold the lock."""
+        shelf_books, statuses = await self._read_shelves(shelf_ids)
+        books = dict(self._books)
+        for shelf_id in shelf_ids:
+            if shelf_id in shelf_books:
+                books[shelf_id] = shelf_books[shelf_id]
+            else:
+                books.pop(shelf_id, None)
+                self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
+        self._books = books
+        self._tried.update(shelf_ids)
+        return statuses
+
+    async def books(self, shelf_ids: frozenset[int]) -> Mapping[int, frozenset[int]]:
+        """The cached books of `shelf_ids` (a shelf that could not be read is left out), after a
+        full read when one is due, or a read of those never tried since the last one."""
+        self._asked.update(shelf_ids)
+        if self._due() or not shelf_ids <= self._tried:
+            async with self._lock:
+                if self._due():
+                    await self._full_read(self._full_read_ids(), shelf_ids)
+                elif new := sorted(shelf_ids - self._tried):
+                    await self._partial_read(new)
+        books = self._books
+        return {shelf: books[shelf] for shelf in shelf_ids if shelf in books}
+
+    async def refresh(self, shelf_ids: Iterable[int]) -> list[ShelfStatus]:
+        """Read `shelf_ids` now, in order, and return how each went. When they cover every shelf
+        a full read would read, this is a full read (the next one `refresh_s` later, or
+        `retry_s` after a failure); otherwise a failure only brings the next full read forward
+        to `retry_s`."""
+        ids = list(dict.fromkeys(shelf_ids))
+        async with self._lock:
+            if set(self._full_read_ids()) <= set(ids):
+                return await self._full_read(ids, ids)
+            self._asked.update(ids)
+            return await self._partial_read(ids)
+
+    async def reread_for_delete(self, shelf_ids: Iterable[int]) -> None:
+        """Read `shelf_ids` again before a real delete: a full read when one is due, else just
+        these, a failure dropping the shelf and bringing the next full read forward."""
+        ids = list(dict.fromkeys(shelf_ids))
+        async with self._lock:
+            if self._due():
+                await self._full_read(self._full_read_ids(), ids)
+                return
+            await self._partial_read(ids)
+
+    async def update(self, shelf_id: int, shelf: object) -> None:
+        """Take the books of `shelf`, shelf `shelf_id` as `GET /api/shelves/{id}` returned it
+        after this server changed it, or `None` when it could not be read: then the shelf
+        covers no books until the next full read, `retry_s` later."""
+        async with self._lock:
+            books = dict(self._books)
+            try:
+                books[shelf_id] = _shelf_book_ids(shelf_id, shelf)
+            except BookStackError as exc:
+                _log_unreadable(shelf_id, exc)
+                books.pop(shelf_id, None)
+                self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
+            self._books = books
+            self._tried.add(shelf_id)
+
+    async def forget(self, shelf_id: int) -> None:
+        """Drop the books of shelf `shelf_id` after this server deleted it: it covers no books
+        until the next full read."""
+        async with self._lock:
+            books = dict(self._books)
+            books.pop(shelf_id, None)
+            self._books = books
+            self._tried.add(shelf_id)
+
+
 class Scope:
     """The shelves, books, chapters and pages this server may reach: the most specific entry decides
     (page, its chapter, its book, the union of its shelves). Build it with `Scope.from_settings`.
 
     `refresh_s`, `retry_s` and `clock` decide when shelves are read again; tests pass a fake
-    clock to force a refresh. `variable` names the setting the entries come from, so that a
-    refusal suggests an entry in its form (`book:5=write` for `BOOKSTACK_MCP_SCOPE`,
-    `book:5=ru` for `BOOKSTACK_MCP_GRANT`).
+    clock to force a refresh. `shelves` shares a process-wide `ShelfIndex` (which then ignores
+    those three); without it the scope builds its own and pins its shelf entries on it.
+    `variable` names the setting the entries come from, so that a refusal suggests an entry in
+    its form (`book:5=write` for `BOOKSTACK_MCP_SCOPE`, `book:5=ru` for `BOOKSTACK_MCP_GRANT`).
     """
 
     def __init__(
@@ -199,6 +360,7 @@ class Scope:
         retry_s: float = SHELF_RETRY_S,
         clock: Callable[[], float] = time.monotonic,
         variable: GrantVariable = "BOOKSTACK_MCP_GRANT",
+        shelves: ShelfIndex | None = None,
     ) -> None:
         self._active = entries is not None
         self._variable: GrantVariable = variable
@@ -217,12 +379,10 @@ class Scope:
         }
         self._pages: dict[int, Rights] = {e.id: e.rights for e in self._entries if e.kind == "page"}
         self._client = client
-        self._refresh_s = refresh_s
-        self._retry_s = min(retry_s, refresh_s)
-        self._clock = clock
-        self._shelf_books: dict[int, frozenset[int]] = {}
-        self._next_refresh = -math.inf
-        self._lock = asyncio.Lock()
+        if shelves is None:
+            shelves = ShelfIndex(client, refresh_s=refresh_s, retry_s=retry_s, clock=clock)
+            shelves.pin(self._shelves)
+        self._index = shelves
 
     @classmethod
     def from_settings(cls, settings: Settings, client: BookStackClient, **kwargs: Any) -> Scope:
@@ -290,31 +450,7 @@ class Scope:
 
     async def refresh(self) -> list[ShelfStatus]:
         """Read every shelf entry now and return how each went."""
-        async with self._lock:
-            return await self._refresh()
-
-    async def _refresh(self) -> list[ShelfStatus]:
-        statuses: list[ShelfStatus] = []
-        shelf_books: dict[int, frozenset[int]] = {}
-        for shelf_id in self._shelves:
-            try:
-                ids = _shelf_book_ids(
-                    shelf_id, await self._client.get_json(SHELVES_READ.path(shelf_id))
-                )
-            except BookStackError as exc:
-                _log_unreadable(shelf_id, exc)
-                statuses.append(ShelfStatus(shelf_id, None, str(exc)))
-                continue
-            shelf_books[shelf_id] = ids
-            statuses.append(ShelfStatus(shelf_id, len(ids)))
-            logger.debug(
-                "read a shelf in the grant",
-                extra={"shelf_id": shelf_id, "count": len(ids)},
-            )
-        failed = any(status.books is None for status in statuses)
-        self._shelf_books = shelf_books
-        self._next_refresh = self._clock() + (self._retry_s if failed else self._refresh_s)
-        return statuses
+        return await self._index.refresh(self._shelves)
 
     async def refresh_shelf(self, shelf_id: int, shelf: object) -> None:
         """Refresh the cached books of shelf entry `shelf_id` after this server changed the shelf.
@@ -325,15 +461,7 @@ class Scope:
         """
         if shelf_id not in self._shelves:
             return
-        async with self._lock:
-            books = dict(self._shelf_books)
-            try:
-                books[shelf_id] = _shelf_book_ids(shelf_id, shelf)
-            except BookStackError as exc:
-                _log_unreadable(shelf_id, exc)
-                books.pop(shelf_id, None)
-                self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
-            self._shelf_books = books
+        await self._index.update(shelf_id, shelf)
 
     async def shelf_deleted(self, shelf_id: int) -> None:
         """Forget the books of shelf entry `shelf_id` after this server deleted the shelf: it
@@ -342,41 +470,24 @@ class Scope:
         that is not a grant entry is ignored."""
         if shelf_id not in self._shelves:
             return
-        async with self._lock:
-            books = dict(self._shelf_books)
-            books.pop(shelf_id, None)
-            self._shelf_books = books
+        await self._index.forget(shelf_id)
 
     async def _reread_delete_shelves(self, book: int) -> None:
         """Read again the shelf entries with `d` whose cached list holds book `book`, before a
         real delete: those lists alone can make the book deletable, and they may be minutes
         old. A shelf that cannot be read covers no books, as in `refresh`; when the lists are
         due anyway, all shelves are read."""
-        async with self._lock:
-            if self._clock() >= self._next_refresh:
-                await self._refresh()
-                return
-            books = dict(self._shelf_books)
-            for shelf_id, held in self._shelf_books.items():
-                if "d" not in self._shelves[shelf_id] or book not in held:
-                    continue
-                try:
-                    books[shelf_id] = _shelf_book_ids(
-                        shelf_id, await self._client.get_json(SHELVES_READ.path(shelf_id))
-                    )
-                except BookStackError as exc:
-                    _log_unreadable(shelf_id, exc)
-                    books.pop(shelf_id)
-                    self._next_refresh = min(self._next_refresh, self._clock() + self._retry_s)
-            self._shelf_books = books
+        await self._index.reread_for_delete(
+            shelf_id
+            for shelf_id, held in self._index.cached.items()
+            if shelf_id in self._shelves and "d" in self._shelves[shelf_id] and book in held
+        )
 
     async def _current_shelf_books(self) -> Mapping[int, frozenset[int]]:
         """The books on each shelf entry, read again first when the lists are too old."""
-        if self._shelves and self._clock() >= self._next_refresh:
-            async with self._lock:
-                if self._clock() >= self._next_refresh:
-                    await self._refresh()
-        return self._shelf_books
+        if not self._shelves:
+            return {}
+        return await self._index.books(frozenset(self._shelves))
 
     # -- checks ------------------------------------------------------------------------
 
