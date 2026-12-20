@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from bookstack_mcp.accounts.passwords import (
+    MAX_PASSWORD,
     PasswordProblem,
     check_password_policy,
     check_username,
@@ -43,7 +44,12 @@ def _read_password() -> str:
         if getpass.getpass("Again: ") != first:
             raise PasswordProblem("the two passwords differ")
         return first
-    return sys.stdin.readline().rstrip("\n")
+    raw = sys.stdin.readline(MAX_PASSWORD + 2)
+    if not raw:
+        raise PasswordProblem("no password on stdin")
+    if len(raw) == MAX_PASSWORD + 2 and not raw.endswith("\n"):
+        raise PasswordProblem(f"the password must have at most {MAX_PASSWORD} characters")
+    return raw.removesuffix("\n").removesuffix("\r")
 
 
 async def run_admin(args: argparse.Namespace, settings: Settings) -> int:
@@ -79,13 +85,13 @@ async def _create(store: Store, username: str, role: str) -> int:
     password = _read_password()
     check_password_policy(password, username=name)
     hashed = await hash_password(password)
-    user = await store.create_user(
+    await store.create_user(
         name,
         hashed,
         role="admin" if role == "admin" else "user",
         must_change_password=False,
+        audited_by=(None, role),
     )
-    await store.audit(None, "user_created", f"user:{user.id}", role)
     return 0
 
 
@@ -96,7 +102,5 @@ async def _reset(store: Store, username: str) -> int:
         return 1
     password = _read_password()
     check_password_policy(password, username=user.username)
-    await store.set_password(user.id, await hash_password(password), must_change_password=False)
-    await store.end_sessions(user.id)
-    await store.audit(None, "password_reset", f"user:{user.id}")
+    await store.reset_password(user.id, await hash_password(password), by=None)
     return 0

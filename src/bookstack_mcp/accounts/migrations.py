@@ -62,13 +62,13 @@ MIGRATIONS: tuple[str, ...] = (
 
 
 def _statements(script: str) -> list[str]:
-    """Split a script into complete statements the way SQLite reads them, so a `;` inside a
-    literal or a comment does not end one."""
+    """Split a script into complete statements the way SQLite reads them: a `;` inside a
+    literal, a comment or a trigger body does not end one, and several may share a line."""
     statements: list[str] = []
     buffer = ""
-    for line in script.splitlines(keepends=True):
-        buffer += line
-        if sqlite3.complete_statement(buffer):
+    for char in script:
+        buffer += char
+        if char == ";" and sqlite3.complete_statement(buffer):
             statements.append(buffer.strip())
             buffer = ""
     if buffer.strip():

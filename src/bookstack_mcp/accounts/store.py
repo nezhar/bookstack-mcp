@@ -18,7 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Self
 
-from bookstack_mcp.accounts.migrations import migrate
+from bookstack_mcp.accounts.migrations import MIGRATIONS, migrate
 from bookstack_mcp.config import GrantEntry, parse_grant
 
 __all__ = [
@@ -27,11 +27,13 @@ __all__ = [
     "ActiveGrant",
     "AuditRow",
     "Grant",
+    "Inspection",
     "Role",
     "Session",
     "Store",
     "StoreError",
     "User",
+    "inspect_store",
 ]
 
 Role = Literal["admin", "user"]
@@ -227,6 +229,55 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+@dataclass(frozen=True)
+class Inspection:
+    """What `inspect_store` found, without creating or migrating anything."""
+
+    state: Literal["missing", "current", "old"]
+    version: int
+    target: int
+    users: int = 0
+    admins: int = 0
+
+
+def inspect_store(path: Path) -> Inspection:
+    """Look at the store file read-only, for `check`: it is not created, migrated or written.
+    Raises `StoreError` for an unusable file or one newer than this code."""
+    try:
+        if not path.parent.is_dir():
+            raise StoreError("the store's directory does not exist; create it before starting")
+        target = len(MIGRATIONS)
+        if not os.path.lexists(path):
+            return Inspection("missing", 0, target)
+        _check_file(path, "store file")
+        for suffix in ("-wal", "-shm"):
+            side = path.with_name(path.name + suffix)
+            if os.path.lexists(side):
+                _check_file(side, f"store's {suffix} file")
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    except OSError:
+        raise StoreError(
+            "the store file cannot be opened; check the path and its permissions"
+        ) from None
+    except sqlite3.Error:
+        raise StoreError("the store file cannot be opened as a database") from None
+    try:
+        version: int = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > target:
+            raise StoreError(f"the store is schema {version}, newer than this server knows")
+        if version < target:
+            return Inspection("old", version, target)
+        users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        admins = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+        ).fetchone()[0]
+        return Inspection("current", version, target, users, admins)
+    except sqlite3.Error:
+        raise StoreError("the store file is not a usable database (is it a SQLite file?)") from None
+    finally:
+        conn.close()
+
+
 class Store:
     """Accounts, allowances, grants, sessions and the audit log."""
 
@@ -274,7 +325,7 @@ class Store:
         )
 
     @contextmanager
-    def _tx(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    def _tx(self, conn: sqlite3.Connection, operation: str) -> Iterator[sqlite3.Connection]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -282,7 +333,9 @@ class Store:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             if isinstance(error, sqlite3.IntegrityError) and "FOREIGN KEY" in str(error):
-                raise StoreError("no such user") from None
+                raise StoreError(
+                    f"{operation} was refused: it refers to a missing record"
+                ) from None
             raise
         try:
             conn.execute("COMMIT")
@@ -291,22 +344,65 @@ class Store:
                 conn.execute("ROLLBACK")
             raise
 
+    @staticmethod
+    def _require_user(conn: sqlite3.Connection, user_id: int | None) -> None:
+        if user_id is None:
+            return
+        if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+            raise StoreError("no such user")
+
+    @staticmethod
+    def _audit_in(
+        conn: sqlite3.Connection,
+        now: int,
+        actor_id: int | None,
+        action: str,
+        target: str = "",
+        detail: str = "",
+    ) -> None:
+        if action not in AUDIT_ACTIONS:
+            raise ValueError(f"unknown audit action {action!r}")
+        conn.execute(
+            "INSERT INTO audit (at, actor_id, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+            (now, actor_id, action, target, detail),
+        )
+
     # users
 
     async def create_user(
-        self, username: str, password_hash: str, *, role: Role, must_change_password: bool
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        role: Role,
+        must_change_password: bool,
+        audited_by: tuple[int | None, str] | None = None,
     ) -> User:
+        """Create a user. With `audited_by=(actor, detail)` the `user_created` audit row is
+        written in the same transaction."""
+
         def work(conn: sqlite3.Connection) -> User:
             now = self.now()
             try:
-                with self._tx(conn):
+                with self._tx(conn, "create user"):
                     cursor = conn.execute(
                         "INSERT INTO users (username, password_hash, role, must_change_password,"
                         " created_at) VALUES (?, ?, ?, ?, ?)",
                         (username, password_hash, role, int(must_change_password), now),
                     )
                     row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,))
-                    return _user(row.fetchone())
+                    created = _user(row.fetchone())
+                    if audited_by is not None:
+                        self._require_user(conn, audited_by[0])
+                        self._audit_in(
+                            conn,
+                            now,
+                            audited_by[0],
+                            "user_created",
+                            f"user:{created.id}",
+                            audited_by[1],
+                        )
+                    return created
             except sqlite3.IntegrityError as error:
                 if "users.username" in str(error):
                     raise StoreError("that user name is taken") from None
@@ -344,7 +440,7 @@ class Store:
         self, user_id: int, password_hash: str, *, must_change_password: bool
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn):
+            with self._tx(conn, "set password"):
                 conn.execute(
                     "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
                     (password_hash, int(must_change_password), user_id),
@@ -352,9 +448,26 @@ class Store:
 
         await self._run(work)
 
+    async def reset_password(self, user_id: int, password_hash: str, *, by: int | None) -> None:
+        """Set a new password, end the user's sessions and audit it, in one transaction."""
+
+        def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
+            with self._tx(conn, "reset password"):
+                self._require_user(conn, user_id)
+                self._require_user(conn, by)
+                conn.execute(
+                    "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+                    (password_hash, user_id),
+                )
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                self._audit_in(conn, now, by, "password_reset", f"user:{user_id}")
+
+        await self._run(work)
+
     async def set_role(self, user_id: int, role: Role) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn):
+            with self._tx(conn, "set role"):
                 conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
 
         await self._run(work)
@@ -364,7 +477,8 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "disable user"):
+                self._require_user(conn, by)
                 conn.execute("UPDATE users SET disabled = 1 WHERE id = ?", (user_id,))
                 revoked = conn.execute(
                     "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
@@ -378,7 +492,7 @@ class Store:
 
     async def enable_user(self, user_id: int) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn):
+            with self._tx(conn, "enable user"):
                 conn.execute("UPDATE users SET disabled = 0 WHERE id = ?", (user_id,))
 
         await self._run(work)
@@ -395,7 +509,9 @@ class Store:
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "set allowance"):
+                self._require_user(conn, user_id)
+                self._require_user(conn, by)
                 conn.execute(
                     "INSERT INTO allowances (user_id, entries, labels, updated_at, updated_by)"
                     " VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
@@ -424,7 +540,8 @@ class Store:
     async def create_grant(self, owner_id: int, name: str) -> Grant:
         def work(conn: sqlite3.Connection) -> Grant:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "create grant"):
+                self._require_user(conn, owner_id)
                 cursor = conn.execute(
                     "INSERT INTO grants (owner_id, name, created_at, updated_at)"
                     " VALUES (?, ?, ?, ?)",
@@ -470,7 +587,7 @@ class Store:
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "set grant entries"):
                 self._require_open(conn, grant_id)
                 conn.execute(
                     "UPDATE grants SET entries = ?, labels = ?, updated_at = ? WHERE id = ?",
@@ -484,7 +601,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "issue token"):
                 self._require_open(conn, grant_id)
                 conn.execute(
                     "UPDATE grants SET token_hash = ?, expires_at = ?, updated_at = ?,"
@@ -505,7 +622,8 @@ class Store:
     async def revoke_grant(self, grant_id: int, *, by: int | None) -> bool:
         def work(conn: sqlite3.Connection) -> bool:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "revoke grant"):
+                self._require_user(conn, by)
                 return (
                     conn.execute(
                         "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
@@ -549,7 +667,8 @@ class Store:
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "create session"):
+                self._require_user(conn, user_id)
                 conn.execute(
                     "INSERT INTO sessions (id_hash, user_id, csrf, created_at, expires_at)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -575,14 +694,14 @@ class Store:
 
     async def end_session(self, id_hash: bytes) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn):
+            with self._tx(conn, "end session"):
                 conn.execute("DELETE FROM sessions WHERE id_hash = ?", (id_hash,))
 
         await self._run(work)
 
     async def end_sessions(self, user_id: int, *, keep: bytes | None = None) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn):
+            with self._tx(conn, "end sessions"):
                 conn.execute(
                     "DELETE FROM sessions WHERE user_id = ? AND (? IS NULL OR id_hash != ?)",
                     (user_id, keep, keep),
@@ -600,7 +719,8 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "audit"):
+                self._require_user(conn, actor_id)
                 conn.execute(
                     "INSERT INTO audit (at, actor_id, action, target, detail)"
                     " VALUES (?, ?, ?, ?, ?)",
@@ -624,7 +744,7 @@ class Store:
     async def prune(self) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn):
+            with self._tx(conn, "prune"):
                 conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
                 conn.execute("DELETE FROM audit WHERE at < ?", (now - AUDIT_KEEP_S,))
 

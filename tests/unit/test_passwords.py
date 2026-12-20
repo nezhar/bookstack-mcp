@@ -55,3 +55,18 @@ def test_initial_passwords_are_random_and_long() -> None:
     first, second = generate_initial_password(), generate_initial_password()
     assert first != second and len(first) == 20
     check_password_policy(first, username="bob")
+
+
+async def test_passwords_are_nfkc_normalised() -> None:
+    hashed = await hash_password(
+        "\uff46\uff55\uff4c\uff4c\uff57\uff49\uff44\uff54\uff48-pass"
+    )  # full-width letters
+    assert await verify_password(hashed, "fullwidth-pass")
+
+
+def test_dummy_hash_is_computed_lazily() -> None:
+    from bookstack_mcp.accounts import passwords
+
+    passwords._dummy.cache_clear()
+    assert passwords._dummy.cache_info().currsize == 0
+    assert passwords._dummy().startswith("$argon2id$")

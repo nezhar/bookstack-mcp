@@ -24,7 +24,7 @@ from typing import NoReturn
 
 from bookstack_mcp import __version__
 from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
-from bookstack_mcp.accounts.store import Store, StoreError
+from bookstack_mcp.accounts.store import StoreError, inspect_store
 from bookstack_mcp.client import (
     BookStackClient,
     BookStackError,
@@ -384,22 +384,29 @@ async def serve(settings: Settings) -> None:
 
 
 async def _check_store(settings: Settings, out: Callable[[str], None]) -> bool:
-    """Report the accounts store; returns whether it failed."""
+    """Report the accounts store without creating, migrating or writing it; returns whether
+    it failed."""
     if settings.db_path is None:
         return False
     try:
-        store = await Store.open(settings.db_path)
+        found = await asyncio.to_thread(inspect_store, settings.db_path)
     except StoreError as exc:
         out(f"Check failed: accounts store: {exc}")
         return True
-    try:
-        users = await store.users()
-        admins = await store.enabled_admins()
-        version = store.schema_version
-    finally:
-        await store.close()
-    ending = f"{admins} enabled admin(s)" if admins else "no admin: run bookstack-mcp admin create"
-    out(f"Accounts store: {settings.db_path} (schema {version}, {len(users)} users, {ending})")
+    prefix = f"Accounts store: {settings.db_path}"
+    if found.state == "missing":
+        out(f"{prefix} (store file not created yet; created at startup)")
+    elif found.state == "old":
+        out(
+            f"{prefix} (schema {found.version}; this version migrates to {found.target} at startup)"
+        )
+    else:
+        ending = (
+            f"{found.admins} enabled admin(s)"
+            if found.admins
+            else "no admin: run bookstack-mcp admin create"
+        )
+        out(f"{prefix} (schema {found.version}, {found.users} users, {ending})")
     if settings.transport == "stdio":
         out("Warning: BOOKSTACK_MCP_DB_PATH has no effect over stdio")
     return False

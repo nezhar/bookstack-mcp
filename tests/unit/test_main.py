@@ -981,10 +981,69 @@ def test_check_reports_the_accounts_store(
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
-    assert (
-        f"Accounts store: {db} (schema 1, 0 users, no admin: run bookstack-mcp admin create)" in err
-    )
+    assert f"Accounts store: {db} (store file not created yet; created at startup)" in err
+    assert not db.exists()
     assert "no effect over stdio" not in err
+
+
+def test_check_reports_an_existing_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from bookstack_mcp.accounts.store import Store
+
+    db = tmp_path / "store.sqlite3"
+
+    async def create() -> None:
+        await (await Store.open(db)).close()
+
+    asyncio.run(create())
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert (
+        f"Accounts store: {db} (schema 1, 0 users, no admin: run bookstack-mcp admin create)"
+        in capsys.readouterr().err
+    )
+
+
+def test_check_leaves_an_old_schema_alone(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    db = tmp_path / "store.sqlite3"
+    db.touch(mode=0o600)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert "schema 0; this version migrates to 1 at startup" in capsys.readouterr().err
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
+
+
+def test_check_fails_for_a_newer_schema(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    db = tmp_path / "store.sqlite3"
+    db.touch(mode=0o600)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA user_version = 99")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 1
+    assert "newer" in capsys.readouterr().err
 
 
 def test_check_warns_that_the_store_has_no_effect_over_stdio(

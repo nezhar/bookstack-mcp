@@ -252,7 +252,7 @@ async def test_failed_commit_is_rolled_back(store: Store) -> None:
     def work(conn: sqlite3.Connection) -> bool:
         conn.execute("PRAGMA foreign_keys=ON")
         try:
-            with store._tx(conn):
+            with store._tx(conn, "test"):
                 conn.execute("PRAGMA defer_foreign_keys=ON")
                 conn.execute(
                     "INSERT INTO allowances (user_id, entries, updated_at) VALUES (99, '', 0)"
@@ -363,3 +363,62 @@ async def test_session_of_a_disabled_user_is_gone(store: Store, clock: Clock) ->
     await store.create_session(b"\x01" * 32, bob.id, "c", clock.now + 10)
     await store.disable_user(bob.id, by=None)
     assert await store.session(b"\x01" * 32) is None
+
+
+def test_statements_on_one_line_and_triggers() -> None:
+    from bookstack_mcp.accounts.migrations import _statements
+
+    assert _statements("CREATE TABLE a(x); CREATE TABLE b(y);") == [
+        "CREATE TABLE a(x);",
+        "CREATE TABLE b(y);",
+    ]
+    trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END;"
+    assert _statements(trigger + " CREATE TABLE c(z);") == [trigger, "CREATE TABLE c(z);"]
+
+
+async def test_foreign_key_failures_name_the_operation(store: Store) -> None:
+    def work(conn: sqlite3.Connection) -> None:
+        with store._tx(conn, "some operation"):
+            conn.execute("INSERT INTO allowances (user_id, entries, updated_at) VALUES (99, '', 0)")
+
+    with pytest.raises(StoreError, match="some operation was refused") as info:
+        await store._run(work)
+    assert "no such user" not in str(info.value)
+
+
+async def test_unknown_actor_is_no_such_user(store: Store) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    with pytest.raises(StoreError, match="no such user"):
+        await store.set_allowance(bob.id, (), {}, by=99)
+    with pytest.raises(StoreError, match="no such user"):
+        await store.audit(99, "login")
+
+
+async def test_create_user_audits_in_the_same_transaction(store: Store) -> None:
+    user = await store.create_user(
+        "bob", "h", role="user", must_change_password=False, audited_by=(None, "user")
+    )
+    rows = await store.audit_rows(offset=0, count=5)
+    assert [(r.action, r.target, r.detail) for r in rows] == [
+        ("user_created", f"user:{user.id}", "user")
+    ]
+    with pytest.raises(StoreError, match="taken"):
+        await store.create_user(
+            "bob", "h", role="user", must_change_password=False, audited_by=(None, "user")
+        )
+    assert len(await store.audit_rows(offset=0, count=5)) == 1
+
+
+async def test_reset_password_is_one_transaction(store: Store, clock: Clock) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=True)
+    await store.create_session(b"\x01" * 32, bob.id, "c", clock.now + 10)
+    await store.reset_password(bob.id, "new-hash", by=None)
+    changed = await store.user(bob.id)
+    assert changed is not None and changed.password_hash == "new-hash"  # noqa: S105
+    assert not changed.must_change_password
+    assert await store.session(b"\x01" * 32) is None
+    rows = await store.audit_rows(offset=0, count=5)
+    assert [(r.action, r.target) for r in rows] == [("password_reset", f"user:{bob.id}")]
+    with pytest.raises(StoreError, match="no such user"):
+        await store.reset_password(99, "x", by=None)
+    assert len(await store.audit_rows(offset=0, count=5)) == 1

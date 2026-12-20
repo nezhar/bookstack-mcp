@@ -5,8 +5,10 @@ Never log or put into an error a password or its hash."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import secrets
+import unicodedata
 
 import argon2
 import argon2.exceptions
@@ -20,15 +22,26 @@ __all__ = [
     "generate_initial_password",
     "hash_password",
     "needs_rehash",
+    "normalize_password",
     "verify_password",
 ]
 
 _HASHER = argon2.PasswordHasher()  # argon2id, RFC 9106 low-memory profile (t=3, m=64 MiB, p=4)
-_DUMMY = _HASHER.hash("dummy password for unknown users")
 USERNAME = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
 MIN_PASSWORD, MAX_PASSWORD = 12, 256
 _ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 """Letters and digits without look-alikes (0 O o, 1 l I)."""
+
+
+@functools.cache
+def _dummy() -> str:
+    """The hash an unknown user name is verified against, computed on first use."""
+    return _HASHER.hash("dummy password for unknown users")
+
+
+def normalize_password(password: str) -> str:
+    """NFKC, so the same characters typed in another form hash alike."""
+    return unicodedata.normalize("NFKC", password)
 
 
 class PasswordProblem(ValueError):
@@ -47,6 +60,7 @@ def check_username(name: str) -> str:
 
 
 def check_password_policy(password: str, *, username: str) -> None:
+    password = normalize_password(password)
     if len(password) < MIN_PASSWORD:
         raise PasswordProblem(f"the password must have at least {MIN_PASSWORD} characters")
     if len(password) > MAX_PASSWORD:
@@ -56,15 +70,15 @@ def check_password_policy(password: str, *, username: str) -> None:
 
 
 async def hash_password(password: str) -> str:
-    return await asyncio.to_thread(_HASHER.hash, password)
+    return await asyncio.to_thread(_HASHER.hash, normalize_password(password))
 
 
 async def verify_password(hashed: str | None, password: str) -> bool:
     """Whether `password` matches `hashed`. `None` (no such user) is checked against a dummy
     hash, so the time taken does not tell which user names exist."""
-    target = _DUMMY if hashed is None else hashed
+    target = await asyncio.to_thread(_dummy) if hashed is None else hashed
     try:
-        matched = await asyncio.to_thread(_HASHER.verify, target, password)
+        matched = await asyncio.to_thread(_HASHER.verify, target, normalize_password(password))
     except (argon2.exceptions.VerificationError, argon2.exceptions.InvalidHashError):
         return False
     return matched and hashed is not None
