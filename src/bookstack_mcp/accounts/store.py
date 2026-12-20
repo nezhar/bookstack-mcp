@@ -635,6 +635,20 @@ class Store:
 
         return await self._run(work)
 
+    async def touch_grant(self, grant_id: int) -> None:
+        """Set the grant's `last_used_at` to now, unless it is revoked. Not audited, and
+        `updated_at` stays: a use is no change."""
+
+        def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
+            with self._tx(conn, "touch grant"):
+                conn.execute(
+                    "UPDATE grants SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL",
+                    (now, grant_id),
+                )
+
+        await self._run(work)
+
     async def active_grant(self, token_hash: bytes) -> ActiveGrant | None:
         def work(conn: sqlite3.Connection) -> ActiveGrant | None:
             now = self.now()

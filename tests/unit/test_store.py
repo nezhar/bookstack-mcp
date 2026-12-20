@@ -422,3 +422,21 @@ async def test_reset_password_is_one_transaction(store: Store, clock: Clock) -> 
     with pytest.raises(StoreError, match="no such user"):
         await store.reset_password(99, "x", by=None)
     assert len(await store.audit_rows(offset=0, count=5)) == 1
+
+
+async def test_touch_grant_sets_last_used_only(store: Store, clock: Clock) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(bob.id, "laptop")
+    await store.issue_token(grant.id, b"\x08" * 32, expires_at=clock.now + 60)
+    before = await store.grant(grant.id)
+    clock.now += 5
+    await store.touch_grant(grant.id)
+    after = await store.grant(grant.id)
+    assert before is not None and after is not None
+    assert after.last_used_at == clock.now
+    assert after.updated_at == before.updated_at
+    await store.revoke_grant(grant.id, by=None)
+    clock.now += 5
+    await store.touch_grant(grant.id)  # a revoked grant keeps its last use
+    revoked = await store.grant(grant.id)
+    assert revoked is not None and revoked.last_used_at == after.last_used_at

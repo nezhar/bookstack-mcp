@@ -17,6 +17,8 @@ from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.store import Store
+from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
 from bookstack_mcp.http_transport import HEALTH_TTL_S, Health
@@ -921,6 +923,109 @@ async def test_serve_over_http_with_oauth_and_health(
     assert start.public_url == "https://mcp.example.com/mcp"  # type: ignore[attr-defined]
     assert start.issuer == HTTP_ENV["BOOKSTACK_MCP_OAUTH_ISSUER"]  # type: ignore[attr-defined]
     assert start.listen == "127.0.0.1:8123"  # type: ignore[attr-defined]
+
+
+async def test_serve_over_http_opens_the_store_for_grant_tokens(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    db_path = tmp_path / "store.sqlite3"
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db_path))
+    runs: list[FastMCP] = []
+    closed: list[Store] = []
+    close = Store.close
+
+    async def record_close(self: Store) -> None:
+        closed.append(self)
+        await close(self)
+
+    async def record_http(self: FastMCP, **_kwargs: Any) -> None:
+        assert closed == []  # open while the server runs
+        runs.append(self)
+
+    monkeypatch.setattr(FastMCP, "run_http_async", record_http)
+    monkeypatch.setattr(Store, "close", record_close)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+
+    await cli.serve(Settings.load())
+
+    [mcp] = runs
+    assert isinstance(mcp.auth, KeycloakAuthProvider)
+    assert isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+    assert db_path.exists()
+    assert len(closed) == 1
+    [opened] = [r for r in caplog.records if r.getMessage() == "accounts store opened"]
+    assert opened.count == 0  # type: ignore[attr-defined]
+    [warning] = [r for r in caplog.records if "no admin account yet" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+
+
+async def test_serve_over_http_without_a_store_takes_no_grant_tokens(
+    env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    runs: list[FastMCP] = []
+
+    async def record_http(self: FastMCP, **_kwargs: Any) -> None:
+        runs.append(self)
+
+    monkeypatch.setattr(FastMCP, "run_http_async", record_http)
+    use_handler(monkeypatch, scoped_handler())
+
+    await cli.serve(Settings.load())
+
+    [mcp] = runs
+    assert isinstance(mcp.auth, KeycloakAuthProvider)
+    assert not isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+
+
+def test_a_store_that_cannot_be_opened_stops_startup(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    db_path = tmp_path / "store.sqlite3"
+    db_path.touch(mode=0o600)
+    os.chmod(db_path, 0o644)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db_path))
+
+    async def no_http(self: FastMCP, **_kwargs: Any) -> None:
+        raise AssertionError("the server must not start")
+
+    monkeypatch.setattr(FastMCP, "run_http_async", no_http)
+    use_handler(monkeypatch, scoped_handler())
+
+    assert run_main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "0600" in captured.err
+
+
+async def test_serve_over_stdio_ignores_the_store(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+    db_path = tmp_path / "store.sqlite3"
+
+    await cli.serve(settings().model_copy(update={"db_path": db_path}))
+
+    assert not db_path.exists()
+    [warning] = [r for r in caplog.records if "BOOKSTACK_MCP_DB_PATH" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
 
 
 def test_health_check_is_not_held_up_by_a_low_rate_limit(

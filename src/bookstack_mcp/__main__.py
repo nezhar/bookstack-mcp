@@ -24,7 +24,7 @@ from typing import NoReturn
 
 from bookstack_mcp import __version__
 from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
-from bookstack_mcp.accounts.store import StoreError, inspect_store
+from bookstack_mcp.accounts.store import Store, StoreError, inspect_store
 from bookstack_mcp.client import (
     BookStackClient,
     BookStackError,
@@ -112,7 +112,11 @@ def main(argv: list[str] | None = None) -> NoReturn:
     setup_logging(settings.log_level)
     for notice in settings.notices:
         logger.info(notice)
-    asyncio.run(serve(settings))
+    try:
+        asyncio.run(serve(settings))
+    except StoreError as exc:
+        logger.error(f"the accounts store could not be opened: {exc}")
+        sys.exit(2)
     sys.exit(0)
 
 
@@ -339,6 +343,29 @@ async def startup_scope(
 
 
 async def serve(settings: Settings) -> None:
+    """Run the server until stopped. Over HTTP with `BOOKSTACK_MCP_DB_PATH`, the accounts store
+    is opened first (a `StoreError` stops startup) and closed on the way out; grant tokens are
+    checked against it."""
+    if settings.transport != "http" or settings.db_path is None:
+        if settings.db_path is not None:
+            logger.warning(
+                "BOOKSTACK_MCP_DB_PATH has no effect over stdio: accounts, grant tokens and "
+                "the web UI need BOOKSTACK_MCP_TRANSPORT=http"
+            )
+        await _serve(settings, None)
+        return
+    store = await Store.open(settings.db_path)
+    try:
+        await store.prune()
+        logger.info("accounts store opened", extra={"count": len(await store.users())})
+        if await store.enabled_admins() == 0:
+            logger.warning("no admin account yet: run bookstack-mcp admin create")
+        await _serve(settings, store)
+    finally:
+        await store.close()
+
+
+async def _serve(settings: Settings, store: Store | None) -> None:
     deadline = startup_deadline()  # one limit for all of startup's reads of BookStack
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
     probe = _Probe()
@@ -350,7 +377,7 @@ async def serve(settings: Settings) -> None:
         if system.version_assumed and not probe.settled:
             late = functools.partial(late_system, settings, client, startup=probe)
         http = settings.transport == "http"
-        auth = build_auth(settings) if http else None
+        auth = build_auth(settings, store=store) if http else None
         mcp = build_server(settings, client, system, scope=scope, late_system=late, auth=auth)
         extra: dict[str, object] = {
             "version": system.version,

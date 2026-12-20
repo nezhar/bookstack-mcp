@@ -20,18 +20,22 @@ import io
 import json
 import logging
 import re
+import time
 import urllib.parse
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
 from fastmcp import FastMCP
 
+from bookstack_mcp.accounts.store import Store
+from bookstack_mcp.accounts.tokens import new_grant_token, token_hash
 from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
 from bookstack_mcp.client.version import Features
-from bookstack_mcp.config import Settings
+from bookstack_mcp.config import Settings, parse_grant
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import build_server
@@ -264,3 +268,59 @@ def json_logs() -> Iterator[Callable[[], list[dict[str, Any]]]]:
     yield read
     root.handlers[:] = handlers
     root.setLevel(level)
+
+
+class StoreClock:
+    """The store's clock in protocol tests: real time at the start (the SDK checks a token's
+    `expires_at` against `time.time()`), moved on by tests that need time to pass."""
+
+    def __init__(self) -> None:
+        self.now = int(time.time())
+
+    def __call__(self) -> int:
+        return self.now
+
+
+@pytest.fixture
+def store_clock() -> StoreClock:
+    return StoreClock()
+
+
+@pytest.fixture
+async def store(tmp_path: Path, store_clock: StoreClock) -> AsyncIterator[Store]:
+    opened = await Store.open(tmp_path / "store.sqlite3", clock=store_clock)
+    yield opened
+    await opened.close()
+
+
+IssueGrant = Callable[..., Awaitable[str]]
+
+
+@pytest.fixture
+def issue_grant(store: Store) -> IssueGrant:
+    """`await issue_grant("book:1=r", allowance="book:1=rcu", role="user")`: a user (created
+    once per name) with that allowance, a grant with those entries, issued; returns the token."""
+
+    async def factory(
+        entries: str,
+        *,
+        allowance: str | None = None,
+        role: str = "user",
+        username: str = "bob",
+        days: int = 30,
+    ) -> str:
+        user = await store.user_by_name(username) or await store.create_user(
+            username,
+            "unused-hash",
+            role=role,  # type: ignore[arg-type]
+            must_change_password=False,
+        )
+        if allowance is not None:
+            await store.set_allowance(user.id, parse_grant(allowance), {}, by=None)
+        grant = await store.create_grant(user.id, "test")
+        await store.set_grant_entries(grant.id, parse_grant(entries), {})
+        token = new_grant_token()
+        await store.issue_token(grant.id, token_hash(token), expires_at=store.now() + days * 86400)
+        return token
+
+    return factory
