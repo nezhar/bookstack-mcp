@@ -21,6 +21,7 @@ from bookstack_mcp.http_transport import MCP_PATH, build_auth, http_options
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools.create_page import create_page
+from bookstack_mcp.tools.delete_item import delete_item
 from bookstack_mcp.tools.list_tags import list_tags
 from bookstack_mcp.tools.read_page import read_page
 from bookstack_mcp.tools.update_page import update_page
@@ -475,3 +476,106 @@ async def test_interleaved_requests_keep_their_own_scope(
         a, b = await asyncio.gather(entries(server, first, "a"), entries(server, second, "b"))
     assert started == ["a", "b"] or started == ["b", "a"]
     assert (a, b) == (["book:1=r"], ["book:2=r"])
+
+
+# -- deletes, read-only mode and what the instance resource reports ----------------------
+
+
+async def test_deletes_follow_the_grant_within_allow_delete(
+    serve_grants: Any, issue_grant: IssueGrant
+) -> None:
+    without_d = await issue_grant("book:1=rcu", allowance="book:1=rcud")
+    with_d = await issue_grant("book:1=rd", allowance="book:1=rcud", username="eve")
+    tools = [read_page, delete_item]
+    async with serve_grants(tools=tools, toolsets="core,structure", allow_delete=True) as server:
+        assert await tool_names(server, without_d) == {"read_page"}
+        assert await tool_names(server, with_d) == {"read_page", "delete_item"}
+        async with server.client(auth=without_d) as mcp:
+            result = await mcp.call_tool(
+                "delete_item", {"kind": "page", "id": 4}, raise_on_error=False
+            )
+    assert result.is_error
+    assert result.content[0].text == "Unknown tool: 'delete_item'"  # type: ignore[union-attr]
+
+
+async def test_without_allow_delete_no_grant_lists_delete_item(
+    serve_grants: Any, issue_grant: IssueGrant
+) -> None:
+    token = await issue_grant("book:1=rd", allowance="book:1=rcud")
+    async with serve_grants(tools=[read_page, delete_item], toolsets="core,structure") as server:
+        assert await tool_names(server, token) == {"read_page"}
+
+
+async def test_read_only_mode_holds_for_grant_tokens(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    token = await issue_grant("book:1=rcud", allowance="book:1=rcud")
+    async with (
+        serve_grants(
+            tools=[read_page, update_page, delete_item],
+            toolsets="core,structure",
+            read_only=True,
+            allow_delete=True,
+        ) as server,
+        server.client(auth=token) as mcp,
+    ):
+        assert {t.name for t in await mcp.list_tools()} == {"read_page"}
+        result = await mcp.call_tool(
+            "update_page", {"page_id": 4, "markdown": "x"}, raise_on_error=False
+        )
+        [info] = await mcp.read_resource("bookstack://instance")
+    assert result.is_error
+    assert result.content[0].text == "Unknown tool: 'update_page'"  # type: ignore[union-attr]
+    assert fake_bookstack.requests == []
+    reported = json.loads(info.text)  # type: ignore[union-attr]
+    assert (reported["read_only"], reported["allow_delete"]) == (True, False)
+    assert reported["scope"] == ["book:1=r"]
+
+
+async def test_the_instance_resource_reports_what_applies_to_the_request(
+    serve_grants: Any, issue_grant: IssueGrant, make_token: MakeToken
+) -> None:
+    reader = await issue_grant("book:1=r", allowance="book:1=rcud")
+    deleter = await issue_grant("book:1=rd", allowance="book:1=rcud", username="eve")
+    tools = (read_page, update_page, delete_item)
+    settings = {"toolsets": "core,structure", "allow_delete": True}
+
+    async def instance(server: Any, token: str) -> dict[str, Any]:
+        async with server.client(auth=token) as mcp:
+            [info] = await mcp.read_resource("bookstack://instance")
+        return dict(json.loads(info.text))  # type: ignore[union-attr]
+
+    async with serve_grants(tools=tools, **settings) as server:
+        as_reader = await instance(server, reader)
+        as_deleter = await instance(server, deleter)
+        as_keycloak = await instance(server, make_token())
+    # The reader is listed read_page alone; delete_item is the structure toolset's.
+    assert as_reader["toolsets"] == ["core"]
+    assert (as_reader["read_only"], as_reader["allow_delete"]) == (True, False)
+    assert as_reader["scope"] == ["book:1=r"]
+    assert as_deleter["toolsets"] == ["core", "structure"]
+    assert (as_deleter["read_only"], as_deleter["allow_delete"]) == (True, True)
+    assert as_deleter["scope"] == ["book:1=rd"]
+    assert as_keycloak["toolsets"] == ["core", "structure"]
+    assert (as_keycloak["read_only"], as_keycloak["allow_delete"]) == (False, True)
+    assert as_keycloak["scope"] is None
+
+
+async def test_a_refusal_by_the_server_names_none_of_its_settings(
+    serve_grants: Any, issue_grant: IssueGrant, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/4", page(4, 1))
+    token = await issue_grant("book:1=ru", role="admin")
+    async with (
+        serve_grants(grant="book:1=r,book:2=ru") as server,
+        server.client(auth=token) as mcp,
+    ):
+        # Book 1: the grant gives ru, the env grant only r; the server refuses the update.
+        result = await mcp.call_tool(
+            "update_page", {"page_id": 4, "markdown": "x"}, raise_on_error=False
+        )
+    text = result.content[0].text  # type: ignore[union-attr]
+    assert result.is_error
+    assert "the server does not allow this" in text
+    for word in ("BOOKSTACK_MCP", "operator", "entry such as"):
+        assert word not in text

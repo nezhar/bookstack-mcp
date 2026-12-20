@@ -182,7 +182,9 @@ async def rename_page(
     `shelf_ids` is the union; `describe()` lists the first layer. A refusal names the outermost
     layer lacking the right (env, then allowance, then grant) and suggests an entry there
     only: the operator for the env grant (or deletes or read-only mode for the universal
-    layer), an admin for the allowance, the grant's issuer for the grant. An inner layer's
+    layer), an admin for the allowance, the grant's issuer for the grant. In a request's scope
+    (`Scope.per_request`, a grant token's) an env-layer refusal says only that the server does
+    not allow it: no setting, no operator, no entry. An inner layer's
     suggestion holds only rights the outer layers give, and a refused shelf join suggests
     pinning the book's current rights there; a book or shelf named outside a narrowed scope,
     and contents a layer hides, name the outermost layer leaving it out the same way (never

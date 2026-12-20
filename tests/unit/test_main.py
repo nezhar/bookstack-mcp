@@ -965,6 +965,39 @@ async def test_serve_over_http_opens_the_store_for_grant_tokens(
     assert warning.levelno == logging.WARNING
 
 
+async def test_serve_writes_pending_last_uses_before_closing_the_store(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    order: list[str] = []
+    close = Store.close
+
+    async def record_close(self: Store) -> None:
+        order.append("close")
+        await close(self)
+
+    async def slow_touch(self: Store, grant_id: int) -> None:
+        await asyncio.sleep(0.05)
+        order.append(f"touch {grant_id}")
+
+    async def stop_with_a_write_pending(self: FastMCP, **_kwargs: Any) -> None:
+        assert self.auth is not None
+        verifier = self.auth.token_verifier
+        assert isinstance(verifier, GrantTokenVerifier)
+        verifier._touch(7)  # a token accepted just before the server stops
+
+    monkeypatch.setattr(FastMCP, "run_http_async", stop_with_a_write_pending)
+    monkeypatch.setattr(Store, "close", record_close)
+    monkeypatch.setattr(Store, "touch_grant", slow_touch)
+    use_handler(monkeypatch, scoped_handler())
+
+    await cli.serve(Settings.load())
+
+    assert order == ["touch 7", "close"]
+
+
 async def test_serve_over_http_without_a_store_takes_no_grant_tokens(
     env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

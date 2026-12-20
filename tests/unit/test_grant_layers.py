@@ -88,7 +88,7 @@ async def test_refusal_blames_the_outermost_layer_lacking_the_right(
     env_scope: Callable[..., Scope],
 ) -> None:
     scope = env_scope("book:1=r").narrowed([layer("book:1=ru"), layer("book:1=r", "allowance", "")])
-    with pytest.raises(ScopeError, match="BOOKSTACK_MCP_GRANT"):
+    with pytest.raises(ScopeError, match="the server does not allow this"):
         await scope.require(1, need="u")
     scope = env_scope("book:1=rcu").narrowed(
         [layer("book:1=ru"), layer("book:1=r", "allowance", "")]
@@ -193,10 +193,9 @@ async def test_refusals_name_who_can_widen_each_layer(env_scope: Callable[..., S
     ceiling = env_scope("book:1=r").narrowed([layer("book:1=rcu")])
     with pytest.raises(ScopeError) as info:
         await ceiling.require(1, need="u")
+    # The env grant is the operator's: a grant holder hears neither its name nor an entry.
     assert str(info.value) == (
-        "Book 1 does not allow update on this server: the server's grant "
-        "(BOOKSTACK_MCP_GRANT) gives r, not u. Nothing was written; ask the server's operator "
-        "for an entry such as book:1=ru in BOOKSTACK_MCP_GRANT if that should be allowed."
+        "Book 1 does not allow update: the server does not allow this. Nothing was written."
     )
     assert "issued this grant" not in str(info.value)
 
@@ -208,8 +207,9 @@ async def test_the_unscoped_ceiling_refuses_deletes_as_the_operators_choice(
     with pytest.raises(ScopeError) as info:
         await scope.require(1, need="d")
     message = str(info.value)
-    assert "BOOKSTACK_MCP_ALLOW_DELETE" in message
-    assert "issued this grant" not in message
+    assert message == (
+        "Book 1 does not allow delete: the server does not allow this. Nothing was deleted."
+    )
     unnamed = env_scope("book:1=rcud").narrowed([layer("book:1=r", label="")])
     with pytest.raises(ScopeError, match=r"this grant gives r, not u"):
         await unnamed.require(1, need="u")
@@ -241,11 +241,10 @@ async def test_outside_a_narrowed_scope_blames_the_outermost_layer_leaving_it_ou
     with pytest.raises(ScopeError) as info:
         await scope.require(4, need="c")
     assert str(info.value) == (
-        "Book 4 is not in this server's grant (BOOKSTACK_MCP_GRANT), so it cannot create there. "
-        "Nothing was created; use a book the grant allows create in, or ask the server's "
-        "operator to add this one."
+        "Book 4 is not available through this grant, so it cannot create there: the server "
+        "does not allow this. Nothing was created; use a book the grant allows create in."
     )
-    with pytest.raises(ScopeError, match=r"^Shelf 3 is not in this server's grant \(BOOK"):
+    with pytest.raises(ScopeError, match=r"^Shelf 3 is not available through this grant, so"):
         scope.require_shelf(3, need="u")
     with pytest.raises(ScopeError, match=r"^Shelf 3 is not in this grant, so it cannot update"):
         env_scope(None).narrowed([layer("book:1=r", label="")]).require_shelf(3, need="u")
@@ -259,7 +258,7 @@ async def test_shelves_need_every_layer(env_scope: Callable[..., Scope]) -> None
     scope.require_shelf(3)
     with pytest.raises(ScopeError, match=r"grant 7 gives r, not u"):
         scope.require_shelf(3, need="u")
-    with pytest.raises(ScopeError, match=r"BOOKSTACK_MCP_GRANT\) gives r, not u"):
+    with pytest.raises(ScopeError, match=r"^Shelf 4 does not allow update: the server does not"):
         scope.require_shelf(4, need="u")
     with pytest.raises(BookStackNotFound):
         scope.require_shelf(5)
@@ -304,7 +303,7 @@ async def test_a_move_widening_the_allowance_names_it(env_scope: Callable[..., S
     )
     assert "an admin can widen that allowance (an entry such as page:5=ru)" in message
     ceiling = env_scope("book:1=rcu,book:2=rcud").narrowed([layer("book:1=rcud,book:2=rcud")])
-    with pytest.raises(ScopeError, match=r"^Page 5 cannot move .* the server's grant"):
+    with pytest.raises(ScopeError, match=r"^Page 5 cannot move .*: the server does not allow"):
         await ceiling.require_move_item("page", page(5, 1), to_book=2, to_chapter=None)
 
 
@@ -390,7 +389,7 @@ async def test_the_read_only_ceiling_names_read_only_mode(
     )
     # Entries are read-only already; the universal ceiling is too.
     assert scope.shelf_rights(4) is None
-    with pytest.raises(ScopeError, match=r"read-only mode \(BOOKSTACK_MCP_READ_ONLY=true\)"):
+    with pytest.raises(ScopeError, match=r"^Book 1 does not allow update: the server does not"):
         await scope.require(1, need="u")
 
 
@@ -401,7 +400,10 @@ async def test_a_ceiling_without_deletes_blocks_contents_as_the_operators_choice
     rows = [{"type": "page", "id": 5, "book_id": 1, "chapter_id": 0}]
     with pytest.raises(ScopeError) as info:
         await scope.require_contents("book", 1, rows, need="d")
-    assert "ask the server's operator to allow deletes" in str(info.value)
+    assert str(info.value) == (
+        "Book 1 cannot be deleted: page 5 inside it does not allow delete: the server does not "
+        "allow this. Nothing was deleted; delete the other items one by one."
+    )
     hidden = env_scope(None, allow_delete=True).narrowed([layer("book:1=rcud,page:5=")])
     with pytest.raises(
         ScopeError, match=r"ask whoever issued this grant \(grant 7\) to change it\.$"
@@ -454,7 +456,7 @@ async def test_hidden_contents_name_who_can_change_the_hiding_layer(
     by_env = env_scope("book:1=rcud,page:5=").narrowed([layer("book:1=rcud")])
     with pytest.raises(ScopeError) as info:
         await by_env.require_contents("book", 1, rows, need="d")
-    assert str(info.value).endswith("ask the server's operator to change the grant.")
+    assert "the server does not allow this. Nothing was deleted" in str(info.value)
     assert "page" not in str(info.value).lower().replace("pages", "")
 
 
@@ -465,3 +467,41 @@ async def test_a_universal_layer_without_read_reads_no_shelf(
         [layer("shelf:3=r"), GrantLayer(None, source="allowance", everything=frozenset())]
     )
     assert scope.readable_shelf_ids == frozenset()
+
+
+async def _refuse(scope: Scope, what: str) -> None:
+    if what == "update book":
+        await scope.require(1, need="u")
+    elif what == "create in missing book":
+        await scope.require(4, need="c")
+    elif what == "update shelf":
+        scope.require_shelf(4, need="u")
+    else:
+        scope.require_shelf(5, need="u")
+
+
+@pytest.mark.parametrize("variable", ["BOOKSTACK_MCP_GRANT", "BOOKSTACK_MCP_SCOPE"])
+@pytest.mark.parametrize(
+    ("env", "grant", "what"),
+    [
+        ("book:1=r", "book:1=rcu", "update book"),
+        ("book:1=r", "book:1=rcu,book:4=rcu", "create in missing book"),
+        ("shelf:4=r", "shelf:4=rcu", "update shelf"),
+        ("shelf:4=r", "shelf:4=rcu,shelf:5=rcu", "update missing shelf"),
+    ],
+)
+async def test_a_narrowed_scope_never_names_the_env_settings(
+    env_scope: Callable[..., Scope], variable: str, env: str, grant: str, what: str
+) -> None:
+    # A refusal by the env layer, for a grant token's request: no variable, no operator, no
+    # entry to ask for. Without a grant token the same refusal keeps naming them.
+    base = env_scope(env, variable=variable)
+    with pytest.raises(ScopeError) as plain:
+        await _refuse(base, what)
+    assert variable in str(plain.value)
+    with pytest.raises(ScopeError) as info:
+        await _refuse(base.narrowed([layer(grant)]), what)
+    message = str(info.value)
+    assert "the server does not allow this" in message
+    for word in ("BOOKSTACK_MCP", "operator", "entry such as"):
+        assert word not in message

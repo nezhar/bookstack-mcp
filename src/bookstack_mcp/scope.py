@@ -133,6 +133,12 @@ _DELETES_OFF_TEXT = (
 )
 
 
+_SERVER_REFUSES = "the server does not allow this"
+"""How a request under a grant token hears of a refusal by the env layer: the server's own
+settings and entries are the operator's, not the grant holder's, so it names none and suggests
+no entry."""
+
+
 def not_found(kind: ItemKind) -> BookStackNotFound:
     """The error the client raises when BookStack answers that an item of `kind` is missing."""
     return BookStackNotFound(NOT_FOUND_MESSAGES[kind], status=404, code=404)
@@ -649,6 +655,12 @@ class Scope:
         return self._active
 
     @property
+    def per_request(self) -> bool:
+        """Whether this is a request's scope from `narrowed` (a grant token's): its refusals
+        and what it reports name nothing of the server's own settings."""
+        return self._narrowed
+
+    @property
     def variable(self) -> GrantVariable:
         """The setting the env entries come from: `BOOKSTACK_MCP_GRANT` or
         `BOOKSTACK_MCP_SCOPE`, kept by `narrowed`."""
@@ -670,9 +682,9 @@ class Scope:
         return f"{entry} (in place of BOOKSTACK_MCP_SCOPE)"
 
     def _layer_name(self, layer: _Layer) -> str:
-        """How a refusal names `layer`."""
+        """How a refusal names `layer`; the env layer of a narrowed scope as the server alone."""
         if layer.source == "env":
-            return f"the server's grant ({self._variable})"
+            return "the server" if self._narrowed else f"the server's grant ({self._variable})"
         if layer.source == "allowance":
             return "the allowance of the grant's issuer"
         return layer.label or "this grant"
@@ -681,6 +693,8 @@ class Scope:
         """Who can widen `layer`, and an entry there giving `rights` on an item: never an entry
         of another layer, which would stay capped by this one."""
         letters = f"{kind}:{item_id}={format_rights(rights)}"
+        if layer.source == "env" and self._narrowed:
+            return _SERVER_REFUSES
         if layer.universal:
             if "d" in rights - layer.everything:
                 return "ask the server's operator to allow deletes"
@@ -875,7 +889,12 @@ class Scope:
         """The error for a write to a book or shelf the caller named outside the grant, naming
         the outermost layer leaving it out (`per_layer`: its rights in each layer)."""
         layer = self._layers[self._blame(per_layer, "r")]
-        if not self._narrowed or layer.source == "env":
+        if self._narrowed and layer.source == "env":
+            return ScopeError(
+                f"{what} is not available through this grant, so it cannot {verb} {other[0]}: "
+                f"{_SERVER_REFUSES}. Nothing was {done}; use a {other[1]}."
+            )
+        if not self._narrowed:
             return ScopeError(
                 f"{what} is not in this server's grant ({self._variable}), so it cannot {verb} "
                 f"{other[0]}. Nothing was {done}; use a {other[1]}, or ask the server's operator "
@@ -960,6 +979,10 @@ class Scope:
         layer = self._layers[index]
         rights = per_layer[index] or frozenset()
         kind, item_id = (entries[index] if entries else None) or entry
+        if self._narrowed and layer.source == "env":
+            return ScopeError(
+                f"{item} does not allow {verb}: {_SERVER_REFUSES}. Nothing was {done}."
+            )
         if layer.universal and need == "d":
             return ScopeError(_DELETES_OFF_TEXT)
         if layer.universal:  # only read-only mode takes a right from the unscoped ones
@@ -1037,13 +1060,14 @@ class Scope:
                     f"{self._suggest('book', book_id, current | extra)} if that should be "
                     "allowed."
                 )
-            # The env layer may widen at the operator's word; an inner layer gets the book's
-            # rights pinned by a book entry, cut to what the outer layers give.
-            pin = (
-                current | extra
-                if layer.source == "env"
-                else self._within_outer(self._layers.index(layer), outer_rights, current)
-            )
+            if layer.source == "env":
+                raise ScopeError(
+                    f"Book {book_id} cannot join shelf {shelf_id}: {_SERVER_REFUSES}. Nothing "
+                    "was written; leave the book off this shelf."
+                )
+            # An inner layer gets the book's rights pinned by a book entry, cut to what the
+            # outer layers give.
+            pin = self._within_outer(self._layers.index(layer), outer_rights, current)
             raise ScopeError(
                 f"Book {book_id} cannot join shelf {shelf_id}: on it, {self._layer_name(layer)} "
                 f"would allow {format_rights(current | extra)} in the book, where it allows only "
@@ -1116,6 +1140,12 @@ class Scope:
         # The item's own entry travels with it and keeps its rights as they are; a page entry
         # never holds c.
         kept = before - {"c"} if kind == "page" else before
+        if self._narrowed and layer.source == "env":
+            return ScopeError(
+                f"{kind.capitalize()} {item.get('id')} cannot move from {source} to {target}: "
+                f"{_SERVER_REFUSES}. Nothing was written; copy the content into the new place "
+                "instead."
+            )
         if layer.source == "env" and self._variable == "BOOKSTACK_MCP_SCOPE":
             # Shelf and book entries only: the source book's mode would have to widen.
             label = self._suggest("book", from_book, before | extra)
@@ -1249,6 +1279,12 @@ class Scope:
             entry_kind: GrantKind = entry[0] if entry else "book"
             entry_id = entry[1] if entry else _book_id(row)
             wanted = self._within_outer(index, per_layer, held) | {need}
+            if self._narrowed and layer.source == "env":
+                raise ScopeError(
+                    f"{kind.capitalize()} {item_id} cannot be {action}: {row_kind} "
+                    f"{row.get('id')} inside it does not allow {_RIGHT_WORDS[need][0]}: "
+                    f"{_SERVER_REFUSES}. Nothing was {done}; {instead}."
+                )
             if not self._narrowed:
                 raise ScopeError(
                     f"{kind.capitalize()} {item_id} cannot be {action}: {row_kind} "
@@ -1268,6 +1304,12 @@ class Scope:
                 ask = "ask an admin to change the allowance of the grant's issuer."
             elif hidden.source == "grant":
                 ask = f"ask whoever issued this grant ({self._layer_name(hidden)}) to change it."
+            elif self._narrowed:
+                raise ScopeError(
+                    f"{kind.capitalize()} {item_id} cannot be {action}: it holds an item this "
+                    f"grant cannot reach, which BookStack would {carried}; {_SERVER_REFUSES}. "
+                    f"Nothing was {done}; {instead}."
+                )
             else:
                 ask = "ask the server's operator to change the grant."
             raise ScopeError(

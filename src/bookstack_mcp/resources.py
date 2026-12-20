@@ -4,8 +4,9 @@
   server's read limit. A cut page ends with the `read_page` call that reads on.
 - `bookstack://book/{book_id}`: the book's chapters and pages as a nested list of links.
 - `bookstack://instance`: JSON with BookStack's version, name and URL, the toolsets, the
-  read-only and allow-delete flags, the grant (ids and rights only; over a grant token, that
-  grant's entries) and this server's version.
+  read-only and allow-delete flags, the grant (ids and rights only) and this server's version;
+  over a grant token, the toolsets of the tools listed for the request, whether it may write
+  or delete, and that grant's entries.
 
 Each carries the `core` tag, so the toolset allowlist keeps it. A page or book outside
 the grant (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`; over a grant token, the request's
@@ -26,6 +27,7 @@ from typing import Any
 from fastmcp import FastMCP
 from fastmcp.exceptions import ResourceError
 from fastmcp.resources import Resource, ResourceTemplate
+from fastmcp.server.dependencies import get_context
 from pydantic import BaseModel, Field
 
 from bookstack_mcp import __version__
@@ -173,30 +175,56 @@ class InstanceInfo(BaseModel):
     version: str = Field(description="BookStack's version, as read at startup.")
     app_name: str = Field(description="The instance's name (BookStack's APP_NAME setting).")
     base_url: str = Field(description="The instance's base URL, which links start with.")
-    toolsets: list[str] = Field(description="The enabled toolsets (BOOKSTACK_MCP_TOOLSETS).")
-    read_only: bool = Field(description="BOOKSTACK_MCP_READ_ONLY.")
-    allow_delete: bool = Field(description="BOOKSTACK_MCP_ALLOW_DELETE.")
+    toolsets: list[str] = Field(
+        description="The enabled toolsets (BOOKSTACK_MCP_TOOLSETS); over a grant token, the "
+        "toolsets of the tools listed for this request."
+    )
+    read_only: bool = Field(
+        description="BOOKSTACK_MCP_READ_ONLY; over a grant token, true when this request may "
+        "create and update nothing."
+    )
+    allow_delete: bool = Field(
+        description="BOOKSTACK_MCP_ALLOW_DELETE; over a grant token, whether this request may "
+        "delete anything."
+    )
     scope: list[str] | None = Field(
         description="The grant's entries (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE; over a "
-        "grant token, that grant's, which its issuer's allowance and the server's grant may "
-        "narrow further) as kind:id=rights, read-only mode applied; null without a grant."
+        "grant token, that grant's, capped by its issuer's allowance and by the server) as "
+        "kind:id=rights, read-only mode applied; null without a grant."
     )
     server_version: str = Field(description="This MCP server's version.")
+
+
+async def _listed_toolsets() -> list[str]:
+    """The toolsets of the tools listed for this request, in `Toolset` order."""
+    listed = await get_context().fastmcp.list_tools()
+    tags = {tag for tool in listed for tag in tool.tags}
+    return [t.value for t in Toolset if t.value in tags]
 
 
 async def instance(deps: Deps = CurrentDeps()) -> str:
     """Facts about the BookStack instance and this server's configuration, as JSON: BookStack's
     version, app_name and base_url, the enabled toolsets, the read_only and allow_delete flags,
-    the grant's entries (ids and rights, or null) and this server's version."""
+    the grant's entries (ids and rights, or null) and this server's version. Over a grant
+    token the toolsets, flags and entries are those of the request's grant."""
     settings = deps.settings
+    scope = deps.scope
+    if scope.per_request:
+        toolsets = await _listed_toolsets()
+        read_only = not scope.grants_write
+        allow_delete = scope.grants_delete
+    else:
+        toolsets = [t.value for t in Toolset if t in settings.toolsets]
+        read_only = settings.read_only
+        allow_delete = settings.allow_delete
     info = InstanceInfo(
         version=deps.system.version,
         app_name=deps.system.app_name,
         base_url=deps.system.base_url,
-        toolsets=[t.value for t in Toolset if t in settings.toolsets],
-        read_only=settings.read_only,
-        allow_delete=settings.allow_delete,
-        scope=deps.scope.describe() if deps.scope.active else None,
+        toolsets=toolsets,
+        read_only=read_only,
+        allow_delete=allow_delete,
+        scope=scope.describe() if scope.active else None,
         server_version=__version__,
     )
     return info.model_dump_json(indent=2)

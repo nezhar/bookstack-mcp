@@ -40,7 +40,7 @@ from urllib.parse import urlsplit
 
 import httpx2
 from fastmcp import FastMCP
-from fastmcp.server.auth import AccessToken, TokenVerifier
+from fastmcp.server.auth import AccessToken, AuthProvider, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 from starlette.requests import Request
@@ -53,6 +53,7 @@ from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.logs import printable
 
 __all__ = [
+    "DRAIN_TIMEOUT_S",
     "HEALTH_PATH",
     "HEALTH_REQUESTS_PER_MINUTE",
     "HEALTH_TIMEOUT_S",
@@ -65,6 +66,7 @@ __all__ = [
     "HttpOptions",
     "add_health_route",
     "build_auth",
+    "drain_grant_writes",
     "http_options",
     "run_http",
 ]
@@ -188,6 +190,22 @@ def build_auth(
     return KeycloakAuthProvider(
         realm_url=issuer, base_url=public_url, token_verifier=token_verifier
     )
+
+
+DRAIN_TIMEOUT_S = 5.0
+"""How long the server waits at shutdown for grant tokens' `last_used_at` writes."""
+
+
+async def drain_grant_writes(auth: AuthProvider | None) -> None:
+    """Wait, up to `DRAIN_TIMEOUT_S`, for the `last_used_at` writes of grant tokens accepted
+    just before the server stopped, so they reach the store before it is closed."""
+    verifier = getattr(auth, "token_verifier", None)
+    if not isinstance(verifier, GrantTokenVerifier):
+        return
+    try:
+        await asyncio.wait_for(verifier.drain(), DRAIN_TIMEOUT_S)
+    except TimeoutError:
+        logger.warning("grant tokens' last use could not all be written before shutdown")
 
 
 class HttpOptions(TypedDict):

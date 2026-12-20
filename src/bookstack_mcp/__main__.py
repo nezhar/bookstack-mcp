@@ -45,6 +45,7 @@ from bookstack_mcp.http_transport import (
     MCP_PATH,
     Health,
     build_auth,
+    drain_grant_writes,
     run_http,
 )
 from bookstack_mcp.logs import setup_logging
@@ -407,7 +408,11 @@ async def _serve(settings: Settings, store: Store | None) -> None:
         )
         async with health_client as checker:
             logger.info("starting the MCP server over streamable HTTP", extra=extra)
-            await run_http(mcp, settings, Health(checker))
+            try:
+                await run_http(mcp, settings, Health(checker))
+            finally:
+                # Before `serve` closes the store: the last uses of tokens accepted last.
+                await drain_grant_writes(auth)
 
 
 async def _check_store(settings: Settings, out: Callable[[str], None]) -> bool:

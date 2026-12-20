@@ -355,3 +355,30 @@ def test_request_grant_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tokens, "get_access_token", broken)
     with pytest.raises(TypeError):
         request_grant()
+
+
+async def test_shutdown_waits_a_bounded_time_for_last_use_writes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import asyncio
+
+    from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
+
+    import bookstack_mcp.http_transport as http_transport
+
+    class Stuck:
+        async def touch_grant(self, grant_id: int) -> None:
+            await asyncio.Event().wait()
+
+    check = verifier(Stuck(), Fallback())
+    check._touch(3)
+    auth = KeycloakAuthProvider(
+        realm_url="https://id.example.com/realms/r",
+        base_url="https://mcp.example.com",
+        token_verifier=check,
+    )
+    monkeypatch.setattr(http_transport, "DRAIN_TIMEOUT_S", 0.05)
+    with caplog.at_level(logging.WARNING):
+        await http_transport.drain_grant_writes(auth)
+    assert "could not all be written" in caplog.text
+    await http_transport.drain_grant_writes(None)  # stdio, or no store: nothing to wait for
