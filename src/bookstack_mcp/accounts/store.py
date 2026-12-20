@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, Self
 
 from bookstack_mcp.accounts.migrations import migrate
@@ -80,7 +81,7 @@ class Grant:
     owner_id: int
     name: str
     entries: tuple[GrantEntry, ...]
-    labels: dict[str, str]
+    labels: Mapping[str, str]
     created_at: int
     updated_at: int
     issued_at: int | None
@@ -157,7 +158,7 @@ def _grant(row: sqlite3.Row) -> Grant:
         owner_id=row["owner_id"],
         name=row["name"],
         entries=_entries(row["entries"]),
-        labels=json.loads(row["labels"]),
+        labels=MappingProxyType(json.loads(row["labels"])),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         issued_at=row["issued_at"],
@@ -173,14 +174,40 @@ def _create_file(path: Path) -> None:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _check_file(path: Path, what: str) -> None:
+    """Refuse a file that is not a regular file or that group or other may access."""
+    try:
+        info = path.stat()
+    except OSError:
+        raise StoreError(f"the {what} cannot be read; check the path and its permissions") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise StoreError(f"the {what} is not a regular file")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise StoreError(f"the {what} must be readable by its owner only (chmod 0600)")
+
+
+def _prepare(path: Path) -> None:
     if not path.parent.is_dir():
         raise StoreError("the store's directory does not exist; create it before starting")
-    if not path.exists():
+    if not os.path.lexists(path):
         _create_file(path)
-    if stat.S_IMODE(path.stat().st_mode) & 0o077:
-        raise StoreError("the store file must be readable by its owner only (chmod 0600)")
-    conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    _check_file(path, "store file")
+    for suffix in ("-wal", "-shm"):
+        side = path.with_name(path.name + suffix)
+        if os.path.lexists(side):
+            _check_file(side, f"store's {suffix} file")
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    try:
+        _prepare(path)
+        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    except OSError:
+        raise StoreError(
+            "the store file cannot be opened; check the path and its permissions"
+        ) from None
+    except sqlite3.Error:
+        raise StoreError("the store file cannot be opened as a database") from None
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -191,6 +218,9 @@ def _connect(path: Path) -> sqlite3.Connection:
     except ValueError as error:
         conn.close()
         raise StoreError(f"the store is {error}: a newer version wrote it") from None
+    except sqlite3.Error:
+        conn.close()
+        raise StoreError("the store file is not a usable database (is it a SQLite file?)") from None
     except BaseException:
         conn.close()
         raise
@@ -209,6 +239,7 @@ class Store:
         self._conn = conn
         self._executor = executor
         self._clock = clock
+        self._closed = False
         self.schema_version: int = conn.execute("PRAGMA user_version").fetchone()[0]
 
     @classmethod
@@ -228,11 +259,16 @@ class Store:
         return self._clock()
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(self._executor, self._conn.close)
         self._executor.shutdown(wait=True)
 
     async def _run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        if self._closed:
+            raise StoreError("the store is closed")
         return await asyncio.get_running_loop().run_in_executor(
             self._executor, lambda: fn(self._conn)
         )
@@ -242,10 +278,18 @@ class Store:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
-        except BaseException:
-            conn.execute("ROLLBACK")
+        except BaseException as error:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if isinstance(error, sqlite3.IntegrityError) and "FOREIGN KEY" in str(error):
+                raise StoreError("no such user") from None
             raise
-        conn.execute("COMMIT")
+        try:
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
     # users
 
@@ -253,17 +297,20 @@ class Store:
         self, username: str, password_hash: str, *, role: Role, must_change_password: bool
     ) -> User:
         def work(conn: sqlite3.Connection) -> User:
+            now = self.now()
             try:
                 with self._tx(conn):
                     cursor = conn.execute(
                         "INSERT INTO users (username, password_hash, role, must_change_password,"
                         " created_at) VALUES (?, ?, ?, ?, ?)",
-                        (username, password_hash, role, int(must_change_password), self.now()),
+                        (username, password_hash, role, int(must_change_password), now),
                     )
                     row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,))
                     return _user(row.fetchone())
-            except sqlite3.IntegrityError:
-                raise StoreError("that user name is taken") from None
+            except sqlite3.IntegrityError as error:
+                if "users.username" in str(error):
+                    raise StoreError("that user name is taken") from None
+                raise StoreError("the user was refused by the store") from None
 
         return await self._run(work)
 
@@ -316,12 +363,13 @@ class Store:
         """Disable a user, revoke their open grants, end their sessions; returns grants revoked."""
 
         def work(conn: sqlite3.Connection) -> int:
+            now = self.now()
             with self._tx(conn):
                 conn.execute("UPDATE users SET disabled = 1 WHERE id = ?", (user_id,))
                 revoked = conn.execute(
                     "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
                     " updated_at = ? WHERE owner_id = ? AND revoked_at IS NULL",
-                    (self.now(), by, self.now(), user_id),
+                    (now, by, now, user_id),
                 ).rowcount
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 return revoked
@@ -346,23 +394,28 @@ class Store:
         by: int | None,
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
                 conn.execute(
                     "INSERT INTO allowances (user_id, entries, labels, updated_at, updated_by)"
                     " VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
                     " entries = excluded.entries, labels = excluded.labels,"
                     " updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-                    (user_id, _join(entries), _labels(labels), self.now(), by),
+                    (user_id, _join(entries), _labels(labels), now, by),
                 )
 
         await self._run(work)
 
-    async def allowance(self, user_id: int) -> tuple[tuple[GrantEntry, ...], dict[str, str]]:
-        def work(conn: sqlite3.Connection) -> tuple[tuple[GrantEntry, ...], dict[str, str]]:
+    async def allowance(self, user_id: int) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
+        def work(conn: sqlite3.Connection) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
             row = conn.execute(
                 "SELECT entries, labels FROM allowances WHERE user_id = ?", (user_id,)
             ).fetchone()
-            return (_entries(row["entries"]), json.loads(row["labels"])) if row else ((), {})
+            return (
+                (_entries(row["entries"]), MappingProxyType(json.loads(row["labels"])))
+                if row
+                else ((), MappingProxyType({}))
+            )
 
         return await self._run(work)
 
@@ -370,11 +423,12 @@ class Store:
 
     async def create_grant(self, owner_id: int, name: str) -> Grant:
         def work(conn: sqlite3.Connection) -> Grant:
+            now = self.now()
             with self._tx(conn):
                 cursor = conn.execute(
                     "INSERT INTO grants (owner_id, name, created_at, updated_at)"
                     " VALUES (?, ?, ?, ?)",
-                    (owner_id, name, self.now(), self.now()),
+                    (owner_id, name, now, now),
                 )
                 row = conn.execute("SELECT * FROM grants WHERE id = ?", (cursor.lastrowid,))
                 return _grant(row.fetchone())
@@ -415,11 +469,12 @@ class Store:
         self, grant_id: int, entries: Sequence[GrantEntry], labels: Mapping[str, str]
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
                 self._require_open(conn, grant_id)
                 conn.execute(
                     "UPDATE grants SET entries = ?, labels = ?, updated_at = ? WHERE id = ?",
-                    (_join(entries), _labels(labels), self.now(), grant_id),
+                    (_join(entries), _labels(labels), now, grant_id),
                 )
 
         await self._run(work)
@@ -428,12 +483,13 @@ class Store:
         """Set the grant's token (a new one replaces the old) and its expiry."""
 
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
                 self._require_open(conn, grant_id)
                 conn.execute(
                     "UPDATE grants SET token_hash = ?, expires_at = ?, updated_at = ?,"
                     " issued_at = COALESCE(issued_at, ?) WHERE id = ?",
-                    (token_hash, expires_at, self.now(), self.now(), grant_id),
+                    (token_hash, expires_at, now, now, grant_id),
                 )
 
         await self._run(work)
@@ -448,12 +504,13 @@ class Store:
 
     async def revoke_grant(self, grant_id: int, *, by: int | None) -> bool:
         def work(conn: sqlite3.Connection) -> bool:
+            now = self.now()
             with self._tx(conn):
                 return (
                     conn.execute(
                         "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
                         " updated_at = ? WHERE id = ? AND revoked_at IS NULL",
-                        (self.now(), by, self.now(), grant_id),
+                        (now, by, now, grant_id),
                     ).rowcount
                     == 1
                 )
@@ -462,13 +519,14 @@ class Store:
 
     async def active_grant(self, token_hash: bytes) -> ActiveGrant | None:
         def work(conn: sqlite3.Connection) -> ActiveGrant | None:
+            now = self.now()
             row = conn.execute(
                 "SELECT g.id AS grant_id, g.owner_id, g.entries, g.expires_at, u.role,"
                 " a.entries AS allowance FROM grants g JOIN users u ON u.id = g.owner_id"
                 " LEFT JOIN allowances a ON a.user_id = u.id"
                 " WHERE g.token_hash = ? AND g.revoked_at IS NULL AND g.expires_at > ?"
                 " AND u.disabled = 0",
-                (token_hash, self.now()),
+                (token_hash, now),
             ).fetchone()
             if row is None:
                 return None
@@ -490,22 +548,24 @@ class Store:
         self, id_hash: bytes, user_id: int, csrf: str, expires_at: int
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
                 conn.execute(
                     "INSERT INTO sessions (id_hash, user_id, csrf, created_at, expires_at)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (id_hash, user_id, csrf, self.now(), expires_at),
+                    (id_hash, user_id, csrf, now, expires_at),
                 )
 
         await self._run(work)
 
     async def session(self, id_hash: bytes) -> tuple[Session, User] | None:
         def work(conn: sqlite3.Connection) -> tuple[Session, User] | None:
+            now = self.now()
             row = conn.execute(
                 "SELECT s.csrf, s.expires_at, u.* FROM sessions s JOIN users u"
                 " ON u.id = s.user_id WHERE s.id_hash = ? AND s.expires_at > ?"
                 " AND u.disabled = 0",
-                (id_hash, self.now()),
+                (id_hash, now),
             ).fetchone()
             if row is None:
                 return None
@@ -539,11 +599,12 @@ class Store:
             raise ValueError(f"unknown audit action {action!r}")
 
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
                 conn.execute(
                     "INSERT INTO audit (at, actor_id, action, target, detail)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (self.now(), actor_id, action, target, detail),
+                    (now, actor_id, action, target, detail),
                 )
 
         await self._run(work)
@@ -562,8 +623,9 @@ class Store:
 
     async def prune(self) -> None:
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn):
-                conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (self.now(),))
-                conn.execute("DELETE FROM audit WHERE at < ?", (self.now() - AUDIT_KEEP_S,))
+                conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM audit WHERE at < ?", (now - AUDIT_KEEP_S,))
 
         await self._run(work)

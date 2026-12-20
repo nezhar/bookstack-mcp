@@ -62,23 +62,39 @@ MIGRATIONS: tuple[str, ...] = (
 
 
 def _statements(script: str) -> list[str]:
-    return [part.strip() for part in script.split(";") if part.strip()]
+    """Split a script into complete statements the way SQLite reads them, so a `;` inside a
+    literal or a comment does not end one."""
+    statements: list[str] = []
+    buffer = ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statements.append(buffer.strip())
+            buffer = ""
+    if buffer.strip():
+        statements.append(buffer.strip())
+    return statements
 
 
 def migrate(conn: sqlite3.Connection) -> int:
     """Run the scripts the database lacks, each in its own transaction with its version bump.
-    Returns the version reached. Raises `ValueError` for a database newer than this code."""
-    version: int = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > len(MIGRATIONS):
-        raise ValueError(f"schema version {version} is newer than this server knows")
-    for number, script in enumerate(MIGRATIONS[version:], version + 1):
+    The version is read again inside the transaction, so two processes migrating at once run
+    each script once. Returns the version reached. Raises `ValueError` for a database newer
+    than this code."""
+    while True:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for statement in _statements(script):
+            version: int = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(MIGRATIONS):
+                raise ValueError(f"schema version {version} is newer than this server knows")
+            if version == len(MIGRATIONS):
+                conn.execute("COMMIT")
+                return version
+            for statement in _statements(MIGRATIONS[version]):
                 conn.execute(statement)
-            conn.execute(f"PRAGMA user_version = {number}")
+            conn.execute(f"PRAGMA user_version = {version + 1}")
             conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
-    return len(MIGRATIONS)

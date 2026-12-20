@@ -191,3 +191,175 @@ async def test_audit_keeps_a_year(store: Store, clock: Clock) -> None:
 async def test_unknown_audit_action_is_refused(store: Store) -> None:
     with pytest.raises(ValueError, match="action"):
         await store.audit(None, "drop_tables")
+
+
+async def test_dangling_symlink_directory_and_foreign_file_are_refused(tmp_path: Path) -> None:
+    link = tmp_path / "link.sqlite3"
+    link.symlink_to(tmp_path / "missing")
+    with pytest.raises(StoreError):
+        await Store.open(link)
+    with pytest.raises(StoreError, match="regular"):
+        await Store.open(tmp_path)
+    junk = tmp_path / "junk.sqlite3"
+    junk.write_bytes(b"this is not a database" * 100)
+    os.chmod(junk, 0o600)
+    with pytest.raises(StoreError, match="database"):
+        await Store.open(junk)
+
+
+async def test_unopenable_file_is_a_store_error(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite3"
+    path.touch(mode=0o000)
+    if os.access(path, os.R_OK):  # running as root
+        pytest.skip("permissions do not bind this user")
+    with pytest.raises(StoreError):
+        await Store.open(path)
+
+
+async def test_side_files_are_private_after_use(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite3"
+    store = await Store.open(path)
+    await store.create_user("bob", "h", role="user", must_change_password=False)
+    wal, shm = tmp_path / "store.sqlite3-wal", tmp_path / "store.sqlite3-shm"
+    assert wal.exists() and shm.exists()
+    assert stat.S_IMODE(wal.stat().st_mode) == 0o600
+    assert stat.S_IMODE(shm.stat().st_mode) == 0o600
+    os.chmod(wal, 0o644)
+    with pytest.raises(StoreError, match="-wal"):
+        await Store.open(path)
+    await store.close()
+
+
+async def test_migrate_rereads_the_version_inside_the_transaction(tmp_path: Path) -> None:
+    from bookstack_mcp.accounts.migrations import migrate
+
+    conn = sqlite3.connect(tmp_path / "m.sqlite3", isolation_level=None)
+    assert migrate(conn) == len(MIGRATIONS)
+    assert migrate(conn) == len(MIGRATIONS)
+    assert not conn.in_transaction
+    conn.close()
+
+
+def test_statements_split_the_way_sqlite_reads_them() -> None:
+    from bookstack_mcp.accounts.migrations import _statements
+
+    script = "CREATE TABLE t (a TEXT DEFAULT 'x;y'); -- a; comment\nCREATE TABLE u (b);"
+    assert len(_statements(script)) == 2
+    assert _statements(script)[0].startswith("CREATE TABLE t")
+
+
+async def test_failed_commit_is_rolled_back(store: Store) -> None:
+    def work(conn: sqlite3.Connection) -> bool:
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            with store._tx(conn):
+                conn.execute("PRAGMA defer_foreign_keys=ON")
+                conn.execute(
+                    "INSERT INTO allowances (user_id, entries, updated_at) VALUES (99, '', 0)"
+                )
+        except sqlite3.IntegrityError:
+            pass
+        return conn.in_transaction
+
+    assert await store._run(work) is False
+
+
+async def test_only_the_username_conflict_is_taken(store: Store) -> None:
+    def work(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_at)"
+            " VALUES ('x', 'h', 'root', 0)"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await store._run(work)
+    with pytest.raises(StoreError) as info:
+        await store.create_user("x", "h", role="bogus", must_change_password=False)  # type: ignore[arg-type]
+    assert "taken" not in str(info.value)
+
+
+async def test_unknown_user_is_refused(store: Store) -> None:
+    with pytest.raises(StoreError, match="no such user"):
+        await store.set_allowance(99, (), {}, by=None)
+    with pytest.raises(StoreError, match="no such user"):
+        await store.create_grant(99, "g")
+    with pytest.raises(StoreError, match="no such user"):
+        await store.create_session(b"\x01" * 32, 99, "c", store.now() + 1)
+
+
+async def test_close_twice_and_use_after_close(tmp_path: Path) -> None:
+    store = await Store.open(tmp_path / "store.sqlite3")
+    await store.close()
+    await store.close()
+    with pytest.raises(StoreError, match="closed"):
+        await store.users()
+
+
+async def test_grant_labels_are_read_only(store: Store) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(bob.id, "g")
+    await store.set_grant_entries(grant.id, parse_grant("book:1=r"), {"book:1": "Handbook"})
+    read = await store.grant(grant.id)
+    assert read is not None and read.labels == {"book:1": "Handbook"}
+    with pytest.raises(TypeError):
+        read.labels["book:2"] = "x"  # type: ignore[index]
+
+
+async def test_foreign_keys_are_on_and_tables_are_strict(store: Store, tmp_path: Path) -> None:
+    assert await store._run(lambda c: c.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+
+    def work(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_at)"
+            " VALUES ('x', 'h', 'user', 'not a number')"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await store._run(work)
+
+
+async def test_allowance_is_read_and_overwritten(store: Store) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    assert await store.allowance(bob.id) == ((), {})
+    await store.set_allowance(bob.id, parse_grant("book:1=r"), {"book:1": "A"}, by=None)
+    await store.set_allowance(bob.id, parse_grant("book:2=ru"), {"book:2": "B"}, by=bob.id)
+    entries, labels = await store.allowance(bob.id)
+    assert [str(e) for e in entries] == ["book:2=ru"]
+    assert labels == {"book:2": "B"}
+
+
+async def test_end_session(store: Store, clock: Clock) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    await store.create_session(b"\x01" * 32, bob.id, "c", clock.now + 10)
+    await store.end_session(b"\x01" * 32)
+    assert await store.session(b"\x01" * 32) is None
+
+
+async def test_every_grant_state(store: Store, clock: Clock) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    draft = await store.create_grant(bob.id, "a")
+    assert draft.state(clock.now) == "draft"
+    await store.issue_token(draft.id, b"\x01" * 32, expires_at=clock.now + 10)
+    issued = await store.grant(draft.id)
+    assert issued is not None
+    assert issued.state(clock.now) == "issued"
+    assert issued.state(clock.now + 10) == "expired"
+    await store.revoke_grant(draft.id, by=None)
+    revoked = await store.grant(draft.id)
+    assert revoked is not None and revoked.state(clock.now) == "revoked"
+
+
+async def test_audit_pages_newest_first(store: Store) -> None:
+    for number in range(5):
+        await store.audit(None, "login_failed", detail=str(number))
+    first = await store.audit_rows(offset=0, count=2)
+    second = await store.audit_rows(offset=2, count=2)
+    assert [r.detail for r in first] == ["4", "3"]
+    assert [r.detail for r in second] == ["2", "1"]
+
+
+async def test_session_of_a_disabled_user_is_gone(store: Store, clock: Clock) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    await store.create_session(b"\x01" * 32, bob.id, "c", clock.now + 10)
+    await store.disable_user(bob.id, by=None)
+    assert await store.session(b"\x01" * 32) is None
