@@ -638,7 +638,7 @@ async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
     assert await mode_of(scope, 1) == "delete"  # still on shelf 7, which was not read again
     clock.now += SHELF_RETRY_S
     assert await mode_of(scope, 1) == "delete"
-    assert len(shelves.requests) == 6  # retried soon: all four shelves
+    assert shelves.requests[2:] == ["/api/shelves/6"]  # retried soon: the failed shelf alone
 
 
 async def test_require_move_reads_the_shelves_again(make_scope: Any) -> None:
@@ -748,7 +748,7 @@ async def test_refresh_shelf_without_an_answer_drops_its_books(make_scope: Any) 
     assert await mode_of(scope, 3) == "read"
     clock.now += SHELF_RETRY_S
     assert await can_write(scope, 1)
-    assert len(shelves.requests) == 4
+    assert shelves.requests[2:] == ["/api/shelves/7"]  # the failed shelf alone
 
 
 async def test_search_hits(make_scope: Any) -> None:
