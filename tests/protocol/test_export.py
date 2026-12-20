@@ -17,6 +17,9 @@ import pytest
 from fastmcp import Client
 from mcp_types import BlobResourceContents, EmbeddedResource, TextContent
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.config import GrantEntry
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools import export as export_module
 from bookstack_mcp.tools.export import SCOPE_CHECK_MAX_READS, export
 
@@ -1424,3 +1427,66 @@ async def test_slow_export_is_requested_once(
 
     assert "BookStack took too long to make this export, so it was not asked again" in message
     assert [r.url.path for r in library.requests].count("/api/pages/1/export/pdf") == 1
+
+
+# -- a grant hiding pages or chapters inside --------------------------------------------------
+
+
+def grant_scope(client: BookStackClient, *entries: tuple[str, int, str]) -> Scope:
+    return Scope(
+        [
+            GrantEntry.model_validate({"kind": kind, "id": item_id, "rights": set(rights)})
+            for kind, item_id, rights in entries
+        ],
+        client,
+    )
+
+
+@pytest.fixture
+def hiding(library: FileFakeBookStack) -> FileFakeBookStack:
+    """`library` with page 42 in book 3, page 43 in chapter 5 and the empty chapter 6."""
+    library.add(
+        "GET",
+        "/api/chapters/6",
+        {"id": 6, "book_id": 3, "name": "Empty", "slug": "empty", "book_slug": "manual", **ABOUT},
+    )
+    library.add("GET", "/api/pages/42", page(42, name="Salaries", slug="salaries"))
+    library.add("GET", "/api/pages/43", page(43, chapter_id=5))
+    return library
+
+
+@pytest.mark.parametrize("fmt", ["html"])
+@pytest.mark.parametrize(
+    ("kind", "item_id", "entries", "hidden"),
+    [
+        pytest.param("book", 3, [("page", 42, "")], "page 42", id="book-page"),
+        pytest.param("book", 3, [("chapter", 6, "")], "chapter 6", id="book-chapter"),
+        pytest.param("chapter", 5, [("page", 43, "")], "page 43", id="chapter-page"),
+        pytest.param("chapter", 5, [("chapter", 5, "r"), ("page", 43, "")], "page 43", id="own"),
+    ],
+)
+async def test_export_holding_a_page_the_grant_hides_is_refused(
+    make_server: MakeServer,
+    hiding: FileFakeBookStack,
+    bookstack_client: BookStackClient,
+    kind: str,
+    item_id: int,
+    entries: list[tuple[str, int, str]],
+    hidden: str,
+    fmt: str,
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), *entries)
+    server = make_server(tools=[export], scope=scope, **FILES)
+    message = await error(server, kind=kind, id=item_id, format=fmt)
+    assert message.startswith(f"Export refused: this {kind} holds {hidden}, which")
+    assert "one by one" in message
+    assert exports(hiding) == []
+
+
+async def test_export_without_hidden_items_goes_through_under_item_entries(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("page", 9999, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    result = await call(server, kind="book", id=3, format="html")
+    assert result.structured_content["content"] == "html of /api/books/3"

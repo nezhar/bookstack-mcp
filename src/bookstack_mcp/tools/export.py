@@ -623,6 +623,8 @@ async def _check_scope(
     if kind == "page" and [page.get("id") for page in pages] != [item_id]:
         # Read a moment ago, so hidden from the API user, or deleted, since.
         raise _changed("page", item_id)
+    if kind != "page" and deps.scope.has_item_entries:
+        await _check_readable(deps, kind, item_id, pages)
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
     # The thread gets a copy of the context, and with it the request id of the log lines.
     await asyncio.to_thread(_check_pages, pages)
@@ -630,6 +632,28 @@ async def _check_scope(
     if format in ("html", "pdf"):
         checked += await _check_images(deps, kind, item_id, pages, owners)
     return checked
+
+
+async def _check_readable(
+    deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]]
+) -> None:
+    """Refuse a chapter or book export holding a page or chapter the grant hides: a page or
+    chapter entry without `r`, or a chapter entry hiding the pages in it. BookStack exports what
+    the API user may see, so the export would show what the grant keeps from the caller."""
+    items: list[tuple[Literal["page", "chapter"], Mapping[str, Any]]] = [
+        ("page", page) for page in pages
+    ]
+    if kind == "book":
+        chapters, _ = await _read_listed(
+            deps, "chapter", {"book_id": item_id}, _too_many(SCOPE_ADVICE)
+        )
+        items += [("chapter", chapter) for chapter in chapters]
+    for name, item in items:
+        if not await deps.scope.item_readable(name, item):
+            raise ToolError(
+                f"Export refused: this {kind} holds {name} {item.get('id')}, which the "
+                "server's grant hides. Export the pages you may read one by one instead."
+            )
 
 
 async def _read_listed(
