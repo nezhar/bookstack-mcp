@@ -122,7 +122,8 @@ async def rename_page(
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`
   unless deletes are possible (`Scope.grants_delete`: a grant entry with `d`, or
   `BOOKSTACK_MCP_ALLOW_DELETE=true` without a grant), minus `instance_wide` tools while a
-  grant is set and `write` when no grant entry holds `c` or `u` (`Scope.grants_write`), minus
+  grant is set and the `write` tools that are not `destructive` when no grant entry holds `c`
+  or `u` (`Scope.grants_write`; `book:5=rd` lists `delete_item` alone), minus
   tools the BookStack version cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when

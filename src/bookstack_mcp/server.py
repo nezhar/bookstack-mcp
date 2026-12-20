@@ -11,8 +11,9 @@ visibility filters, in this order (a later filter wins):
    grant entry allows `d` (`BOOKSTACK_MCP_GRANT`, or `delete` in its shorthand
    `BOOKSTACK_MCP_SCOPE`), or, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE=true`.
 4. While a grant is set (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`):
-   `mcp.disable(names=...)` for `instance_wide` tools, and `mcp.disable(tags={"write"})` when
-   no entry allows writing.
+   `mcp.disable(names=...)` for `instance_wide` tools, and for the write tools that are not
+   destructive when no entry allows creating or updating (`Scope.grants_write`; step 3
+   decides for the destructive ones).
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
@@ -167,7 +168,11 @@ def build_server(
         if instance_wide:
             mcp.disable(names=instance_wide)
         if not scope.grants_write:
-            mcp.disable(tags={"write"})
+            # Only the tools that create or update: a destructive tool is a write tool too,
+            # but `grants_delete` above decides for it (`book:5=rd` lists delete_item alone).
+            creating = {spec.name for spec in specs if spec.write and not spec.destructive}
+            if creating:
+                mcp.disable(names=creating)
 
     mcp.add_transform(gate.transform)
     if gate.hidden:
