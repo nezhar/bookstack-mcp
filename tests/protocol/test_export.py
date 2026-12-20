@@ -1455,7 +1455,6 @@ def hiding(library: FileFakeBookStack) -> FileFakeBookStack:
     return library
 
 
-@pytest.mark.parametrize("fmt", ["html"])
 @pytest.mark.parametrize(
     ("kind", "item_id", "entries", "hidden"),
     [
@@ -1465,7 +1464,7 @@ def hiding(library: FileFakeBookStack) -> FileFakeBookStack:
         pytest.param("chapter", 5, [("chapter", 5, "r"), ("page", 43, "")], "page 43", id="own"),
     ],
 )
-async def test_export_holding_a_page_the_grant_hides_is_refused(
+async def test_export_holding_a_page_or_chapter_the_grant_hides_is_refused(
     make_server: MakeServer,
     hiding: FileFakeBookStack,
     bookstack_client: BookStackClient,
@@ -1473,11 +1472,10 @@ async def test_export_holding_a_page_the_grant_hides_is_refused(
     item_id: int,
     entries: list[tuple[str, int, str]],
     hidden: str,
-    fmt: str,
 ) -> None:
     scope = grant_scope(bookstack_client, ("book", 3, "r"), *entries)
     server = make_server(tools=[export], scope=scope, **FILES)
-    message = await error(server, kind=kind, id=item_id, format=fmt)
+    message = await error(server, kind=kind, id=item_id, format="html")
     assert message.startswith(f"Export refused: this {kind} holds {hidden}, which")
     assert "one by one" in message
     assert exports(hiding) == []
@@ -1490,3 +1488,35 @@ async def test_export_without_hidden_items_goes_through_under_item_entries(
     server = make_server(tools=[export], scope=scope, **FILES)
     result = await call(server, kind="book", id=3, format="html")
     assert result.structured_content["content"] == "html of /api/books/3"
+
+
+async def test_chapters_the_export_trusts_are_the_ones_checked_against_the_grant(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    """A hidden chapter moved into the book after the first chapter list must not be trusted."""
+    answers = 0
+
+    def chapters(request: httpx2.Request) -> dict[str, Any]:
+        nonlocal answers
+        answers += 1
+        rows = hiding.list_items(request)
+        if answers == 1:
+            rows["data"] = [row for row in rows["data"] if row["id"] != 6]
+            rows["total"] = len(rows["data"])
+        return rows
+
+    hiding.add("GET", "/api/chapters", chapters)
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("chapter", 6, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    message = await error(server, kind="book", id=3, format="html")
+    assert "chapter" in message or "changed" in message
+
+
+async def test_chapters_of_a_book_are_listed_once_before_and_once_after_the_export(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("page", 9999, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    await call(server, kind="book", id=3, format="html")
+    listed = [r for r in hiding.requests if r.url.path == "/api/chapters" and r.method == "GET"]
+    assert len(listed) == 2
