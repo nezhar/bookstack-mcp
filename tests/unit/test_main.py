@@ -17,7 +17,7 @@ from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
-from bookstack_mcp.accounts.store import Store
+from bookstack_mcp.accounts.store import Store, StoreError
 from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
@@ -1008,6 +1008,20 @@ def test_a_store_that_cannot_be_opened_stops_startup(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "0600" in captured.err
+
+
+def test_a_store_error_while_serving_is_not_called_an_open_failure(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def failing_serve(_settings: Settings) -> None:
+        raise StoreError("the store is closed")
+
+    monkeypatch.setattr(cli, "serve", failing_serve)
+
+    assert run_main([]) == 2
+    err = capsys.readouterr().err
+    assert "accounts store error: the store is closed" in err
+    assert "could not be opened" not in err
 
 
 async def test_serve_over_stdio_ignores_the_store(

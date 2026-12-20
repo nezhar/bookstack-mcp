@@ -18,8 +18,10 @@ Never log a grant token or its hash.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -34,6 +36,7 @@ from bookstack_mcp.accounts.store import ActiveGrant
 __all__ = [
     "GRANT_TOKEN_PREFIX",
     "LAST_USED_EVERY_S",
+    "REFUSAL_LOG_EVERY_S",
     "GrantAccessToken",
     "GrantTokenVerifier",
     "new_grant_token",
@@ -47,6 +50,10 @@ GRANT_TOKEN_PREFIX = "bsmcp_gt_"  # noqa: S105 - a prefix, not a secret
 LAST_USED_EVERY_S = 60.0
 """How often a grant's `last_used_at` is written at most, so busy tokens do not write the
 store on every request."""
+REFUSAL_LOG_EVERY_S = 60.0
+"""How often a refused well-formed grant token is logged at most; the line counts the
+refusals since the last one, so callers without a token cannot flood the log."""
+_TOKEN_SHAPE = re.compile(re.escape(GRANT_TOKEN_PREFIX) + r"[A-Za-z0-9_-]{43}")
 
 
 def new_grant_token() -> str:
@@ -96,6 +103,9 @@ class GrantTokenVerifier(TokenVerifier):
         self._store = store
         self._clock = clock
         self._touched: dict[int, float] = {}
+        self._touches: set[asyncio.Task[None]] = set()
+        self._refused = 0
+        self._refusal_logged_at: float | None = None
 
     @property
     def scopes_supported(self) -> list[str]:
@@ -107,6 +117,9 @@ class GrantTokenVerifier(TokenVerifier):
     async def verify_token(self, token: str) -> AccessToken | None:
         if not token.startswith(GRANT_TOKEN_PREFIX):
             return await self._fallback.verify_token(token)
+        if _TOKEN_SHAPE.fullmatch(token) is None:
+            logger.debug("grant token refused: malformed")
+            return None
         digest = token_hash(token)
         try:
             active = await self._store.active_grant(digest)
@@ -117,9 +130,9 @@ class GrantTokenVerifier(TokenVerifier):
             )
             return None
         if active is None:
-            logger.info("grant token refused: unknown, revoked or expired, or its owner disabled")
+            self._log_refusal()
             return None
-        await self._touch(active.grant_id)
+        self._touch(active.grant_id)
         return GrantAccessToken(
             token=digest.hex(),
             client_id=f"grant:{active.grant_id}",
@@ -129,14 +142,35 @@ class GrantTokenVerifier(TokenVerifier):
             active=active,
         )
 
-    async def _touch(self, grant_id: int) -> None:
-        """Write the grant's `last_used_at`, at most once every `LAST_USED_EVERY_S` per grant.
-        A failed write is logged and does not refuse the token."""
+    def _log_refusal(self) -> None:
+        """Log a refused well-formed token at most once every `REFUSAL_LOG_EVERY_S`, with the
+        number of refusals since the last line."""
+        self._refused += 1
+        now = self._clock()
+        last = self._refusal_logged_at
+        if last is not None and now - last < REFUSAL_LOG_EVERY_S:
+            return
+        logger.info(
+            "grant token refused: unknown, revoked or expired, or its owner disabled",
+            extra={"count": self._refused},
+        )
+        self._refused = 0
+        self._refusal_logged_at = now
+
+    def _touch(self, grant_id: int) -> None:
+        """Write the grant's `last_used_at` in the background, at most once every
+        `LAST_USED_EVERY_S` per grant: accepting the token never waits for the write, and a
+        failed write is logged and refuses nothing."""
         now = self._clock()
         last = self._touched.get(grant_id)
         if last is not None and now - last < LAST_USED_EVERY_S:
             return
-        self._touched[grant_id] = now  # before the write, so concurrent requests skip it
+        self._touched[grant_id] = now
+        task = asyncio.create_task(self._write_last_use(grant_id))
+        self._touches.add(task)  # held until done, so the task is not collected
+        task.add_done_callback(self._touches.discard)
+
+    async def _write_last_use(self, grant_id: int) -> None:
         try:
             await self._store.touch_grant(grant_id)
         except Exception as exc:
@@ -144,6 +178,12 @@ class GrantTokenVerifier(TokenVerifier):
                 "the grant's last use could not be written",
                 extra={"grant_id": grant_id, "outcome": type(exc).__name__},
             )
+
+    async def drain(self) -> None:
+        """Wait for the `last_used_at` writes still running (tests; before closing the
+        store)."""
+        while self._touches:
+            await asyncio.gather(*self._touches)
 
 
 def request_grant() -> ActiveGrant | None:

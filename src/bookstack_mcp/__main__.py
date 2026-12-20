@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> NoReturn:
     try:
         asyncio.run(serve(settings))
     except StoreError as exc:
-        logger.error(f"the accounts store could not be opened: {exc}")
+        logger.error(f"accounts store error: {exc}")
         sys.exit(2)
     sys.exit(0)
 

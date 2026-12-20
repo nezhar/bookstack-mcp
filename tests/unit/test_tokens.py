@@ -4,6 +4,7 @@ way round."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -18,6 +19,7 @@ from bookstack_mcp.accounts.store import ActiveGrant, Store, StoreError
 from bookstack_mcp.accounts.tokens import (
     GRANT_TOKEN_PREFIX,
     LAST_USED_EVERY_S,
+    REFUSAL_LOG_EVERY_S,
     GrantAccessToken,
     GrantTokenVerifier,
     new_grant_token,
@@ -219,14 +221,17 @@ async def test_last_used_is_written_at_most_once_a_minute(store: Store) -> None:
     store.touch_grant = counting  # type: ignore[method-assign]
 
     await check.verify_token(token)
+    await check.drain()
     grant = await store.grant(grant_id)
     assert grant is not None and grant.last_used_at == store.now()
     await check.verify_token(token)
     clock.now += LAST_USED_EVERY_S - 1
     await check.verify_token(token)
+    await check.drain()
     assert touches == [grant_id]
     clock.now += 1
     await check.verify_token(token)
+    await check.drain()
     assert touches == [grant_id, grant_id]
 
 
@@ -239,9 +244,81 @@ async def test_a_failed_last_used_write_does_not_refuse_the_token(
         raise StoreError("database is locked")
 
     store.touch_grant = failing  # type: ignore[method-assign]
+    check = verifier(store, Fallback())
     with caplog.at_level(logging.WARNING):
-        assert await verifier(store, Fallback()).verify_token(token) is not None
-    assert "last use" in caplog.text
+        assert await check.verify_token(token) is not None
+        await check.drain()
+    [warning] = [r for r in caplog.records if "last use" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+    assert warning.grant_id == (await store.all_grants())[0].id  # type: ignore[attr-defined]
+
+
+async def test_accepting_a_token_never_waits_for_the_last_used_write(store: Store) -> None:
+    token, grant_id = await issued(store)
+    release = asyncio.Event()
+    started: list[int] = []
+
+    async def slow(grant: int) -> None:
+        started.append(grant)
+        await release.wait()
+
+    store.touch_grant = slow  # type: ignore[method-assign]
+    check = verifier(store, Fallback())
+
+    access = await asyncio.wait_for(check.verify_token(token), timeout=1)
+
+    assert isinstance(access, GrantAccessToken)
+    await asyncio.sleep(0)
+    assert started == [grant_id]  # running in the background
+    release.set()
+    await check.drain()
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "bsmcp_gt_",
+        "bsmcp_gt_x",
+        "bsmcp_gt_" + "A" * 42,
+        "bsmcp_gt_" + "A" * 44,
+        "bsmcp_gt_" + "A" * 42 + "=",
+        "bsmcp_gt_" + "A" * 42 + "+",
+        "bsmcp_gt_" + "A" * 42 + "\n",
+        "bsmcp_gt_" + "A" * 42 + "\u00e9",
+        "bsmcp_gt_" + "A" * 43 + " ",
+        "bsmcp_gt_" + "A" * 10_000,
+    ],
+)
+async def test_malformed_grant_tokens_are_refused_without_the_store(
+    token: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    fallback = Fallback()
+    with caplog.at_level(logging.DEBUG):
+        assert await verifier(NoStore(), fallback).verify_token(token) is None
+    assert fallback.asked == []
+    assert all(r.levelno <= logging.DEBUG for r in caplog.records)
+    assert any("malformed" in r.getMessage() for r in caplog.records)
+
+
+async def test_refusals_of_well_formed_tokens_are_logged_at_most_once_a_minute(
+    store: Store, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = Clock()
+    check = verifier(store, Fallback(), clock)
+
+    def refusals() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if r.getMessage().startswith("grant token refused")]
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(5):
+            assert await check.verify_token(new_grant_token()) is None
+        assert len(refusals()) == 1
+        assert refusals()[0].levelno == logging.INFO
+        clock.now += REFUSAL_LOG_EVERY_S
+        assert await check.verify_token(new_grant_token()) is None
+    first, second = refusals()
+    assert first.count == 1  # type: ignore[attr-defined]
+    assert second.count == 5  # type: ignore[attr-defined]  # this one and the 4 held back
 
 
 def test_scopes_and_challenge_come_from_the_fallback() -> None:
