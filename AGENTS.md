@@ -144,7 +144,8 @@ async def rename_page(
   without a request, except a delete check, which passes only with
   `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
   - Rights are `r` (read), `c` (create inside), `u` (update) and `d` (delete); `c`, `u` and
-    `d` imply `r`, empty rights hide the item and everything in it, and `c` on a page is
+    `d` imply `r`, an empty entry hides the item and whatever inside it has no more specific
+    entry of its own (`book:5=,page:42=r` reads page 42), and `c` on a page is
     refused at startup. Entries are on shelves, books, chapters and pages; the modes of
     `BOOKSTACK_MCP_SCOPE`, `read`, `write` and `delete`, are `r`, `rcu` and `rcud` on shelves
     and books only. The most specific entry decides: page, then its chapter, then its book, then the union of

@@ -156,7 +156,7 @@ BOOKSTACK_MCP_GRANT=shelf:3=rcud,book:12=r,chapter:7=rcu,page:42=
 | `u` | rename, edit, change its list of books | edit the book | edit the chapter | edit content, name and tags; add comments, attachments and images |
 | `d` | delete the shelf | delete the book and its contents | delete the chapter and its pages | delete the page |
 
-`c`, `u` and `d` each imply `r`. Empty rights (`page:42=`) hide the item and everything in it: a carve-out inside a book or chapter the grant otherwise allows.
+`c`, `u` and `d` each imply `r`. Empty rights (`page:42=`) hide the item, and whatever inside it has no more specific entry of its own: a carve-out inside a book or chapter the grant otherwise allows. An entry inside still decides for its item: with `book:5=,page:42=r` page 42 is readable while the rest of book 5 is hidden.
 
 `BOOKSTACK_MCP_SCOPE` is a shorthand for shelf and book entries, each `read` (`r`), `write` (`rcu`) or `delete` (`rcud`), such as `BOOKSTACK_MCP_SCOPE=shelf:3=read,book:12=write,book:14=delete`. Set one of the two, not both: with both the server stops at startup. Everything below holds for either; error messages name the variable in use and suggest entries in its form.
 
