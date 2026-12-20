@@ -207,6 +207,129 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 3. **Clients.** MCP clients that register themselves need Keycloak 26.6 or later (dynamic client registration with the fix for MCP clients). Under Clients, Client registration, the anonymous access policies decide who may register: "Trusted Hosts" lists the hosts registration requests may come from and the redirect URIs clients may use, and "Allowed Client Scopes" must allow the audience scope when it is not a realm default. Keep the "Consent Required" policy, so that each user confirms a self-registered client before it gets a token, and narrow "Trusted Hosts" to the hosts and redirect URIs of the clients you expect: with the audience scope as a realm default, any client that registers itself gets tokens for the server, and with them the shared BookStack account, once one user consents. Without dynamic registration, create an OpenID Connect client for each MCP client that lets you enter a client id, with the standard flow and the client's redirect URI.
 4. **Users.** Every user who can sign in to the realm through one of those clients can use the server. Use a realm of its own for the server, or restrict sign-in for its clients in Keycloak, to narrow that.
 
+### Local Docker testing
+
+The root [`compose.yaml`](compose.yaml) builds the MCP server and starts a local Keycloak
+with a preconfigured development realm. You only need an **existing BookStack instance**
+and its API credentials. No external Keycloak, Caddy or database setup is needed.
+
+Requires Docker Compose 2.24.0 or later. **Local testing only:** the realm has a public
+test login and uses plain HTTP. Do not expose this stack or use it as a shared deployment.
+The login grants access to the configured BookStack service account, including its writes;
+use a restricted test account or set `BOOKSTACK_MCP_READ_ONLY=true` in `.env`.
+
+1. Export `BOOKSTACK_URL`, `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET` for your existing
+   instance, or copy [`deploy/local/.env.example`](deploy/local/.env.example) to `.env`
+   in the repository root (git-ignored) and fill in those values.
+2. From the repository root:
+
+   ```sh
+   docker compose up --build -d
+   ```
+
+   The server waits for Keycloak's readiness check before starting; the first start can
+   take a minute or two.
+3. In an MCP client that supports a pre-registered OAuth client, set:
+   - Server: `http://localhost:8000/mcp`
+   - Client ID: `bookstack-mcp-local` (public client, no client secret)
+   - Flow: authorization code with PKCE (`S256`), scope `openid`
+   - Redirect: the client's HTTP callback on `localhost` or `127.0.0.1`
+
+   Sign in as **`local`**, password **`local-dev-only`**, and approve the consent screen.
+   The realm is `http://localhost:8080/realms/bookstack-mcp`; its audience mapper already
+   includes `http://localhost:8000`. Anonymous dynamic client registration is not configured:
+   use the supplied client ID rather than automatic registration.
+   The user may get offline tokens, which Claude Code asks for (`offline_access`).
+
+Check readiness with `docker compose ps` and `curl --fail http://localhost:8000/health`,
+inspect logs with `docker compose logs`, and test the BookStack credentials with
+`docker compose run --rm bookstack-mcp check`. `/health` checks BookStack, not the OAuth
+login. Stop the stack with `docker compose down`. There is no persistent Keycloak volume:
+recreating its container resets its development data and invalidates existing logins.
+After changing exported settings or `.env`, run `docker compose up -d` again.
+
+For the three BookStack settings, `BOOKSTACK_MCP_OAUTH_ISSUER` and `BOOKSTACK_MCP_PUBLIC_URL`,
+exports take precedence over `.env`. The issuer and public URL default to the local values
+above; leave both unset for the bundled setup. Changing the public URL also needs a matching
+audience mapper in the imported realm. Compose passes additional `.env` settings into the
+MCP container only; to pass another exported setting, add an explicit mapping under its
+`environment`. The server does not read the host's `.env` file itself.
+
+Both containers share a network namespace so Keycloak's `localhost` issuer can be reached
+by the browser and by the server when it fetches signing keys. Only host loopback ports 8000
+and 8080 are published. BookStack must be reachable from that namespace:
+`localhost` there means these containers, not your host. For public HTTPS deployment and
+file-based token secrets, use the example below instead.
+
+#### Attach to VibePod's network
+
+[`compose.vibepod.yaml`](compose.vibepod.yaml) is an optional **network attachment**
+override. It leaves the default local setup unchanged and joins the shared MCP/Keycloak
+network namespace to an existing external Docker network. VibePod must run on the same
+Docker engine and be attached to that network.
+
+| Compose variable | Default | Meaning |
+| --- | --- | --- |
+| `VIBEPOD_NETWORK` | `vibepod-network` | Existing Docker network to join. Set in the shell or root `.env`; this is not an MCP server setting. |
+
+Check the actual network name with `docker network ls`. For the default `vibepod-network`,
+run from the repository root, with your BookStack credentials already configured:
+
+```sh
+docker compose -f compose.yaml -f compose.vibepod.yaml up --build -d
+```
+
+For a different existing network:
+
+```sh
+VIBEPOD_NETWORK=my-vibepod-network \
+  docker compose -f compose.yaml -f compose.vibepod.yaml up --build -d
+```
+
+Use the same two `-f` options for subsequent `up`, `logs`, `ps` and `down` commands.
+Compose will not create or remove the external network. Within containers on it:
+
+- MCP is reachable at `http://bookstack-mcp:8000/mcp`.
+- Keycloak is reachable at `http://bookstack-keycloak:8080`.
+- Test reachability with `curl --fail http://bookstack-mcp:8000/health`.
+
+The override allows the `bookstack-mcp` Host header, preserving any additional hosts in
+`BOOKSTACK_MCP_ALLOWED_HOSTS`. Host port bindings remain loopback-only. Both services are
+reachable by other containers on the external network, including Keycloak's public test
+login, so use this only with trusted local containers and restricted BookStack credentials.
+
+**Signing in from inside VibePod needs the loopback forwarder.** The OAuth metadata
+advertises `http://localhost:8000/mcp` and the issuer
+`http://localhost:8080/realms/bookstack-mcp`, and MCP clients check that the server's URL
+matches it, but `localhost` inside a VibePod container is that container.
+A loopback forwarder ([`deploy/local/vibepod_forward.py`](deploy/local/vibepod_forward.py))
+inside the agent container fixes that: it listens on the container's `127.0.0.1:8000` and
+`127.0.0.1:8080` and relays to `bookstack-mcp:8000` and `bookstack-keycloak:8080`.
+Claude Code starts it by itself: the repository's [`.claude/settings.json`](.claude/settings.json)
+runs [`deploy/local/vibepod-forward-hook.sh`](deploy/local/vibepod-forward-hook.sh) at session
+start, which starts the forwarder in the background only inside a container where
+`bookstack-mcp` resolves and nothing listens on `localhost:8000` yet; anywhere else it does
+nothing. Other clients, or a session started before the stack, run it by hand from the
+repository's root inside the agent container (it needs `python3`):
+
+```sh
+python3 -I deploy/local/vibepod_forward.py 8000=bookstack-mcp:8000 8080=bookstack-keycloak:8080 &
+```
+
+Inside the agent, configure the MCP server as `http://localhost:8000/mcp`, not
+`http://bookstack-mcp:8000/mcp`, with the realm's client id, since the local realm allows no
+dynamic registration (for Claude Code:
+`claude mcp add --transport http --client-id bookstack-mcp-local bookstack http://localhost:8000/mcp`). Claude Code connects at startup, possibly before the hook's
+forwarder is up: if the server shows as failed, reconnect it with `/mcp`. The browser on the
+host reaches Keycloak at its own `localhost:8080`; the client's callback
+(`http://localhost:<port>/callback?...`) does not load there, so paste that URL from the
+address bar back into the client (Claude Code asks for it). VibePod's strict network mode
+keeps the agent off `vibepod-network`, so the forwarder cannot reach the stack there.
+Do not replace the issuer with `http://bookstack-keycloak:8080/...` or the public URL with
+`http://bookstack-mcp:8000`: the server deliberately requires HTTPS off loopback.
+A successful `/health` check proves BookStack connectivity, not that OAuth sign-in works.
+Token, issuer, audience and TLS checks remain enabled.
+
 ### Deploy with Docker
 
 The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
