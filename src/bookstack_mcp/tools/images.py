@@ -177,8 +177,10 @@ async def _scoped_images(
     """The images matching `filters` on pages inside the scope, newest first, paged here; their
     number; and notes on what a bound left unchecked.
 
-    BookStack cannot filter images by book, so this reads the pages in the scope's books, then
-    the images, and keeps those on such a page.
+    BookStack cannot filter images by book, so this reads the pages the grant may read, then
+    the images, and keeps those on such a page. Without chapter or page entries the pages are
+    read book by book (or from the instance's page list for many books); with them, the
+    instance's page list is scanned, since a page can be granted on its own in another book.
     """
     books = await deps.scope.book_rights_map()
     page_ids, notes = await _scoped_pages(deps, books)

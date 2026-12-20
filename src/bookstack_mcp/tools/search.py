@@ -179,7 +179,12 @@ async def search(
             return await _scoped_search(deps, query, page, count, SEARCH_ALL.path())
         if deps.scope.has_item_entries:
             # Entries inside a book can hide some of its results: filter, never pass totals.
-            return await _scoped_search(deps, query, page, count, path)
+            exists = None
+            if book_id is not None:
+                exists = BOOKS_READ.path(book_id)
+            elif chapter_id is not None and not chapter_checked:
+                exists = CHAPTERS_READ.path(chapter_id)
+            return await _scoped_search(deps, query, page, count, path, exists)
         # Otherwise every result inside a book or chapter in the grant is in it: BookStack's
         # own paging and total apply.
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
@@ -214,7 +219,9 @@ def _hits(body: Any) -> tuple[list[dict[str, Any]], int]:
     return hits, int(body.get("total") or 0)
 
 
-async def _scoped_search(deps: Deps, query: str, page: int, count: int, path: str) -> SearchResults:
+async def _scoped_search(
+    deps: Deps, query: str, page: int, count: int, path: str, exists: str | None = None
+) -> SearchResults:
     """Search `path` (everything, or one book or chapter) with a grant set: results outside it
     are left out.
 
@@ -235,6 +242,10 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int, path: st
             path, {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
         )
         items, raw_total = _hits(body)
+        if raw_page == 1 and raw_total == 0 and exists is not None:
+            # As in an unscoped search: a book or chapter that is missing or hidden from the
+            # API user gives no results; reading it fails for those.
+            await deps.client.get_json(exists)
         kept += [item for item in items if deps.scope.search_hit_in_scope(item, books)]
         if len(kept) > wanted:
             break

@@ -214,3 +214,19 @@ async def test_list_images_finds_a_page_granted_on_its_own(
     async with Client(make_server(tools=[list_images], toolsets="files", scope=scope)) as mcp:
         result = await mcp.call_tool("list_images", {})
     assert [i["id"] for i in result.structured_content["images"]] == [42]
+
+
+async def test_search_in_a_missing_book_fails_under_item_entries(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add("GET", "/api/search/book/12", {"data": [], "total": 0})
+    grant_library.add(
+        "GET",
+        "/api/books/12",
+        {"error": {"code": 404, "message": "The requested resource could not be found."}},
+        status=404,
+    )
+    scope = Scope([grant("book", 12, "r"), grant("page", 42, "")], bookstack_client)
+    async with Client(make_server(tools=[search], scope=scope)) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", "book_id": 12}, raise_on_error=False)
+    assert result.is_error
