@@ -51,6 +51,7 @@ def make_templates() -> jinja2.Environment:
         undefined=jinja2.StrictUndefined,
     )
     env.filters["utc"] = _utc
+    env.filters["iso"] = _iso
     return env
 
 
@@ -59,12 +60,17 @@ def _utc(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _iso(timestamp: int) -> str:
+    """A store time (Unix seconds) as `2026-12-20T14:05:09Z`."""
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
     """Register every `/admin` route with `mcp.custom_route`; pages that need a sign-in run
     through `security.guarded`, the others through `security.run`. Only for the HTTP transport
     with the accounts store. The catch-all for unknown `/admin` paths comes last, so register
     new routes in here, before it."""
-    from bookstack_mcp.ui import auth_views, grant_views
+    from bookstack_mcp.ui import admin_views, auth_views, grant_views
     from bookstack_mcp.ui.security import not_found, public_origin
 
     if ui.settings.transport != "http" or ui.settings.db_path is None:
@@ -75,7 +81,11 @@ def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
             "BOOKSTACK_MCP_PUBLIC_URL must be the server's base URL (scheme, host and port) "
             "for the web UI"
         )
-    for path, methods, endpoint in [*auth_views.routes(ui), *grant_views.routes(ui)]:
+    for path, methods, endpoint in [
+        *auth_views.routes(ui),
+        *grant_views.routes(ui),
+        *admin_views.routes(ui),
+    ]:
         mcp.custom_route(path, methods=methods, include_in_schema=False)(endpoint)
     mcp.custom_route(f"{UI_PREFIX}/{{rest:path}}", methods=_ANY_METHOD, include_in_schema=False)(
         not_found(ui)

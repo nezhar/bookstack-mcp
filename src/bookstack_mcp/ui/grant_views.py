@@ -14,9 +14,8 @@ issuing, rotating and revoking a grant's token.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -30,7 +29,6 @@ from bookstack_mcp.accounts.grants import (
     NAME_MAX,
     TOKEN_LIFETIMES_DAYS,
     EntryEdit,
-    check_entries_within,
     check_grant_name,
     entry_key,
     picker_scope,
@@ -38,8 +36,23 @@ from bookstack_mcp.accounts.grants import (
 from bookstack_mcp.accounts.store import Grant, GrantChanged, LimitReached, StoreError
 from bookstack_mcp.accounts.tokens import new_grant_token, token_hash
 from bookstack_mcp.client import BookStackError, BookStackNotFound
-from bookstack_mcp.config import GrantEntry, GrantKind, Rights
-from bookstack_mcp.scope import GrantLayer, Scope
+from bookstack_mcp.config import GrantEntry
+from bookstack_mcp.scope import Scope
+from bookstack_mcp.ui.entries import (
+    KIND_NAMES,
+    NOT_GRANTABLE,
+    TOO_MANY_READS,
+    UNREADABLE,
+    back_query,
+    browse_level,
+    detail,
+    entry_problems,
+    entry_rows,
+    form_kind,
+    form_version,
+    query_level,
+    reads_for,
+)
 from bookstack_mcp.ui.security import (
     Endpoint,
     Signed,
@@ -49,25 +62,16 @@ from bookstack_mcp.ui.security import (
     redirect,
     render,
 )
-from bookstack_mcp.ui.tree import (
-    Reads,
-    TooManyReads,
-    TreeLevel,
-    level_query,
-    resolve_item,
-    rights_on,
-    tree_level,
-)
+from bookstack_mcp.ui.tree import TooManyReads, TreeLevel, resolve_item
 
 if TYPE_CHECKING:
     from bookstack_mcp.ui.app import Ui
 
-__all__ = ["GRANTS_PATH", "NOT_GRANTABLE", "routes"]
+__all__ = ["ALL_GRANTS_PATH", "GRANTS_PATH", "NOT_GRANTABLE", "routes"]
 
 GRANTS_PATH = "/admin/grants"
-NOT_GRANTABLE = "No such item, or outside what you may grant."
+ALL_GRANTS_PATH = "/admin/all-grants"
 REVOKED = "This grant is revoked: it cannot be changed, issued or rotated."
-UNREADABLE = "BookStack could not be read. Try again in a moment."
 CHANGED = (
     "The grant changed meanwhile (in another tab or window): nothing was saved. "
     "Check it below and try again."
@@ -76,71 +80,6 @@ TOKEN_STALE = (
     "This grant's token was already issued or rotated, or the grant changed meanwhile: "  # noqa: S105
     "no new token was made. Check the grant and rotate again if you still need a new token."
 )
-TOO_MANY_READS = (
-    "Too many BookStack reads from your grant pages in the last minute: nothing was saved. "
-    "Wait a minute and try again."
-)
-
-
-def _reads(ui: Ui, user_id: int) -> Reads:
-    """BookStack reads for one request, each counted against the user's `ReadLimit`."""
-    return Reads(ui.client, lambda: ui.reads.take(user_id))
-
-
-BROWSE_TOO_MANY_READS = (
-    "Too many BookStack reads from your grant pages in the last minute. "
-    "Wait a minute and browse again."
-)
-_LEVEL_KINDS = ("shelf", "book", "chapter")
-_OFFSET_MAX = 1_000_000
-
-
-def _parse_level(params: Mapping[str, Sequence[str]]) -> dict[str, int] | None:
-    """The picker level a query names: `shelf`, `book` or `chapter` with an id, or the root
-    (`browse`, with an `offset` of at most `_OFFSET_MAX`); `None` without any of them. Raises
-    `HTTPException(400)` for anything else (two levels, a repeated key, a bad number)."""
-    if any(len(values) != 1 for values in params.values()):
-        raise HTTPException(400)
-    given = [kind for kind in _LEVEL_KINDS if kind in params]
-    if not given and "browse" not in params and "offset" not in params:
-        return None
-    if len(given) > 1 or (given and "offset" in params):
-        raise HTTPException(400)
-    if given:
-        return {given[0]: parse_id(params[given[0]][0])}
-    text = params.get("offset", ["0"])[0]
-    offset = 0 if text == "0" else parse_id(text)
-    if offset > _OFFSET_MAX:
-        raise HTTPException(400)
-    return {"offset": offset}
-
-
-def _query_level(request: Request) -> dict[str, int] | None:
-    params = request.query_params
-    return _parse_level({key: params.getlist(key) for key in params})
-
-
-def _back(signed: Signed) -> str:
-    """Where an add from the picker returns to: the level in the form field `at` (`shelf=3`),
-    rebuilt from its numbers; empty when it names none or is malformed."""
-    try:
-        level = _parse_level(parse_qs(signed.form.get("at", ""), keep_blank_values=True))
-    except HTTPException:
-        return ""
-    return f"?{level_query(**level)}#browse" if level is not None else ""
-
-
-def _form_version(signed: Signed) -> int:
-    """The grant version the form was made from (hidden field `version`); 400 without one."""
-    return parse_id(signed.form.get("version", ""))
-
-
-_KIND_NAMES = {"shelf": "Shelf", "book": "Book", "chapter": "Chapter", "page": "Page"}
-
-
-def _detail(entries: Sequence[GrantEntry]) -> str:
-    """Entries as the audit log keeps them: `kind:id=rights`, nothing else."""
-    return ",".join(str(entry) for entry in entries)
 
 
 def _grant_path(grant_id: int) -> str:
@@ -196,17 +135,7 @@ async def _browse(
     own: Sequence[GrantEntry] = ()
     if user.role != "admin":
         own, _labels = await ui.store.allowance(user.id)
-    try:
-        found = await tree_level(
-            ui.client, scope, **level, own_entries=own, reads=_reads(ui, user.id)
-        )
-    except BookStackNotFound:
-        return None, NOT_GRANTABLE
-    except TooManyReads:
-        return None, BROWSE_TOO_MANY_READS
-    except BookStackError:
-        return None, UNREADABLE
-    return found, None
+    return await browse_level(ui, user.id, scope, level, own=own)
 
 
 async def _editor(
@@ -221,17 +150,6 @@ async def _editor(
     browse_message: str | None = None
     if browse is not None and grant.revoked_at is None:
         level, browse_message = await _browse(ui, signed, browse)
-    rows = [
-        {
-            "kind": entry.kind,
-            "kind_name": _KIND_NAMES[entry.kind],
-            "id": entry.id,
-            "key": entry_key(entry.kind, entry.id),
-            "label": grant.labels.get(entry_key(entry.kind, entry.id), ""),
-            "rights": entry.rights,
-        }
-        for entry in grant.entries
-    ]
     return render(
         ui,
         "grant.html",
@@ -239,8 +157,8 @@ async def _editor(
         title=grant.name,
         grant=grant,
         state=grant.state(ui.store.now()),
-        entries=rows,
-        kinds=[(kind, _KIND_NAMES[kind]) for kind in GRANT_KINDS],
+        entries=entry_rows(grant.entries, grant.labels),
+        kinds=[(kind, KIND_NAMES[kind]) for kind in GRANT_KINDS],
         lifetimes=TOKEN_LIFETIMES_DAYS,
         default_lifetime=DEFAULT_LIFETIME_DAYS,
         max_entries=MAX_ENTRIES,
@@ -248,6 +166,8 @@ async def _editor(
         level=level,
         browse_message=browse_message,
         added={entry_key(entry.kind, entry.id) for entry in grant.entries},
+        editor_path=_grant_path(grant.id),
+        editor_version=grant.version,
     )
 
 
@@ -297,7 +217,7 @@ async def _set_entries(
         return await _reload(ui, signed, grant, _FULL)
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
-    await ui.store.audit(signed.user.id, "grant_updated", f"grant:{grant.id}", _detail(entries))
+    await ui.store.audit(signed.user.id, "grant_updated", f"grant:{grant.id}", detail(entries))
     return redirect(_grant_path(grant.id) + back)
 
 
@@ -305,12 +225,9 @@ async def _add(ui: Ui, request: Request, signed: Signed) -> Response:
     grant = await _grant(ui, request, signed)
     if grant.revoked_at is not None:
         return await _editor(ui, signed, grant, messages=[REVOKED])
-    typed = signed.form.get("kind", "")
-    if typed not in GRANT_KINDS:
-        raise HTTPException(400)
-    kind: GrantKind = typed
+    kind = form_kind(signed)
     item_id = parse_id(signed.form.get("id", ""))
-    if _form_version(signed) != grant.version:
+    if form_version(signed) != grant.version:
         return await _editor(ui, signed, grant, messages=[CHANGED])
     if any(entry.kind == kind and entry.id == item_id for entry in grant.entries):
         message = "That item is already in the grant: change its rights in the table."
@@ -318,7 +235,7 @@ async def _add(ui: Ui, request: Request, signed: Signed) -> Response:
     if len(grant.entries) >= MAX_ENTRIES:
         return await _editor(ui, signed, grant, messages=[_FULL])
     scope = await picker_scope(ui.env_scope, ui.store, signed.user)
-    reader = _reads(ui, signed.user.id)
+    reader = reads_for(ui, signed.user.id)
     try:
         label, _rights = await resolve_item(ui.client, scope, kind, item_id, read=reader)
     except BookStackNotFound:
@@ -330,14 +247,14 @@ async def _add(ui: Ui, request: Request, signed: Signed) -> Response:
     entry = GrantEntry(kind=kind, id=item_id, rights=frozenset({"r"}))
     labels = {**grant.labels, entry_key(kind, item_id): label}
     entries = (*grant.entries, entry)
-    return await _set_entries(ui, signed, grant, entries, labels, back=_back(signed))
+    return await _set_entries(ui, signed, grant, entries, labels, back=back_query(signed))
 
 
 async def _save(ui: Ui, request: Request, signed: Signed) -> Response:
     grant = await _grant(ui, request, signed)
     if grant.revoked_at is not None:
         return await _editor(ui, signed, grant, messages=[REVOKED])
-    if _form_version(signed) != grant.version:
+    if form_version(signed) != grant.version:
         return await _editor(ui, signed, grant, messages=[CHANGED])
     try:
         entries = EntryEdit(signed.form).apply(grant.entries)
@@ -347,30 +264,15 @@ async def _save(ui: Ui, request: Request, signed: Signed) -> Response:
         )
     if tuple(entries) == grant.entries:
         return redirect(_grant_path(grant.id))
-    reader = _reads(ui, signed.user.id)
-    picker: Scope | None = None
-    # What the new entries give, within the env grant: the allowance is left out, as it is
-    # what the entries are checked against.
-    given = ui.env_scope.narrowed([GrantLayer(tuple(entries), source="grant")])
+    user = signed.user
 
-    async def rights(scope: Scope, kind: GrantKind, item_id: int) -> Rights | None:
-        try:
-            item = {} if kind in ("book", "shelf") else await reader(kind, item_id)
-        except BookStackNotFound:
-            return None
-        return await rights_on(scope, kind, item_id, item)
-
-    async def grantable(kind: GrantKind, item_id: int) -> Rights | None:
-        nonlocal picker
-        if picker is None:
-            picker = await picker_scope(ui.env_scope, ui.store, signed.user)
-        return await rights(picker, kind, item_id)
-
-    async def granted(kind: GrantKind, item_id: int) -> Rights | None:
-        return await rights(given, kind, item_id)
+    async def picker() -> Scope:
+        return await picker_scope(ui.env_scope, ui.store, user)
 
     try:
-        problems = await check_entries_within(grant.entries, entries, grantable, granted)
+        # What the new entries give is read within the env grant: the allowance is left out,
+        # as it is what the entries are checked against.
+        problems = await entry_problems(ui, user.id, picker, grant.entries, entries, source="grant")
     except TooManyReads:
         return await _editor(ui, signed, grant, messages=[TOO_MANY_READS])
     except BookStackError:
@@ -386,7 +288,7 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
     grant = await _grant(ui, request, signed)
     if grant.revoked_at is not None:
         return await _editor(ui, signed, grant, messages=[REVOKED])
-    if _form_version(signed) != grant.version:
+    if form_version(signed) != grant.version:
         return await _editor(ui, signed, grant, messages=[TOKEN_STALE])
     now = ui.store.now()
     draft = grant.state(now) == "draft"
@@ -418,7 +320,7 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
     action = "grant_rotated" if rotate else "grant_issued"
-    await ui.store.audit(signed.user.id, action, f"grant:{grant.id}", _detail(grant.entries))
+    await ui.store.audit(signed.user.id, action, f"grant:{grant.id}", detail(grant.entries))
     public = (ui.settings.public_url or "").rstrip("/")
     # 200 with the token in the body, never a redirect: shown this once (`run` sends
     # `Cache-Control: no-store`), never stored nor logged.
@@ -440,7 +342,7 @@ async def _revoke(ui: Ui, request: Request, signed: Signed) -> Response:
     if await ui.store.revoke_grant(grant.id, by=signed.user.id):
         await ui.store.audit(signed.user.id, "grant_revoked", f"grant:{grant.id}")
     if grant.owner_id != signed.user.id:
-        return redirect(GRANTS_PATH)  # an admin's; the editor would be 404 for them
+        return redirect(ALL_GRANTS_PATH)  # an admin's; the editor would be 404 for them
     return redirect(_grant_path(grant.id))
 
 
@@ -452,7 +354,7 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
 
     async def editor(request: Request, signed: Signed) -> Response:
         grant = await _grant(ui, request, signed)
-        return await _editor(ui, signed, grant, browse=_query_level(request))
+        return await _editor(ui, signed, grant, browse=query_level(request))
 
     async def add(request: Request, signed: Signed) -> Response:
         return await _add(ui, request, signed)

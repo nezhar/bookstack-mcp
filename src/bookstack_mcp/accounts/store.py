@@ -27,10 +27,13 @@ __all__ = [
     "MAX_ENTRIES",
     "MAX_OPEN_GRANTS",
     "ActiveGrant",
+    "Allowance",
+    "AllowanceChanged",
     "AuditRow",
     "Grant",
     "GrantChanged",
     "Inspection",
+    "LastAdmin",
     "LimitReached",
     "Role",
     "Session",
@@ -79,7 +82,18 @@ class GrantChanged(StoreError):
 
 
 class LimitReached(StoreError):
-    """A user's open grants or a grant's entries would pass their limit."""
+    """A user's open grants or a grant's or allowance's entries would pass their limit."""
+
+
+class AllowanceChanged(StoreError):
+    """The allowance's version is not the one the caller read: it changed meanwhile."""
+
+
+class LastAdmin(StoreError):
+    """The change would leave no enabled admin."""
+
+    def __init__(self) -> None:
+        super().__init__("the last enabled admin cannot be disabled or demoted")
 
 
 @dataclass(frozen=True)
@@ -128,6 +142,14 @@ class ActiveGrant:
     entries: tuple[GrantEntry, ...]
     allowance: tuple[GrantEntry, ...] | None
     expires_at: int
+
+
+@dataclass(frozen=True)
+class Allowance:
+    entries: tuple[GrantEntry, ...]
+    labels: Mapping[str, str]
+    version: int
+    """0 while the user has none; raised by every `set_allowance`."""
 
 
 @dataclass(frozen=True)
@@ -467,7 +489,14 @@ class Store:
 
         await self._run(work)
 
-    async def reset_password(self, user_id: int, password_hash: str, *, by: int | None) -> None:
+    async def reset_password(
+        self,
+        user_id: int,
+        password_hash: str,
+        *,
+        by: int | None,
+        must_change_password: bool = False,
+    ) -> None:
         """Set a new password, end the user's sessions and audit it, in one transaction."""
 
         def work(conn: sqlite3.Connection) -> None:
@@ -476,43 +505,82 @@ class Store:
                 self._require_user(conn, user_id)
                 self._require_user(conn, by)
                 conn.execute(
-                    "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
-                    (password_hash, user_id),
+                    "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
+                    (password_hash, int(must_change_password), user_id),
                 )
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 self._audit_in(conn, now, by, "password_reset", f"user:{user_id}")
 
         await self._run(work)
 
-    async def set_role(self, user_id: int, role: Role) -> None:
+    @staticmethod
+    def _keep_an_admin(conn: sqlite3.Connection, user_id: int) -> None:
+        """Raise `LastAdmin` when `user_id` is the only enabled admin; also `StoreError` for
+        a missing user. Inside the change's transaction, so two admins changing each other at
+        once cannot both pass."""
+        row = conn.execute("SELECT role, disabled FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            raise StoreError("no such user")
+        if row["role"] != "admin" or row["disabled"]:
+            return
+        admins = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+        ).fetchone()[0]
+        if admins <= 1:
+            raise LastAdmin
+
+    async def set_role(self, user_id: int, role: Role, *, by: int | None = None) -> None:
+        """Change a user's role and audit it (`role_changed`, the new role), in one
+        transaction. Raises `LastAdmin` when it would demote the last enabled admin."""
+
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn, "set role"):
+                self._require_user(conn, by)
+                if role != "admin":
+                    self._keep_an_admin(conn, user_id)
+                else:
+                    self._require_user(conn, user_id)
                 conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+                self._audit_in(conn, now, by, "role_changed", f"user:{user_id}", role)
 
         await self._run(work)
 
     async def disable_user(self, user_id: int, *, by: int | None) -> int:
-        """Disable a user, revoke their open grants, end their sessions; returns grants revoked."""
+        """Disable a user, revoke their open grants, end their sessions and audit it
+        (`user_disabled`, with the number of grants revoked), in one transaction; returns the
+        grants revoked. Raises `LastAdmin` for the last enabled admin."""
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
             with self._tx(conn, "disable user"):
                 self._require_user(conn, by)
+                self._keep_an_admin(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 1 WHERE id = ?", (user_id,))
                 revoked = conn.execute(
                     "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
-                    " updated_at = ? WHERE owner_id = ? AND revoked_at IS NULL",
+                    " updated_at = ?, version = version + 1"
+                    " WHERE owner_id = ? AND revoked_at IS NULL",
                     (now, by, now, user_id),
                 ).rowcount
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                self._audit_in(
+                    conn, now, by, "user_disabled", f"user:{user_id}", f"{revoked} grants revoked"
+                )
                 return revoked
 
         return await self._run(work)
 
-    async def enable_user(self, user_id: int) -> None:
+    async def enable_user(self, user_id: int, *, by: int | None = None) -> None:
+        """Enable a user and audit it; their revoked grants stay revoked."""
+
         def work(conn: sqlite3.Connection) -> None:
+            now = self.now()
             with self._tx(conn, "enable user"):
+                self._require_user(conn, by)
+                self._require_user(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 0 WHERE id = ?", (user_id,))
+                self._audit_in(conn, now, by, "user_enabled", f"user:{user_id}")
 
         await self._run(work)
 
@@ -525,34 +593,57 @@ class Store:
         labels: Mapping[str, str],
         *,
         by: int | None,
-    ) -> None:
-        def work(conn: sqlite3.Connection) -> None:
+        version: int | None = None,
+    ) -> int:
+        """Replace a user's allowance and audit it (`allowance_set`, with the entries), in one
+        transaction; returns its new version. With `version` (0: none yet), raises
+        `AllowanceChanged` unless the allowance is still at that version. Raises
+        `LimitReached` past `MAX_ENTRIES` entries."""
+        if len(entries) > MAX_ENTRIES:
+            raise LimitReached(f"at most {MAX_ENTRIES} entries")
+
+        def work(conn: sqlite3.Connection) -> int:
             now = self.now()
             with self._tx(conn, "set allowance"):
                 self._require_user(conn, user_id)
                 self._require_user(conn, by)
+                row = conn.execute(
+                    "SELECT version FROM allowances WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                current: int = row["version"] if row else 0
+                if version is not None and current != version:
+                    raise AllowanceChanged("the allowance changed meanwhile")
                 conn.execute(
-                    "INSERT INTO allowances (user_id, entries, labels, updated_at, updated_by)"
-                    " VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET"
+                    "INSERT INTO allowances (user_id, entries, labels, updated_at, updated_by,"
+                    " version) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT(user_id) DO UPDATE SET"
                     " entries = excluded.entries, labels = excluded.labels,"
-                    " updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    " updated_at = excluded.updated_at, updated_by = excluded.updated_by,"
+                    " version = allowances.version + 1",
                     (user_id, _join(entries), _labels(labels), now, by),
                 )
+                self._audit_in(conn, now, by, "allowance_set", f"user:{user_id}", _join(entries))
+                return current + 1
 
-        await self._run(work)
+        return await self._run(work)
 
-    async def allowance(self, user_id: int) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
-        def work(conn: sqlite3.Connection) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
+    async def allowance_record(self, user_id: int) -> Allowance:
+        def work(conn: sqlite3.Connection) -> Allowance:
             row = conn.execute(
-                "SELECT entries, labels FROM allowances WHERE user_id = ?", (user_id,)
+                "SELECT entries, labels, version FROM allowances WHERE user_id = ?", (user_id,)
             ).fetchone()
-            return (
-                (_entries(row["entries"]), MappingProxyType(json.loads(row["labels"])))
-                if row
-                else ((), MappingProxyType({}))
+            if row is None:
+                return Allowance((), MappingProxyType({}), 0)
+            return Allowance(
+                _entries(row["entries"]),
+                MappingProxyType(json.loads(row["labels"])),
+                row["version"],
             )
 
         return await self._run(work)
+
+    async def allowance(self, user_id: int) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
+        record = await self.allowance_record(user_id)
+        return record.entries, record.labels
 
     # grants
 

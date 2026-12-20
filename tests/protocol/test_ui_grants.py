@@ -437,7 +437,7 @@ async def test_admins_revoke_any_grant_but_edit_only_their_own(ui: UiClient) -> 
     )
     assert added.status_code == 404
     revoked = await ui.post(f"/admin/grants/{theirs.id}/revoke", {}, from_page="/admin/grants")
-    assert revoked.status_code == 303 and revoked.headers["location"] == "/admin/grants"
+    assert revoked.status_code == 303 and revoked.headers["location"] == "/admin/all-grants"
     grant = await ui.store.grant(theirs.id)
     assert grant is not None and grant.revoked_by is not None
     rows = await ui.store.audit_rows(offset=0, count=1)
@@ -530,7 +530,11 @@ async def test_every_change_is_audited_without_names_or_tokens(
     assert token
     await issue(ui, grant_id, verb="rotate")
     await ui.post(f"/admin/grants/{grant_id}/revoke", {}, from_page=f"/admin/grants/{grant_id}")
-    rows = [r for r in await ui.store.audit_rows(offset=0, count=50) if r.action != "login"]
+    rows = [
+        r
+        for r in await ui.store.audit_rows(offset=0, count=50)
+        if r.action not in ("login", "allowance_set")
+    ]
     target = f"grant:{grant_id}"
     assert [(r.action, r.target, r.detail, r.actor_id) for r in reversed(rows)] == [
         ("grant_created", target, "", 1),

@@ -14,7 +14,9 @@ from bookstack_mcp.accounts.migrations import MIGRATIONS
 from bookstack_mcp.accounts.store import (
     MAX_ENTRIES,
     MAX_OPEN_GRANTS,
+    AllowanceChanged,
     GrantChanged,
+    LastAdmin,
     LimitReached,
     Store,
     StoreError,
@@ -509,3 +511,74 @@ async def test_migration_2_gives_old_grants_a_version(tmp_path: Path) -> None:
         assert grant is not None and grant.version == 1
     finally:
         await store.close()
+
+
+async def test_the_last_enabled_admin_cannot_be_disabled_or_demoted(store: Store) -> None:
+    alice = await store.create_user("alice", "h", role="admin", must_change_password=False)
+    with pytest.raises(LastAdmin):
+        await store.disable_user(alice.id, by=alice.id)
+    with pytest.raises(LastAdmin):
+        await store.set_role(alice.id, "user", by=alice.id)
+    kept = await store.user(alice.id)
+    assert kept is not None and kept.role == "admin" and not kept.disabled
+    assert await store.audit_rows(offset=0, count=5) == []
+    carol = await store.create_user("carol", "h", role="admin", must_change_password=False)
+    await store.disable_user(carol.id, by=alice.id)
+    with pytest.raises(LastAdmin):  # a disabled admin does not count
+        await store.set_role(alice.id, "user", by=alice.id)
+    await store.enable_user(carol.id, by=alice.id)
+    await store.set_role(alice.id, "user", by=carol.id)
+    with pytest.raises(LastAdmin):
+        await store.disable_user(carol.id, by=carol.id)
+    demoted = await store.user(alice.id)
+    assert demoted is not None and demoted.role == "user"
+
+
+async def test_user_changes_are_audited_in_their_transaction(store: Store) -> None:
+    alice = await store.create_user("alice", "h", role="admin", must_change_password=False)
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    for name in ("a", "b"):
+        await store.create_grant(bob.id, name)
+    await store.set_role(bob.id, "admin", by=alice.id)
+    await store.set_role(bob.id, "user", by=alice.id)
+    assert await store.disable_user(bob.id, by=alice.id) == 2
+    await store.enable_user(bob.id, by=alice.id)
+    await store.set_allowance(bob.id, parse_grant("book:1=r,page:4="), {}, by=alice.id)
+    rows = await store.audit_rows(offset=0, count=10)
+    target = f"user:{bob.id}"
+    assert [(r.actor_id, r.action, r.target, r.detail) for r in reversed(rows)] == [
+        (alice.id, "role_changed", target, "admin"),
+        (alice.id, "role_changed", target, "user"),
+        (alice.id, "user_disabled", target, "2 grants revoked"),
+        (alice.id, "user_enabled", target, ""),
+        (alice.id, "allowance_set", target, "book:1=r,page:4="),
+    ]
+    with pytest.raises(StoreError, match="no such user"):
+        await store.disable_user(99, by=alice.id)
+    with pytest.raises(StoreError, match="no such user"):
+        await store.set_role(99, "user", by=alice.id)
+
+
+async def test_allowances_have_versions(store: Store) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    none = await store.allowance_record(bob.id)
+    assert (none.entries, dict(none.labels), none.version) == ((), {}, 0)
+    await store.set_allowance(bob.id, parse_grant("book:1=r"), {"book:1": "A"}, by=None, version=0)
+    first = await store.allowance_record(bob.id)
+    assert first.version == 1 and dict(first.labels) == {"book:1": "A"}
+    with pytest.raises(AllowanceChanged):
+        await store.set_allowance(bob.id, (), {}, by=None, version=0)
+    await store.set_allowance(bob.id, (), {}, by=None, version=1)
+    assert (await store.allowance_record(bob.id)).version == 2
+    await store.set_allowance(bob.id, parse_grant("book:2=r"), {}, by=None)  # no check
+    assert (await store.allowance_record(bob.id)).version == 3
+    many = parse_grant(",".join(f"book:{n}=r" for n in range(1, MAX_ENTRIES + 2)))
+    with pytest.raises(LimitReached):
+        await store.set_allowance(bob.id, many, {}, by=None)
+
+
+async def test_a_reset_may_force_a_password_change(store: Store) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    await store.reset_password(bob.id, "new-hash", by=None, must_change_password=True)
+    changed = await store.user(bob.id)
+    assert changed is not None and changed.must_change_password

@@ -25,47 +25,7 @@
 <p class="notice">Changes apply to the token from its next request.</p>
 {% endif %}
 <h2>Items</h2>
-{% if entries %}
-<p>Rights: r read, c create inside, u update, d delete; c, u and d include r. An item with no right ticked is hidden, with whatever inside it has no entry of its own.</p>
-<form method="post" action="/admin/grants/{{ grant.id }}/entries">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<input type="hidden" name="version" value="{{ grant.version }}">
-<table>
-<thead>
-<tr><th scope="col">Item</th><th scope="col">Name when added</th><th scope="col">r</th><th scope="col">c</th><th scope="col">u</th><th scope="col">d</th><th scope="col">Remove</th></tr>
-</thead>
-<tbody>
-{% for entry in entries %}
-<tr>
-<td>{{ entry.kind_name }} {{ entry.id }}<input type="hidden" name="entry:{{ entry.key }}" value="1"></td>
-<td>{{ entry.label }}</td>
-{% for right in "rcud" %}
-<td>{% if not (right == "c" and entry.kind == "page") %}<input type="checkbox" name="right:{{ entry.key }}:{{ right }}" value="1" aria-label="{{ right }} on {{ entry.kind }} {{ entry.id }}"{% if right in entry.rights %} checked{% endif %}>{% endif %}</td>
-{% endfor %}
-<td><input type="checkbox" name="remove:{{ entry.key }}" value="1" aria-label="Remove {{ entry.kind }} {{ entry.id }}"></td>
-</tr>
-{% endfor %}
-</tbody>
-</table>
-<p><button type="submit">Save rights</button></p>
-</form>
-{% else %}
-<p>No items yet.</p>
-{% endif %}
-<h3>Add by id</h3>
-<form method="post" action="/admin/grants/{{ grant.id }}/add" class="stack">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<input type="hidden" name="version" value="{{ grant.version }}">
-<label for="kind">Kind</label>
-<select id="kind" name="kind">
-{% for value, label in kinds %}
-<option value="{{ value }}">{{ label }}</option>
-{% endfor %}
-</select>
-<label for="item-id">Id</label>
-<input id="item-id" name="id" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="18" required>
-<button type="submit">Add (read only)</button>
-</form>
+{% include "_entries.html" %}
 <p>A grant holds at most {{ max_entries }} items.</p>
 {% include "_browse.html" %}
 <h2>Token</h2>

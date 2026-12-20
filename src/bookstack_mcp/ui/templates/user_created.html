@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="notice" role="alert">Copy this password now: it is shown only this once. Hand it to {{ target.username }} over a safe channel; they must change it at their first sign-in.</p>
+<p>User: {{ target.username }} ({{ target.role }})</p>
+<p>One-time password: <code id="initial-password">{{ password }}</code></p>
+{% if target.role == "user" and created %}
+<p>{{ target.username }} can grant nothing yet: <a href="/admin/users/{{ target.id }}/allowance">set their allowance</a>.</p>
+{% endif %}
+<p><a href="/admin/users">Back to the users</a></p>
+{% endblock %}

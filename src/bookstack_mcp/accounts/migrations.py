@@ -63,6 +63,11 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE grants ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
     """,
+    # 3: a version per allowance, the same way: an edit made from an allowance page that is
+    # out of date is refused. A user without an allowance row is at version 0.
+    """
+    ALTER TABLE allowances ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+    """,
 )
 
 

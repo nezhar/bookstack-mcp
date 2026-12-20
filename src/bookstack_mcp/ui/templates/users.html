@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+{% if message %}
+<p class="error" role="alert">{{ message }}</p>
+{% endif %}
+<p>Disabling a user revokes all their grants and signs them out; enabling them again does not bring the grants back. A reset password must be changed at the next sign-in. The last enabled admin cannot be disabled or demoted, and nobody can disable, demote or reset themselves here.</p>
+<table>
+<thead>
+<tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Actions</th></tr>
+</thead>
+<tbody>
+{% for row in users %}
+<tr>
+<td>{{ row.username }}{% if row.id == user.id %} (you){% endif %}</td>
+<td>{{ row.role }}</td>
+<td>{% if row.disabled %}disabled{% else %}enabled{% endif %}{% if row.must_change_password %}, must change password{% endif %}</td>
+<td>{{ row.created_at | utc }}</td>
+<td>
+{% if row.id != user.id %}
+<form method="post" action="/admin/users/{{ row.id }}/{% if row.disabled %}enable{% else %}disable{% endif %}" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit"{% if not row.disabled %} class="danger"{% endif %} aria-label="{% if row.disabled %}Enable{% else %}Disable{% endif %} user {{ row.id }}">{% if row.disabled %}Enable{% else %}Disable{% endif %}</button>
+</form>
+<form method="post" action="/admin/users/{{ row.id }}/role" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="role" value="{% if row.role == 'admin' %}user{% else %}admin{% endif %}">
+<button type="submit" aria-label="{% if row.role == 'admin' %}Make user {{ row.id }} a user{% else %}Make user {{ row.id }} an admin{% endif %}">{% if row.role == "admin" %}Make user{% else %}Make admin{% endif %}</button>
+</form>
+<form method="post" action="/admin/users/{{ row.id }}/reset-password" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" aria-label="Reset the password of user {{ row.id }}">Reset password</button>
+</form>
+{% if row.role == "user" %}
+<a href="/admin/users/{{ row.id }}/allowance">Allowance</a>
+{% endif %}
+{% else %}
+<a href="/admin/password">Change your password</a>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<h2>New user</h2>
+<form method="post" action="/admin/users" class="stack">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="username">User name (2 to 64 characters: lower-case letters, digits, '.', '_' and '-')</label>
+<input id="username" name="username" value="{{ typed_name }}" maxlength="64" required autocomplete="off">
+<label for="role">Role</label>
+<select id="role" name="role">
+<option value="user" selected>user</option>
+<option value="admin">admin</option>
+</select>
+<button type="submit">Create user</button>
+</form>
+<p>The new user gets a one-time password, shown once; they must change it at their first sign-in. A user can grant nothing until you set their allowance.</p>
+{% endblock %}
