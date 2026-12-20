@@ -175,8 +175,11 @@ async def rename_page(
     `shelf_ids` is the union; `describe()` lists the first layer. A refusal names the outermost
     layer lacking the right (env, then allowance, then grant) and suggests an entry there
     only: the operator for the env grant (or deletes or read-only mode for the universal
-    layer), an admin for the allowance, the grant's issuer for the grant; a book or shelf
-    outside a narrowed scope is "not in this grant".
+    layer), an admin for the allowance, the grant's issuer for the grant. An inner layer's
+    suggestion holds only rights the outer layers give, and a refused shelf join suggests
+    pinning the book's current rights there; a book or shelf named outside a narrowed scope,
+    and contents a layer hides, name the outermost layer leaving it out the same way (never
+    the hidden item).
   - After reading a page or chapter, check the item: `await deps.scope.require_item("page",
     page, need=...)` (`via=` names the kind that should look missing, e.g. `"attachment"`),
     with `need="u"` before changing the item, `need="c"` before creating content in it, and

@@ -697,6 +697,17 @@ class Scope:
             f"{letters}"
         )
 
+    def _within_outer(
+        self, index: int, per_layer: Sequence[Rights | None], rights: Rights
+    ) -> Rights:
+        """`rights` cut to what the layers outside layer `index` give, so that a suggestion for
+        that layer holds nothing an outer layer would cap (and the issuer's UI would refuse)."""
+        order = _BLAME_ORDER[self._layers[index].source]
+        for layer, held in zip(self._layers, per_layer, strict=True):
+            if _BLAME_ORDER[layer.source] < order:
+                rights = rights & (held or frozenset())
+        return rights
+
     def _blame(self, per_layer: Sequence[Rights | None], need: Right) -> int:
         """The index of the layer a refusal for `need` names: the outermost lacking it."""
         lacking = [i for i, rights in enumerate(per_layer) if rights is None or need not in rights]
@@ -853,17 +864,33 @@ class Scope:
                     rights[book] = met
         return BookRights(rights, maps)
 
-    def _not_in_grant(self, what: str, verb: str, done: str, other: tuple[str, str]) -> ScopeError:
-        """The error for a write to a book or shelf the caller named outside the grant."""
-        if self._narrowed:
+    def _not_in_grant(
+        self,
+        what: str,
+        verb: str,
+        done: str,
+        other: tuple[str, str],
+        per_layer: Sequence[Rights | None],
+    ) -> ScopeError:
+        """The error for a write to a book or shelf the caller named outside the grant, naming
+        the outermost layer leaving it out (`per_layer`: its rights in each layer)."""
+        layer = self._layers[self._blame(per_layer, "r")]
+        if not self._narrowed or layer.source == "env":
             return ScopeError(
-                f"{what} is not in this grant, so it cannot {verb} {other[0]}. Nothing was "
-                f"{done}; use a {other[1]}, or ask for a grant that covers this one."
+                f"{what} is not in this server's grant ({self._variable}), so it cannot {verb} "
+                f"{other[0]}. Nothing was {done}; use a {other[1]}, or ask the server's operator "
+                "to add this one."
             )
+        if layer.source == "allowance":
+            return ScopeError(
+                f"{what} is not in the allowance of the grant's issuer, so it cannot {verb} "
+                f"{other[0]}. Nothing was {done}; use a {other[1]}, or ask an admin to add this "
+                "one to that allowance."
+            )
+        name = f"this grant ({layer.label})" if layer.label else "this grant"
         return ScopeError(
-            f"{what} is not in this server's grant ({self._variable}), so it cannot {verb} "
-            f"{other[0]}. Nothing was {done}; use a {other[1]}, or ask the server's operator to "
-            "add this one."
+            f"{what} is not in {name}, so it cannot {verb} {other[0]}. Nothing was {done}; use a "
+            f"{other[1]}, or ask whoever issued {name} to add this one."
         )
 
     async def require(
@@ -903,7 +930,11 @@ class Scope:
             if need != "r" and via is None:
                 verb, done = _RIGHT_WORDS[need]
                 raise self._not_in_grant(
-                    f"Book {book_id}", verb, done, ("there", f"book the grant allows {verb} in")
+                    f"Book {book_id}",
+                    verb,
+                    done,
+                    ("there", f"book the grant allows {verb} in"),
+                    per_layer,
                 )
             raise not_found(via or "book")
         if need not in rights:
@@ -944,10 +975,11 @@ class Scope:
                 "if that should be allowed."
             )
         where = "on this server" if layer.source == "env" else "through this grant"
+        wanted = self._within_outer(index, per_layer, rights) | {need}
         return ScopeError(
             f"{item} does not allow {verb} {where}: {self._layer_name(layer)} gives "
             f"{format_rights(rights)}, not {need}. Nothing was {done}; "
-            f"{self._fix(layer, kind, item_id, rights | {need})} if that should be allowed."
+            f"{self._fix(layer, kind, item_id, wanted)} if that should be allowed."
         )
 
     def require_shelf(self, shelf_id: int, *, need: Right = "r") -> None:
@@ -965,7 +997,11 @@ class Scope:
             if need != "r":
                 verb, done = _RIGHT_WORDS[need]
                 raise self._not_in_grant(
-                    f"Shelf {shelf_id}", verb, done, ("it", "shelf the grant allows that on")
+                    f"Shelf {shelf_id}",
+                    verb,
+                    done,
+                    ("it", "shelf the grant allows that on"),
+                    per_layer,
                 )
             raise not_found("shelf")
         if need not in rights:
@@ -987,6 +1023,7 @@ class Scope:
         if not layers:
             return
         shelf_books = await self._current_shelf_books()
+        outer_rights = [layer.book_rights(book_id, shelf_books) for layer in self._layers]
         for layer in sorted(layers, key=lambda layer: _BLAME_ORDER[layer.source]):
             current = layer.book_rights(book_id, shelf_books) or frozenset()
             if not (extra := layer.shelves[shelf_id] - current):
@@ -1000,12 +1037,18 @@ class Scope:
                     f"{self._suggest('book', book_id, current | extra)} if that should be "
                     "allowed."
                 )
+            # The env layer may widen at the operator's word; an inner layer gets the book's
+            # rights pinned by a book entry, cut to what the outer layers give.
+            pin = (
+                current | extra
+                if layer.source == "env"
+                else self._within_outer(self._layers.index(layer), outer_rights, current)
+            )
             raise ScopeError(
                 f"Book {book_id} cannot join shelf {shelf_id}: on it, {self._layer_name(layer)} "
                 f"would allow {format_rights(current | extra)} in the book, where it allows only "
                 f"{format_rights(current)} now. Nothing was written; leave the book off this "
-                f"shelf, or {self._fix(layer, 'book', book_id, current | extra)} if that should "
-                "be allowed."
+                f"shelf, or {self._fix(layer, 'book', book_id, pin)} if that should be allowed."
             )
 
     async def require_move_item(
@@ -1183,7 +1226,7 @@ class Scope:
                 "move with it",
                 "move the other pages one by one",
             )
-        hidden = False
+        hidden: _Layer | None = None
         for row in contents:
             row_kind = row.get("type", "page")
             if row_kind not in ("page", "chapter"):
@@ -1193,7 +1236,9 @@ class Scope:
             per_layer = await self._item_layers(row_kind, row)
             rights = _meet(per_layer)
             if rights is None or "r" not in rights:
-                hidden = True
+                hiding = self._layers[self._blame(per_layer, "r")]
+                if hidden is None or _BLAME_ORDER[hiding.source] < _BLAME_ORDER[hidden.source]:
+                    hidden = hiding
                 continue
             if need in rights:
                 continue
@@ -1203,6 +1248,7 @@ class Scope:
             entry = layer.item_entry(row_kind, row)
             entry_kind: GrantKind = entry[0] if entry else "book"
             entry_id = entry[1] if entry else _book_id(row)
+            wanted = self._within_outer(index, per_layer, held) | {need}
             if not self._narrowed:
                 raise ScopeError(
                     f"{kind.capitalize()} {item_id} cannot be {action}: {row_kind} "
@@ -1215,17 +1261,18 @@ class Scope:
                 f"{kind.capitalize()} {item_id} cannot be {action}: {row_kind} {row.get('id')} "
                 f"inside it has an entry without {need} in {self._layer_name(layer)} "
                 f"({entry_kind}:{entry_id}={format_rights(held)}). Nothing was {done}; "
-                f"{instead}, or {self._fix(layer, entry_kind, entry_id, held | {need})}."
+                f"{instead}, or {self._fix(layer, entry_kind, entry_id, wanted)}."
             )
-        if hidden:
+        if hidden is not None:
+            if hidden.source == "allowance":
+                ask = "ask an admin to change the allowance of the grant's issuer."
+            elif hidden.source == "grant":
+                ask = f"ask whoever issued this grant ({self._layer_name(hidden)}) to change it."
+            else:
+                ask = "ask the server's operator to change the grant."
             raise ScopeError(
                 f"{kind.capitalize()} {item_id} cannot be {action}: it holds an item the grant "
-                f"hides, which BookStack would {carried}. Nothing was {done}; {instead}, or "
-                + (
-                    "ask for a grant that does not hide it."
-                    if self._narrowed
-                    else "ask the server's operator to change the grant."
-                )
+                f"hides, which BookStack would {carried}. Nothing was {done}; {instead}, or {ask}"
             )
 
     async def page(
@@ -1248,8 +1295,11 @@ class Scope:
 
     @property
     def readable_shelf_ids(self) -> frozenset[int]:
-        """The shelves with their own entry allowing `r` in every layer."""
-        if not self._entry_layers:
+        """The shelves with their own entry allowing `r` in every layer (none when a universal
+        layer lacks `r`)."""
+        if not self._entry_layers or any(
+            layer.universal and "r" not in layer.everything for layer in self._layers
+        ):
             return frozenset()
         return frozenset.intersection(*(layer.readable_shelf_ids for layer in self._entry_layers))
 

@@ -215,18 +215,40 @@ async def test_the_unscoped_ceiling_refuses_deletes_as_the_operators_choice(
         await unnamed.require(1, need="u")
 
 
-async def test_a_book_outside_a_narrowed_scope_is_not_in_this_grant(
+async def test_outside_a_narrowed_scope_blames_the_outermost_layer_leaving_it_out(
     env_scope: Callable[..., Scope],
 ) -> None:
-    scope = env_scope("book:1=rcu,book:2=rcu").narrowed([layer("book:1=rcu")])
+    scope = env_scope("book:1=rcu,book:2=rcu,book:3=rcu").narrowed(
+        [
+            layer("book:1=rcu,book:3=rcu,book:4=rcu"),
+            layer("book:1=rcu,book:2=rcu,book:4=rcu", "allowance", ""),
+        ]
+    )
     with pytest.raises(ScopeError) as info:
         await scope.require(2, need="c")
     assert str(info.value) == (
-        "Book 2 is not in this grant, so it cannot create there. Nothing was created; use a "
-        "book the grant allows create in, or ask for a grant that covers this one."
+        "Book 2 is not in this grant (grant 7), so it cannot create there. Nothing was created; "
+        "use a book the grant allows create in, or ask whoever issued this grant (grant 7) to "
+        "add this one."
     )
-    with pytest.raises(ScopeError, match=r"^Shelf 3 is not in this grant, so it cannot update"):
+    with pytest.raises(ScopeError) as info:
+        await scope.require(3, need="c")
+    assert str(info.value) == (
+        "Book 3 is not in the allowance of the grant's issuer, so it cannot create there. "
+        "Nothing was created; use a book the grant allows create in, or ask an admin to add "
+        "this one to that allowance."
+    )
+    with pytest.raises(ScopeError) as info:
+        await scope.require(4, need="c")
+    assert str(info.value) == (
+        "Book 4 is not in this server's grant (BOOKSTACK_MCP_GRANT), so it cannot create there. "
+        "Nothing was created; use a book the grant allows create in, or ask the server's "
+        "operator to add this one."
+    )
+    with pytest.raises(ScopeError, match=r"^Shelf 3 is not in this server's grant \(BOOK"):
         scope.require_shelf(3, need="u")
+    with pytest.raises(ScopeError, match=r"^Shelf 3 is not in this grant, so it cannot update"):
+        env_scope(None).narrowed([layer("book:1=r", label="")]).require_shelf(3, need="u")
 
 
 async def test_shelves_need_every_layer(env_scope: Callable[..., Scope]) -> None:
@@ -256,7 +278,7 @@ async def test_a_join_may_not_widen_any_layer(env_scope: Callable[..., Scope]) -
     assert str(info.value) == (
         "Book 1 cannot join shelf 7: on it, grant 7 would allow rcud in the book, where it "
         "allows only rcu now. Nothing was written; leave the book off this shelf, or ask whoever "
-        "issued this grant (grant 7) to add an entry such as book:1=rcud if that should be "
+        "issued this grant (grant 7) to add an entry such as book:1=rcu if that should be "
         "allowed."
     )
     await scope.require_join(2, 6)
@@ -381,5 +403,65 @@ async def test_a_ceiling_without_deletes_blocks_contents_as_the_operators_choice
         await scope.require_contents("book", 1, rows, need="d")
     assert "ask the server's operator to allow deletes" in str(info.value)
     hidden = env_scope(None, allow_delete=True).narrowed([layer("book:1=rcud,page:5=")])
-    with pytest.raises(ScopeError, match=r"ask for a grant that does not hide it"):
+    with pytest.raises(
+        ScopeError, match=r"ask whoever issued this grant \(grant 7\) to change it\.$"
+    ):
         await hidden.require_contents("book", 1, rows, need="d")
+
+
+async def test_a_refused_join_pins_the_books_rights_in_the_layer(
+    env_scope: Callable[..., Scope],
+) -> None:
+    shelves = Shelves(s6=[1], s7=[2])
+    scope = env_scope(None, shelves, allow_delete=True).narrowed(
+        [layer("shelf:6=rcu,shelf:7=rcud"), layer("book:1=rcu,shelf:7=rcud", "allowance", "")]
+    )
+    with pytest.raises(ScopeError) as info:
+        await scope.require_join(1, 7)
+    assert "an entry such as book:1=rcu if" in str(info.value)
+    assert "book:1=rcud" not in str(info.value)
+
+
+async def test_a_suggestion_holds_only_rights_the_outer_layers_give(
+    env_scope: Callable[..., Scope],
+) -> None:
+    scope = env_scope(None, allow_delete=True).narrowed(
+        [layer("book:1=rd"), layer("book:1=ru", "allowance", "")]
+    )
+    with pytest.raises(ScopeError) as info:
+        await scope.require(1, need="u")
+    assert "grant 7 gives rd, not u" in str(info.value)
+    assert "an entry such as book:1=ru if" in str(info.value)
+    contents = env_scope(None, allow_delete=True).narrowed(
+        [layer("book:1=rcud,chapter:4=rc"), layer("book:1=rcud,chapter:4=rud", "allowance", "")]
+    )
+    rows = [{"type": "page", "id": 5, "book_id": 1, "chapter_id": 4}]
+    with pytest.raises(ScopeError) as info:
+        await contents.require_contents("book", 1, rows, need="d")
+    assert "grant 7 (chapter:4=rc)" in str(info.value)
+    assert "an entry such as chapter:4=rd." in str(info.value)
+
+
+async def test_hidden_contents_name_who_can_change_the_hiding_layer(
+    env_scope: Callable[..., Scope],
+) -> None:
+    rows = [{"type": "page", "id": 5, "book_id": 1, "chapter_id": 0}]
+    by_allowance = env_scope(None, allow_delete=True).narrowed(
+        [layer("book:1=rcud"), layer("book:1=rcud,page:5=", "allowance", "")]
+    )
+    with pytest.raises(ScopeError, match=r"ask an admin to change the allowance of the grant's"):
+        await by_allowance.require_contents("book", 1, rows, need="d")
+    by_env = env_scope("book:1=rcud,page:5=").narrowed([layer("book:1=rcud")])
+    with pytest.raises(ScopeError) as info:
+        await by_env.require_contents("book", 1, rows, need="d")
+    assert str(info.value).endswith("ask the server's operator to change the grant.")
+    assert "page" not in str(info.value).lower().replace("pages", "")
+
+
+async def test_a_universal_layer_without_read_reads_no_shelf(
+    env_scope: Callable[..., Scope],
+) -> None:
+    scope = env_scope("shelf:3=r").narrowed(
+        [layer("shelf:3=r"), GrantLayer(None, source="allowance", everything=frozenset())]
+    )
+    assert scope.readable_shelf_ids == frozenset()
