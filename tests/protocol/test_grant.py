@@ -9,8 +9,12 @@ from fastmcp import Client
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import GrantEntry
 from bookstack_mcp.scope import Scope
+from bookstack_mcp.tools.browse import browse
 from bookstack_mcp.tools.edit_page import edit_page
+from bookstack_mcp.tools.images import list_images
 from bookstack_mcp.tools.read_page import read_page
+from bookstack_mcp.tools.recent_changes import recent_changes
+from bookstack_mcp.tools.search import search
 
 from .conftest import FakeBookStack, MakeServer, page
 
@@ -74,3 +78,139 @@ async def test_edit_page_allowed_by_a_chapter_entry(
     assert [r.url.path for r in writes(grant_library)] == ["/api/pages/43"]
     assert refused.is_error
     assert "Book 12 does not allow update" in refused.content[0].text  # type: ignore[union-attr]
+
+
+def hit(item_id: int, book_id: int, kind: str = "page", **fields: object) -> dict[str, object]:
+    return {"type": kind, "id": item_id, "name": f"Hit {item_id}", "book_id": book_id, **fields}
+
+
+async def test_search_in_a_book_filters_carved_out_pages_and_hides_the_total(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add(
+        "GET",
+        "/api/search/book/12",
+        {"data": [hit(42, 12, chapter_id=0), hit(43, 12, chapter_id=0)], "total": 2},
+    )
+    scope = Scope([grant("book", 12, "r"), grant("page", 42, "")], bookstack_client)
+    async with Client(make_server(tools=[search], scope=scope)) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", "book_id": 12})
+    out = result.structured_content
+    assert [r["id"] for r in out["results"]] == [43]
+    assert out["total"] == 1
+    assert not out["has_more"]
+
+
+async def test_search_in_a_book_without_item_entries_keeps_bookstacks_paging(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add(
+        "GET", "/api/search/book/12", {"data": [hit(42, 12, chapter_id=0)], "total": 250}
+    )
+    scope = Scope([grant("book", 12, "r")], bookstack_client)
+    async with Client(make_server(tools=[search], scope=scope)) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", "book_id": 12, "count": 1})
+    assert result.structured_content["total"] == 250
+
+
+async def test_search_in_a_chapter_granted_inside_an_ungranted_book(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add("GET", "/api/chapters/7", {"id": 7, "book_id": 12, "name": "Ch"})
+    grant_library.add(
+        "GET",
+        "/api/search/chapter/7",
+        {"data": [hit(43, 12, chapter_id=7), hit(44, 12, chapter_id=7)], "total": 2},
+    )
+    scope = Scope([grant("chapter", 7, "r"), grant("page", 44, "")], bookstack_client)
+    async with Client(make_server(tools=[search], scope=scope)) as mcp:
+        result = await mcp.call_tool("search", {"query": "x", "chapter_id": 7})
+    assert [r["id"] for r in result.structured_content["results"]] == [43]
+
+
+async def test_browse_book_omits_carved_out_pages_and_chapters(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add(
+        "GET",
+        "/api/books/12",
+        {
+            "id": 12,
+            "name": "B",
+            "slug": "b",
+            "tags": [],
+            "contents": [
+                {"type": "page", "id": 42, "name": "P42", "slug": "p42"},
+                {"type": "page", "id": 45, "name": "P45", "slug": "p45"},
+                {
+                    "type": "chapter",
+                    "id": 7,
+                    "name": "C7",
+                    "slug": "c7",
+                    "pages": [{"id": 43, "name": "P43", "slug": "p43"}],
+                },
+                {
+                    "type": "chapter",
+                    "id": 8,
+                    "name": "C8",
+                    "slug": "c8",
+                    "pages": [
+                        {"id": 46, "name": "P46", "slug": "p46"},
+                        {"id": 47, "name": "P47", "slug": "p47"},
+                    ],
+                },
+            ],
+        },
+    )
+    scope = Scope(
+        [
+            grant("book", 12, "r"),
+            grant("page", 42, ""),
+            grant("chapter", 7, ""),
+            grant("page", 47, ""),
+        ],
+        bookstack_client,
+    )
+    async with Client(make_server(tools=[browse], scope=scope)) as mcp:
+        result = await mcp.call_tool("browse", {"book_id": 12})
+    contents = result.structured_content["contents"]
+    assert [(c["type"], c["id"]) for c in contents] == [("page", 45), ("chapter", 8)]
+    assert [p["id"] for p in contents[1]["pages"]] == [46]
+
+
+async def test_recent_changes_in_a_book_omits_carved_out_pages(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    rows = [
+        {
+            "id": i,
+            "name": f"P{i}",
+            "book_id": 12,
+            "chapter_id": 0,
+            "updated_at": "2026-10-01 10:00:00",
+        }
+        for i in (42, 43)
+    ]
+    grant_library.add("GET", "/api/pages", {"data": rows, "total": 2})
+    scope = Scope([grant("book", 12, "r"), grant("page", 42, "")], bookstack_client)
+    async with Client(make_server(tools=[recent_changes], scope=scope)) as mcp:
+        result = await mcp.call_tool("recent_changes", {"book_id": 12})
+    out = result.structured_content
+    assert [p["page_id"] for p in out["pages"]] == [43]
+    assert out["total"] == 1
+
+
+async def test_list_images_finds_a_page_granted_on_its_own(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    pages = [
+        {"id": 42, "book_id": 12, "chapter_id": 0},
+        {"id": 43, "book_id": 12, "chapter_id": 0},
+    ]
+    images = [{"id": i, "name": f"i{i}", "uploaded_to": i, "type": "gallery"} for i in (42, 43)]
+    grant_library.add("GET", "/api/pages", {"data": pages, "total": 2})
+    grant_library.add("GET", "/api/image-gallery", {"data": images, "total": 2})
+    scope = Scope([grant("page", 42, "r")], bookstack_client)
+    async with Client(make_server(tools=[list_images], toolsets="files", scope=scope)) as mcp:
+        result = await mcp.call_tool("list_images", {})
+    assert [i["id"] for i in result.structured_content["images"]] == [42]

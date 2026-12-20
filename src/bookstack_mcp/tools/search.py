@@ -56,9 +56,9 @@ class SearchResult(BaseModel):
 
 class SearchResults(BaseModel):
     total: int = Field(
-        description="Matching results. With BOOKSTACK_MCP_SCOPE set and no book_id or "
-        "chapter_id, the results in the scope found so far: a lower bound while has_more is "
-        "true or a note says results were not checked."
+        description="Matching results. With a grant set and no book_id or "
+        "chapter_id (or one with chapter or page entries), the results in the grant found so "
+        "far: a lower bound while has_more is true or a note says results were not checked."
     )
     page: int
     count: int
@@ -169,15 +169,19 @@ async def search(
 
     chapter_checked = False
     if deps.scope.active:
-        # Inside a book or chapter in the scope, every result is in the scope: BookStack's
-        # own paging and total apply. Outside it, the answer is that of a missing one.
+        # Outside the grant, a book or chapter gives the answer of a missing one.
         if book_id is not None:
             await deps.scope.require(book_id)
         elif chapter_id is not None:
             await deps.scope.chapter(chapter_id)
             chapter_checked = True
-        else:
-            return await _scoped_search(deps, query, page, count)
+        if book_id is None and chapter_id is None:
+            return await _scoped_search(deps, query, page, count, SEARCH_ALL.path())
+        if deps.scope.has_item_entries:
+            # Entries inside a book can hide some of its results: filter, never pass totals.
+            return await _scoped_search(deps, query, page, count, path)
+        # Otherwise every result inside a book or chapter in the grant is in it: BookStack's
+        # own paging and total apply.
     body = await deps.client.get_json(path, {"query": query, "page": page, "count": count})
     items, total = _hits(body)
     if total == 0:
@@ -189,8 +193,8 @@ async def search(
             await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
     if deps.scope.active:
         # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
-        readable = await deps.scope.readable_books()
-        items = [item for item in items if deps.scope.search_hit_in_scope(item, readable)]
+        books = await deps.scope.book_rights_map()
+        items = [item for item in items if deps.scope.search_hit_in_scope(item, books)]
     results = [_result(item, deps) for item in items]
     return SearchResults(
         total=total,
@@ -210,8 +214,9 @@ def _hits(body: Any) -> tuple[list[dict[str, Any]], int]:
     return hits, int(body.get("total") or 0)
 
 
-async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> SearchResults:
-    """Search everything with `BOOKSTACK_MCP_SCOPE` set: results outside it are left out.
+async def _scoped_search(deps: Deps, query: str, page: int, count: int, path: str) -> SearchResults:
+    """Search `path` (everything, or one book or chapter) with a grant set: results outside it
+    are left out.
 
     `page` and `count` page the results inside the scope. They are found by reading
     BookStack's results from the start, 100 at a time, until the requested page is full and
@@ -221,16 +226,16 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> Searc
     requests ran out first, a note says so. It never gives BookStack's total, which counts
     results outside the scope: comparing it across queries would tell what those contain.
     """
-    readable = await deps.scope.readable_books()
+    books = await deps.scope.book_rights_map()
     wanted = page * count
     kept: list[dict[str, Any]] = []
     capped = False
     for raw_page in range(1, SCOPED_MAX_REQUESTS + 1):
         body = await deps.client.get_json(
-            SEARCH_ALL.path(), {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
+            path, {"query": query, "page": raw_page, "count": SCOPED_PAGE_SIZE}
         )
         items, raw_total = _hits(body)
-        kept += [item for item in items if deps.scope.search_hit_in_scope(item, readable)]
+        kept += [item for item in items if deps.scope.search_hit_in_scope(item, books)]
         if len(kept) > wanted:
             break
         if len(items) < SCOPED_PAGE_SIZE or raw_page * SCOPED_PAGE_SIZE >= raw_total:
@@ -241,11 +246,11 @@ async def _scoped_search(deps: Deps, query: str, page: int, count: int) -> Searc
     notes: list[str] = []
     if capped:
         within = ""
-        if deps.features.scoped_search:
+        if deps.features.scoped_search and path == SEARCH_ALL.path():
             within = ", or search one book in the scope with book_id"
         notes.append(
             f"BookStack has more than {SCOPED_MAX_HITS} results; only the first "
-            f"{SCOPED_MAX_HITS} were checked against BOOKSTACK_MCP_SCOPE, so results in the "
+            f"{SCOPED_MAX_HITS} were checked against the server's grant, so results in the "
             "scope after those are not shown. Narrow the search: add words or a filter such "
             f"as {{type:page}} or [tag]{within}."
         )

@@ -102,10 +102,10 @@ async def recent_changes(
         "book_id": book_id,
     }
     notes: list[str] = []
-    if deps.scope.active and book_id is None:
-        result, notes = await _scoped_pages(deps, filters, count, offset)
-    elif book_id is not None and not await deps.scope.can_read(book_id):
+    if book_id is not None and not await deps.scope.can_read(book_id):
         result = ListPage([], 0)  # what BookStack lists for a book that does not exist
+    elif deps.scope.active and (book_id is None or deps.scope.has_item_entries):
+        result, notes = await _scoped_pages(deps, filters, count, offset)
     else:
         result = await deps.client.list_page(
             PAGES_LIST.path(), count=count, offset=offset, sort="-updated_at", filters=filters
@@ -137,12 +137,10 @@ async def _scoped_pages(
 ) -> tuple[ListPage, list[str]]:
     """The pages matching `filters` in books inside the scope, newest first, paged here,
     and a note when there were too many changes to check them all."""
-    readable = await deps.scope.readable_books()
-    if not readable:
-        return ListPage([], 0), []
+    books = await deps.scope.book_rights_map()
     found = await deps.scope.scan_list(
         PAGES_LIST.path(),
-        keep=lambda row: row.get("book_id") in readable,
+        keep=lambda row: deps.scope.row_readable("page", row, books),
         sort="-updated_at",
         filters=filters,
     )

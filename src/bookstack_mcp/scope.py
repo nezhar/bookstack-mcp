@@ -593,20 +593,33 @@ class Scope:
         await self.require_item("chapter", item, need=need, fresh=fresh)
         return item
 
-    def search_hit_in_scope(self, hit: Mapping[str, Any], readable: frozenset[int]) -> bool:
-        """Whether a `/api/search` hit is in the scope, given `readable_books()`.
+    @property
+    def readable_shelf_ids(self) -> frozenset[int]:
+        """The shelves with their own entry allowing `r`."""
+        return frozenset(shelf for shelf, rights in self._shelves.items() if "r" in rights)
 
-        Pages and chapters by their book, books by their id, shelves only when listed.
-        Anything else is left out.
-        """
-        kind = hit.get("type")
-        if kind == "bookshelf":
-            return "r" in self._shelves.get(_id(hit.get("id")) or 0, frozenset())
+    def row_readable(
+        self, kind: object, row: Mapping[str, Any], books: Mapping[int, Rights]
+    ) -> bool:
+        """Whether a list row or search hit of `kind` (`page`, `chapter`, `book`, `bookshelf` or
+        `shelf`) may be shown, given `book_rights_map()`. A page row without a `chapter_id`
+        field is left out while chapter entries exist and no page entry decides for it (it
+        cannot be resolved without a read)."""
+        if kind in ("bookshelf", "shelf"):
+            return _id(row.get("id")) in self.readable_shelf_ids
         if kind == "book":
-            return _id(hit.get("id")) in readable
-        if kind in ("page", "chapter"):
-            return _book_id(hit) in readable
-        return False
+            return "r" in books.get(_id(row.get("id")) or 0, frozenset())
+        if kind not in ("page", "chapter"):
+            return False
+        if entry := self._item_entry(kind, row):
+            return "r" in entry[2]
+        if kind == "page" and "chapter_id" not in row and self._chapters:
+            return False
+        return "r" in books.get(_book_id(row) or 0, frozenset())
+
+    def search_hit_in_scope(self, hit: Mapping[str, Any], books: Mapping[int, Rights]) -> bool:
+        """Whether a `/api/search` hit is in the grant, given `book_rights_map()`."""
+        return self.row_readable(hit.get("type"), hit, books)
 
     # -- lists -------------------------------------------------------------------------
 

@@ -18,7 +18,7 @@ from bookstack_mcp.client.endpoints import (
     SHELVES_LIST,
     SHELVES_READ,
 )
-from bookstack_mcp.config import Toolset
+from bookstack_mcp.config import Rights, Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 __all__ = [
@@ -177,7 +177,9 @@ async def _library(deps: Deps, name_contains: str | None, offset: int, count: in
         # BookStack cannot filter a list by a set of ids: read the lists and keep the scope.
         readable = await deps.scope.readable_books()
         (shelves, shelf_notes), (books, book_notes) = await _both(
-            _scoped_list(deps, SHELVES_LIST.path(), deps.scope.shelf_ids, offset, count, filters),
+            _scoped_list(
+                deps, SHELVES_LIST.path(), deps.scope.readable_shelf_ids, offset, count, filters
+            ),
             _scoped_list(deps, BOOKS_LIST.path(), readable, offset, count, filters),
         )
         notes = shelf_notes + book_notes
@@ -237,15 +239,42 @@ async def _shelf(deps: Deps, shelf_id: int) -> BrowseResult:
     )
 
 
+def _visible_contents(
+    deps: Deps, rows: list[dict[str, Any]], book_id: int, books: Mapping[int, Rights]
+) -> list[dict[str, Any]]:
+    """A book's contents without the chapters and pages the grant hides."""
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        kind = row.get("type")
+        if kind == "chapter":
+            chapter = {**row, "book_id": book_id}
+            if not deps.scope.row_readable("chapter", chapter, books):
+                continue
+            pages = [
+                p
+                for p in _dicts(row.get("pages"))
+                if deps.scope.row_readable(
+                    "page", {**p, "book_id": book_id, "chapter_id": row.get("id")}, books
+                )
+            ]
+            kept.append({**row, "pages": pages})
+        elif kind == "page":
+            if deps.scope.row_readable("page", {"chapter_id": 0, **row, "book_id": book_id}, books):
+                kept.append(row)
+    return kept
+
+
 async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
     """The book level of `browse`: the book's tags, chapters and pages, after the scope check."""
     await deps.scope.require(book_id)
     book = await deps.client.get_json(BOOKS_READ.path(book_id))
     slug = str(book.get("slug", ""))
+    raw_rows = _dicts(book.get("contents"))
+    if deps.scope.active and deps.scope.has_item_entries:
+        books = await deps.scope.book_rights_map()
+        raw_rows = _visible_contents(deps, raw_rows, book_id, books)
     contents = [
-        node
-        for raw in _dicts(book.get("contents"))
-        if (node := _content_node(deps.links, raw, slug)) is not None
+        node for raw in raw_rows if (node := _content_node(deps.links, raw, slug)) is not None
     ]
     tags = [
         Tag(name=str(t.get("name", "")), value=str(t.get("value") or ""))
@@ -267,13 +296,19 @@ async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
     chapter = await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
     await deps.scope.require_item("chapter", chapter if isinstance(chapter, Mapping) else {})
     links = deps.links
-    pages = [
-        _item(p, links.page(int(p["id"])))
-        for p in _dicts(chapter.get("pages"))
-        if not p.get("draft")
-    ]
     book_slug = str(chapter.get("book_slug", ""))
     book_id = chapter.get("book_id")
+    page_rows = _dicts(chapter.get("pages"))
+    if deps.scope.active and deps.scope.has_item_entries:
+        books = await deps.scope.book_rights_map()
+        page_rows = [
+            p
+            for p in page_rows
+            if deps.scope.row_readable(
+                "page", {**p, "book_id": book_id, "chapter_id": chapter_id}, books
+            )
+        ]
+    pages = [_item(p, links.page(int(p["id"]))) for p in page_rows if not p.get("draft")]
     return BrowseResult(
         level="chapter",
         id=int(chapter["id"]),

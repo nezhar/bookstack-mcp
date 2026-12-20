@@ -172,3 +172,40 @@ async def test_fresh_delete_reads_the_shelf_when_the_shelf_decides() -> None:
     gets.clear()
     await scope.require_item("page", page(43, 12), need="d", fresh=True)
     assert gets == ["/api/shelves/3"]
+
+
+async def test_row_readable_resolves_pages_chapters_books() -> None:
+    scope = make_scope(
+        [
+            grant("book", 12, "r"),
+            grant("chapter", 7, ""),
+            grant("page", 44, ""),
+            grant("page", 50, "r"),
+        ]
+    )
+    books = await scope.book_rights_map()
+    assert scope.row_readable("page", page(42, 12), books)
+    assert not scope.row_readable("page", page(43, 12, chapter_id=7), books)
+    assert not scope.row_readable("page", page(44, 12), books)
+    assert scope.row_readable("page", page(50, 99), books)
+    assert not scope.row_readable("chapter", {"id": 7, "book_id": 12}, books)
+    assert scope.row_readable("book", {"id": 12}, books)
+
+
+async def test_page_row_without_chapter_id_fails_closed_when_chapters_have_entries() -> None:
+    scope = make_scope([grant("book", 12, "r"), grant("chapter", 7, "")])
+    books = await scope.book_rights_map()
+    assert not scope.row_readable("page", {"id": 42, "book_id": 12}, books)
+
+
+async def test_search_hits_use_their_type() -> None:
+    scope = make_scope([grant("book", 12, "r"), grant("page", 42, "")])
+    books = await scope.book_rights_map()
+    hit = {"type": "page", "id": 42, "book_id": 12, "chapter_id": 0}
+    assert not scope.search_hit_in_scope(hit, books)
+    assert scope.search_hit_in_scope({"type": "book", "id": 12}, books)
+
+
+async def test_carved_out_book_is_not_readable() -> None:
+    scope = make_scope([grant("shelf", 3, "r"), grant("book", 12, "")], shelves={3: [12, 13]})
+    assert await scope.readable_books() == frozenset({13})

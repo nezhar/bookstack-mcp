@@ -356,7 +356,7 @@ async def test_search_stops_after_the_request_limit(
     # BookStack has results past the 500 read: the answer says they were not checked.
     assert out["notes"] == [
         "BookStack has more than 500 results; only the first 500 were checked against "
-        "BOOKSTACK_MCP_SCOPE, so results in the scope after those are not shown. Narrow the "
+        "the server's grant, so results in the scope after those are not shown. Narrow the "
         "search: add words or a filter such as {type:page} or [tag], or search one book in "
         "the scope with book_id."
     ]

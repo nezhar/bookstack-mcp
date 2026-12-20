@@ -32,7 +32,7 @@ from bookstack_mcp.client.endpoints import (
     PAGES_READ,
 )
 from bookstack_mcp.client.http import ParamValue
-from bookstack_mcp.config import Toolset
+from bookstack_mcp.config import Rights, Toolset
 from bookstack_mcp.fetch.guarded import (
     IMAGE_TYPES,
     ImageType,
@@ -180,10 +180,8 @@ async def _scoped_images(
     BookStack cannot filter images by book, so this reads the pages in the scope's books, then
     the images, and keeps those on such a page.
     """
-    readable = await deps.scope.readable_books()
-    if not readable:
-        return [], 0, []
-    page_ids, notes = await _scoped_pages(deps, readable)
+    books = await deps.scope.book_rights_map()
+    page_ids, notes = await _scoped_pages(deps, books)
     if not page_ids:
         return [], 0, notes
     images = await deps.scope.scan_list(
@@ -201,18 +199,22 @@ async def _scoped_images(
     return images.rows[offset : offset + count], len(images.rows), notes
 
 
-async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int], list[str]]:
-    """The ids of the pages in the books `readable`, and notes on what a bound left unchecked.
+async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[int], list[str]]:
+    """The ids of the pages the grant may read, and notes on what a bound left unchecked.
 
-    Up to `BOOKS_READ_ONE_BY_ONE` books are read one at a time (`filter[book_id]`), so pages
-    outside the scope take no part in the bound, each book bounded on its own, at up to
+    Without chapter or page entries, up to `BOOKS_READ_ONE_BY_ONE` books are read one at a
+    time (`filter[book_id]`), so pages outside the scope take no part in the bound, each book
+    bounded on its own, at up to
     `SCAN_MAX_REQUESTS` requests; for more, the instance's page list is read and filtered,
     at up to `SCAN_MAX_REQUESTS` requests in all. Each list is read newest first, so a bound
     leaves out the oldest pages.
     """
     page_ids: set[int] = set()
     notes: list[str] = []
-    if len(readable) <= BOOKS_READ_ONE_BY_ONE:
+    readable = frozenset(book for book, held in books.items() if "r" in held)
+    if not deps.scope.has_item_entries and not readable:
+        return page_ids, notes
+    if not deps.scope.has_item_entries and len(readable) <= BOOKS_READ_ONE_BY_ONE:
         for book_id in sorted(readable):
             pages = await deps.scope.scan_list(
                 PAGES_LIST.path(),
@@ -229,7 +231,9 @@ async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int],
                 )
         return page_ids, notes
     pages = await deps.scope.scan_list(
-        PAGES_LIST.path(), keep=lambda row: _book_id(row) in readable, sort="-id"
+        PAGES_LIST.path(),
+        keep=lambda row: deps.scope.row_readable("page", row, books),
+        sort="-id",
     )
     page_ids = {i for row in pages.rows if (i := _id(row.get("id"))) is not None}
     if not pages.complete:

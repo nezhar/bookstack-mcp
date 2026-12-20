@@ -691,8 +691,8 @@ async def test_refresh_shelf_without_an_answer_drops_its_books(make_scope: Any) 
 
 async def test_search_hits(make_scope: Any) -> None:
     scope = make_scope("shelf:7=read,book:1=write", Shelves(s7=[2]))
-    readable = await scope.readable_books()
-    assert readable == {1, 2}
+    readable = await scope.book_rights_map()
+    assert {b for b, r in readable.items() if "r" in r} == {1, 2}
 
     def hit(kind: str, item_id: int, **fields: Any) -> dict[str, Any]:
         return {"type": kind, "id": item_id, **fields}
