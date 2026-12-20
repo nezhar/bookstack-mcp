@@ -138,6 +138,26 @@ async def test_viewer_gets_a_permission_error(
 # -- create_book and create_chapter ----------------------------------------------------
 
 
+async def test_create_book_on_a_shelf(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    cleanup: Callable[[str, int], None],
+) -> None:
+    existing = new_book(admin_client, cleanup, "on-shelf")
+    shelf = create(
+        admin_client, "/shelves", name=f"it-shelf-{uuid.uuid4().hex[:8]}", books=[existing]
+    )
+    cleanup("shelves", shelf)
+    async with _mcp(bookstack) as mcp:
+        book = await call(
+            mcp, "create_book", name=f"it-shelved-{uuid.uuid4().hex[:8]}", shelf_id=shelf
+        )
+    cleanup("books", book["book_id"])
+    assert book["shelf_id"] == shelf
+    assert book["notes"] == []
+    assert sorted(shelf_books(admin_client, shelf)) == sorted([existing, book["book_id"]])
+
+
 async def test_create_book_and_chapter(
     bookstack: BookStackInstance,
     admin_client: httpx2.Client,
@@ -170,6 +190,7 @@ async def test_create_book_and_chapter(
         "book_id": stored["id"],
         "name": name,
         "url": f"{bookstack.base_url}/books/{stored['slug']}",
+        "shelf_id": None,
         "notes": [],
     }
     stored_chapter = get(admin_client, f"/chapters/{chapter['chapter_id']}")

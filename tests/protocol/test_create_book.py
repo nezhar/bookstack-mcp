@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx2
 from fastmcp import Client
 
 from bookstack_mcp.client import BookStackClient
@@ -149,6 +150,18 @@ def _shelf_with(books: list[int]) -> dict[str, Any]:
     }
 
 
+def _live_shelf(fake: FakeBookStack, books: list[int]) -> None:
+    """Shelf 3 whose book list a `PUT /api/shelves/3` replaces, as BookStack does."""
+    state = {"books": books}
+
+    def put(request: Any) -> dict[str, Any]:
+        state["books"] = json.loads(request.content)["books"]
+        return _shelf_with(state["books"])
+
+    fake.add("GET", "/api/shelves/3", lambda _r: _shelf_with(state["books"]))
+    fake.add("PUT", "/api/shelves/3", put)
+
+
 def _puts(fake: FakeBookStack) -> list[Any]:
     return [r for r in fake.requests if r.method == "PUT"]
 
@@ -181,8 +194,7 @@ async def test_create_book_on_a_granted_shelf(
     make_server: MakeServer, fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
 ) -> None:
     fake_bookstack.add("POST", "/api/books", _book())
-    fake_bookstack.add("GET", "/api/shelves/3", _shelf_with([1, 2]))
-    fake_bookstack.add("PUT", "/api/shelves/3", _shelf_with([1, 2, 4]))
+    _live_shelf(fake_bookstack, [1, 2])
     scope = Scope([_grant("shelf", 3, "rc")], bookstack_client)
     server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=scope)
     result = await _call(server, "create_book", {"name": "Handbook", "shelf_id": 3})
@@ -198,7 +210,6 @@ async def test_create_book_refused_on_a_read_only_shelf(
 ) -> None:
     scope = Scope([_grant("shelf", 3, "r"), _grant("shelf", 5, "rc")], bookstack_client)
     server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=scope)
-    server.enable(names={"create_book"})
     result = await _call(server, "create_book", {"name": "H", "shelf_id": 3})
     assert result.is_error
     assert "shelf:3" in result.content[0].text
@@ -230,7 +241,9 @@ async def test_create_book_keeps_the_book_when_the_shelf_update_fails(
     assert result.structured_content["book_id"] == 4
     assert result.structured_content["shelf_id"] is None
     [note] = result.structured_content["notes"]
-    assert "4" in note and "not on shelf 3" in note and "You do not have permission." in note
+    assert "may not be on shelf 3" in note and "You do not have permission." in note
+    assert "Book 4" in note
+    assert "update_item" not in note and "duplicate" in note
     assert not [r for r in fake_bookstack.requests if r.method == "DELETE"]
 
 
@@ -238,8 +251,7 @@ async def test_create_book_on_a_shelf_without_a_grant(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
     fake_bookstack.add("POST", "/api/books", _book())
-    fake_bookstack.add("GET", "/api/shelves/3", _shelf_with([1]))
-    fake_bookstack.add("PUT", "/api/shelves/3", _shelf_with([1, 4]))
+    _live_shelf(fake_bookstack, [1])
     result = await _call(
         make_server(tools=[create_book], toolsets=STRUCTURE),
         "create_book",
@@ -273,3 +285,56 @@ async def test_create_book_permission_error(
     assert result.content[0].text.startswith(
         "BookStack error (HTTP 403): You do not have permission."
     )
+
+
+async def test_create_book_scope_covers_the_new_book(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    fake_bookstack.add("POST", "/api/books", _book())
+    _live_shelf(fake_bookstack, [1])
+    scope = Scope([_grant("shelf", 3, "rcud")], bookstack_client)
+    server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=scope)
+    result = await _call(server, "create_book", {"name": "Handbook", "shelf_id": 3})
+    assert result.structured_content["shelf_id"] == 3
+    await scope.require(4, need="r")
+    await scope.require(4, need="c")
+
+
+async def test_create_book_note_when_the_read_back_fails(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    reads = 0
+
+    def shelf(_request: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise httpx2.ConnectError("down")
+        return _shelf_with([1])
+
+    fake_bookstack.add("POST", "/api/books", _book())
+    fake_bookstack.add("GET", "/api/shelves/3", shelf)
+    fake_bookstack.add("PUT", "/api/shelves/3", _shelf_with([1, 4]))
+    scope = Scope([_grant("shelf", 3, "rc")], bookstack_client)
+    server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=scope)
+    result = await _call(server, "create_book", {"name": "Handbook", "shelf_id": 3})
+    assert not result.is_error
+    assert result.structured_content["shelf_id"] is None
+    [note] = result.structured_content["notes"]
+    assert "state is unknown" in note and "Book 4" in note
+
+
+async def test_create_book_note_when_the_read_back_lacks_the_book(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("POST", "/api/books", _book())
+    fake_bookstack.add("GET", "/api/shelves/3", _shelf_with([1]))
+    fake_bookstack.add("PUT", "/api/shelves/3", _shelf_with([1]))
+    result = await _call(
+        make_server(tools=[create_book], toolsets=STRUCTURE),
+        "create_book",
+        {"name": "Handbook", "shelf_id": 3},
+    )
+    assert result.structured_content["shelf_id"] is None
+    [note] = result.structured_content["notes"]
+    assert "may not be on shelf 3" in note and "update_item" in note

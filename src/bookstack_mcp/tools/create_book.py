@@ -104,14 +104,14 @@ async def create_book(
     placed: int | None = None
     if shelf_id is not None:
         try:
-            await _put_on_shelf(deps, shelf_id, book["id"])
-            placed = shelf_id
+            problem = await _put_on_shelf(deps, shelf_id, book["id"])
         except BookStackError as exc:
-            notes.append(
-                f"Book {book['id']} was created but is not on shelf {shelf_id} "
-                f"({quote_error(exc)}). It was not deleted; put it on the shelf with "
-                "update_item (add_books) or ask the server's operator."
-            )
+            notes.append(_not_placed(deps, book["id"], shelf_id, quote_error(exc)))
+        else:
+            if problem is None:
+                placed = shelf_id
+            else:
+                notes.append(problem)
     return CreatedBook(
         book_id=book["id"],
         name=book["name"],
@@ -121,15 +121,43 @@ async def create_book(
     )
 
 
-async def _put_on_shelf(deps: Deps, shelf_id: int, book_id: int) -> None:
-    """Append `book_id` to the shelf's books, then refresh the scope's view of the shelf."""
+def _not_placed(deps: Deps, book_id: int, shelf_id: int, why: str) -> str:
+    """The note for a book that is created but may not be on its shelf."""
+    head = (
+        f"Book {book_id} was created but may not be on shelf {shelf_id} ({why}). "
+        "It was not deleted."
+    )
+    if deps.scope.active:
+        return (
+            f"{head} Do not call create_book again, it would make a duplicate: only the "
+            f"server's operator or a BookStack admin can add book {book_id} to shelf "
+            f"{shelf_id}."
+        )
+    return (
+        f"{head} Check the shelf with browse; if the book is missing, add it with "
+        "update_item (add_books), and do not call create_book again."
+    )
+
+
+async def _put_on_shelf(deps: Deps, shelf_id: int, book_id: int) -> str | None:
+    """Append `book_id` to the shelf's books and refresh the scope's view of the shelf.
+    Returns a note when the book is not on the shelf afterwards, else `None`."""
     async with deps.shelf_locks(shelf_id):
         current = await deps.client.get_json(SHELVES_READ.path(shelf_id))
         ids = [b["id"] for b in current.get("books", [])]
         await deps.client.put_json(SHELVES_UPDATE.path(shelf_id), {"books": [*ids, book_id]})
         try:
             reread = await deps.client.get_json(SHELVES_READ.path(shelf_id))
-        except BookStackError:
+        except BookStackError as exc:
             await deps.scope.refresh_shelf(shelf_id, None)
-            return
+            return (
+                f"Book {book_id} was put on shelf {shelf_id}, but reading the shelf back to "
+                f"verify failed ({quote_error(exc)}). The shelf's state is unknown, and items "
+                "on it may look missing for a short while; browse the shelf before retrying."
+            )
         await deps.scope.refresh_shelf(shelf_id, reread)
+    if book_id not in [b["id"] for b in reread.get("books", [])]:
+        return _not_placed(
+            deps, book_id, shelf_id, "BookStack's read-back does not list it on the shelf"
+        )
+    return None

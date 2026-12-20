@@ -171,7 +171,8 @@ async def rename_page(
     give the item rights it has not now; nothing moves, so nothing is checked, when book and
     chapter stay the same. `to_via` applies to the destination (the chapter when one is given,
     else the book): pass `to_via="chapter"` when a chapter named it, so that it looks missing
-    outside the scope. Creating content needs `c` only.
+    outside the scope. Creating content needs `c` only. `c` on a shelf also lets `create_book`
+    append its new book to that shelf (`update_item` on a shelf still needs `u`).
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
     `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
