@@ -29,10 +29,6 @@ def grant_library(library: FakeBookStack) -> FakeBookStack:
     return library
 
 
-def grant_scope(client: BookStackClient, entries: list[GrantEntry]) -> Scope:
-    return Scope(entries, client)
-
-
 def writes(fake: FakeBookStack) -> list[httpx2.Request]:
     return [r for r in fake.requests if r.method in {"PUT", "POST", "DELETE"}]
 
@@ -40,7 +36,7 @@ def writes(fake: FakeBookStack) -> list[httpx2.Request]:
 async def test_read_page_carved_out_looks_missing(
     make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
 ) -> None:
-    scope = grant_scope(bookstack_client, [grant("book", 12, "rcu"), grant("page", 42, "")])
+    scope = Scope([grant("book", 12, "rcu"), grant("page", 42, "")], bookstack_client)
     async with Client(make_server(tools=[read_page], scope=scope)) as mcp:
         result = await mcp.call_tool("read_page", {"page_id": 42}, raise_on_error=False)
         other = await mcp.call_tool("read_page", {"page_id": 43}, raise_on_error=False)
@@ -52,7 +48,7 @@ async def test_read_page_carved_out_looks_missing(
 async def test_edit_page_refused_on_a_read_only_page(
     make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
 ) -> None:
-    scope = grant_scope(bookstack_client, [grant("book", 12, "rcu"), grant("page", 42, "r")])
+    scope = Scope([grant("book", 12, "rcu"), grant("page", 42, "r")], bookstack_client)
     async with Client(make_server(tools=[edit_page], scope=scope)) as mcp:
         result = await mcp.call_tool(
             "edit_page", {"page_id": 42, "edits": EDIT}, raise_on_error=False
@@ -66,7 +62,7 @@ async def test_edit_page_allowed_by_a_chapter_entry(
     make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
 ) -> None:
     grant_library.add("PUT", "/api/pages/43", page(43, 12, chapter_id=7))
-    scope = grant_scope(bookstack_client, [grant("book", 12, "r"), grant("chapter", 7, "ru")])
+    scope = Scope([grant("book", 12, "r"), grant("chapter", 7, "ru")], bookstack_client)
     async with Client(make_server(tools=[edit_page], scope=scope)) as mcp:
         result = await mcp.call_tool(
             "edit_page", {"page_id": 43, "edits": EDIT}, raise_on_error=False
@@ -74,7 +70,7 @@ async def test_edit_page_allowed_by_a_chapter_entry(
         refused = await mcp.call_tool(
             "edit_page", {"page_id": 42, "edits": EDIT}, raise_on_error=False
         )
-    assert "does not allow" not in str(result.content[0].text)  # type: ignore[union-attr]
+    assert not result.is_error
     assert [r.url.path for r in writes(grant_library)] == ["/api/pages/43"]
     assert refused.is_error
     assert "Book 12 does not allow update" in refused.content[0].text  # type: ignore[union-attr]

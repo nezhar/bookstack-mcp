@@ -15,9 +15,11 @@ and all shelves before a page or chapter moves to another book (`require_move`).
 2. Otherwise the book gets the union of the rights of the shelf entries it is on.
 3. Otherwise the book is outside the scope.
 
-`BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `r`. Pages and chapters belong to the
-scope of their book. A shelf is in the scope only when it is listed itself; deleting the shelf
-needs its own entry to have `d`.
+`BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `r`. A chapter or page entry (rights as on
+a book) decides for that item and, for a chapter, the pages in it; the most specific entry
+decides: a page's own entry, else its chapter's, else its book's rights as above. A page or
+chapter without an entry belongs to the scope of its book. A shelf is in the scope only when it
+is listed itself; deleting the shelf needs its own entry to have `d`.
 
 Without a scope, deletes are allowed only with `BOOKSTACK_MCP_ALLOW_DELETE=true` and never in
 read-only mode; with one, `BOOKSTACK_MCP_ALLOW_DELETE` changes nothing.
@@ -166,7 +168,8 @@ def _log_unreadable(shelf_id: int, exc: BookStackError) -> None:
 
 
 class Scope:
-    """The shelves and books this server may reach. Build it with `Scope.from_settings`.
+    """The shelves, books, chapters and pages this server may reach: the most specific entry decides
+    (page, its chapter, its book, the union of its shelves). Build it with `Scope.from_settings`.
 
     `refresh_s`, `retry_s` and `clock` decide when shelves are read again; tests pass a fake
     clock to force a refresh.
@@ -506,6 +509,19 @@ class Scope:
         book's own rights, so no list or search inside a book may be passed through unfiltered."""
         return bool(self._chapters or self._pages)
 
+    def _item_entry(
+        self, kind: Literal["page", "chapter"], item: Mapping[str, Any]
+    ) -> tuple[Literal["page", "chapter"], int, Rights] | None:
+        """The page or chapter entry that decides for `item` (as read from BookStack, with its
+        `id` and, for a page, `chapter_id`): its own entry, else (a page) its chapter's."""
+        item_id = _id(item.get("id"))
+        if kind == "page" and item_id in self._pages:
+            return "page", item_id, self._pages[item_id]
+        chapter_id = item_id if kind == "chapter" else _id(item.get("chapter_id"))
+        if chapter_id is not None and chapter_id in self._chapters:
+            return "chapter", chapter_id, self._chapters[chapter_id]
+        return None
+
     async def item_rights(
         self, kind: Literal["page", "chapter"], item: Mapping[str, Any]
     ) -> Rights | None:
@@ -514,12 +530,8 @@ class Scope:
         chapter's, else its book's rights. `None` when nothing covers it."""
         if not self._active:
             return self._unscoped
-        item_id = _id(item.get("id"))
-        if kind == "page" and item_id in self._pages:
-            return self._pages[item_id]
-        chapter_id = item_id if kind == "chapter" else _id(item.get("chapter_id"))
-        if chapter_id in self._chapters:
-            return self._chapters[chapter_id]
+        if entry := self._item_entry(kind, item):
+            return entry[2]
         return await self.book_rights(_book_id(item))
 
     async def item_readable(
@@ -528,12 +540,6 @@ class Scope:
         """Whether the grant allows reading page or chapter `item` (always, without a grant)."""
         rights = await self.item_rights(kind, item)
         return rights is not None and "r" in rights
-
-    def _decided_by_item(self, kind: Literal["page", "chapter"], item: Mapping[str, Any]) -> bool:
-        """Whether a page or chapter entry decides for `item`, so no shelf list matters."""
-        item_id = _id(item.get("id"))
-        chapter_id = item_id if kind == "chapter" else _id(item.get("chapter_id"))
-        return (kind == "page" and item_id in self._pages) or chapter_id in self._chapters
 
     async def require_item(
         self,
@@ -555,23 +561,19 @@ class Scope:
             and self._active
             and book is not None
             and book not in self._books
-            and not self._decided_by_item(kind, item)
+            and self._item_entry(kind, item) is None
         ):
             await self._reread_delete_shelves(book)
         rights = await self.item_rights(kind, item)
         if rights is None or "r" not in rights:
             raise not_found(via or kind)
         if need not in rights:
-            item_id = item.get("id")
-            if kind == "page" and _id(item_id) in self._pages:
-                name, entry = f"Page {item_id}", f"page:{item_id}"
-            elif (
-                chapter_id := item_id if kind == "chapter" else _id(item.get("chapter_id"))
-            ) in self._chapters:
-                name, entry = f"Chapter {chapter_id}", f"chapter:{chapter_id}"
+            if entry := self._item_entry(kind, item):
+                entry_kind, entry_id, _ = entry
+                name, label = f"{entry_kind.capitalize()} {entry_id}", f"{entry_kind}:{entry_id}"
             else:  # the book's rights decide: name the book, as `require` does
-                name, entry = f"Book {book}", f"book:{book}"
-            raise self._lacks(name, need, rights, entry)
+                name, label = f"Book {book}", f"book:{book}"
+            raise self._lacks(name, need, rights, label)
 
     async def page(
         self, page_id: int, *, need: Right = "r", fresh: bool = False

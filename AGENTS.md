@@ -141,16 +141,19 @@ async def rename_page(
   false and every check passes without a request, except a delete check, which passes only
   with `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
   - Entries are `read`, `write` or `delete`, shorthand for the rights `r`, `rcu` and `rcud`
-    (read, create inside, update, delete); a book gets its book entry's rights, or else the
-    union of the rights of the shelf entries it is on.
-  - After reading an item, check its book: `await deps.scope.require(page["book_id"],
-    via="page")`, with `need="u"` before changing the item, `need="c"` before creating
-    content in the book (or chapter), and `need="d"` before a delete (plus `fresh=True` before
-    a real one, see "Writing a destructive tool"); `need` defaults to `"r"`. With only an
+    (read, create inside, update, delete), on shelves, books, chapters and pages; the most
+    specific entry decides: page, then its chapter, then its book, then the union of the
+    shelf entries the book is on.
+  - After reading a page or chapter, check the item: `await deps.scope.require_item("page",
+    page, need=...)` (`via=` names the kind that should look missing, e.g. `"attachment"`),
+    with `need="u"` before changing the item, `need="c"` before creating
+    content in it, and `need="d"` before a delete (plus `fresh=True` before
+    a real one, see "Writing a destructive tool"); `need` defaults to `"r"`. A yes-or-no read
+    check is `await deps.scope.item_readable("page", page)`. With only an
     id, `await deps.scope.page(page_id, need=...)` or `deps.scope.chapter(...)`
     reads the item, checks it and returns it. For a book id the
-    caller gave, `await deps.scope.require(book_id, need=...)`; for a shelf,
-    `deps.scope.require_shelf(shelf_id, need=...)`. After changing a shelf, pass
+    caller gave, `await deps.scope.require(book_id, need=...)` (only for a book id); for a
+    shelf, `deps.scope.require_shelf(shelf_id, need=...)`. After changing a shelf, pass
     its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting one, call
     `deps.scope.shelf_deleted(shelf_id)`.
   - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
