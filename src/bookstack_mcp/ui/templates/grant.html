@@ -67,6 +67,7 @@
 <button type="submit">Add (read only)</button>
 </form>
 <p>A grant holds at most {{ max_entries }} items.</p>
+{% include "_browse.html" %}
 <h2>Token</h2>
 <form method="post" action="/admin/grants/{{ grant.id }}/{% if state == 'draft' %}issue{% else %}rotate{% endif %}" class="stack">
 <input type="hidden" name="csrf" value="{{ csrf }}">

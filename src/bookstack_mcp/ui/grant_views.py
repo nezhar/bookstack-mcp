@@ -15,7 +15,8 @@ issuing, rotating and revoking a grant's token.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -48,7 +49,15 @@ from bookstack_mcp.ui.security import (
     redirect,
     render,
 )
-from bookstack_mcp.ui.tree import read_item, resolve_item, rights_on
+from bookstack_mcp.ui.tree import (
+    Reads,
+    TooManyReads,
+    TreeLevel,
+    level_query,
+    resolve_item,
+    rights_on,
+    tree_level,
+)
 
 if TYPE_CHECKING:
     from bookstack_mcp.ui.app import Ui
@@ -73,32 +82,52 @@ TOO_MANY_READS = (
 )
 
 
-class _TooManyReads(Exception):
-    """The user's `ReadLimit` is used up."""
+def _reads(ui: Ui, user_id: int) -> Reads:
+    """BookStack reads for one request, each counted against the user's `ReadLimit`."""
+    return Reads(ui.client, lambda: ui.reads.take(user_id))
 
 
-class _Reader:
-    """BookStack item reads for one request: each counted against the user's `ReadLimit`
-    (`ui.reads`) and read once."""
+BROWSE_TOO_MANY_READS = (
+    "Too many BookStack reads from your grant pages in the last minute. "
+    "Wait a minute and browse again."
+)
+_LEVEL_KINDS = ("shelf", "book", "chapter")
+_OFFSET_MAX = 1_000_000
 
-    def __init__(self, ui: Ui, user_id: int) -> None:
-        self._ui = ui
-        self._user_id = user_id
-        self._items: dict[tuple[GrantKind, int], Mapping[str, Any] | BookStackNotFound] = {}
 
-    async def __call__(self, kind: GrantKind, item_id: int) -> Mapping[str, Any]:
-        key = (kind, item_id)
-        if key not in self._items:
-            if not self._ui.reads.take(self._user_id):
-                raise _TooManyReads
-            try:
-                self._items[key] = await read_item(self._ui.client, kind, item_id)
-            except BookStackNotFound as missing:
-                self._items[key] = missing
-        found = self._items[key]
-        if isinstance(found, BookStackNotFound):
-            raise found
-        return found
+def _parse_level(params: Mapping[str, Sequence[str]]) -> dict[str, int] | None:
+    """The picker level a query names: `shelf`, `book` or `chapter` with an id, or the root
+    (`browse`, with an `offset` of at most `_OFFSET_MAX`); `None` without any of them. Raises
+    `HTTPException(400)` for anything else (two levels, a repeated key, a bad number)."""
+    if any(len(values) != 1 for values in params.values()):
+        raise HTTPException(400)
+    given = [kind for kind in _LEVEL_KINDS if kind in params]
+    if not given and "browse" not in params and "offset" not in params:
+        return None
+    if len(given) > 1 or (given and "offset" in params):
+        raise HTTPException(400)
+    if given:
+        return {given[0]: parse_id(params[given[0]][0])}
+    text = params.get("offset", ["0"])[0]
+    offset = 0 if text == "0" else parse_id(text)
+    if offset > _OFFSET_MAX:
+        raise HTTPException(400)
+    return {"offset": offset}
+
+
+def _query_level(request: Request) -> dict[str, int] | None:
+    params = request.query_params
+    return _parse_level({key: params.getlist(key) for key in params})
+
+
+def _back(signed: Signed) -> str:
+    """Where an add from the picker returns to: the level in the form field `at` (`shelf=3`),
+    rebuilt from its numbers; empty when it names none or is malformed."""
+    try:
+        level = _parse_level(parse_qs(signed.form.get("at", ""), keep_blank_values=True))
+    except HTTPException:
+        return ""
+    return f"?{level_query(**level)}#browse" if level is not None else ""
 
 
 def _form_version(signed: Signed) -> int:
@@ -157,9 +186,41 @@ async def _list(ui: Ui, signed: Signed, *, message: str | None = None, name: str
     )
 
 
+async def _browse(
+    ui: Ui, signed: Signed, level: dict[str, int]
+) -> tuple[TreeLevel | None, str | None]:
+    """The picker level through the user's picker scope, or why it cannot be shown. A user's
+    root also lists the chapters and pages their allowance names by their own entry."""
+    user = signed.user
+    scope = await picker_scope(ui.env_scope, ui.store, user)
+    own: Sequence[GrantEntry] = ()
+    if user.role != "admin":
+        own, _labels = await ui.store.allowance(user.id)
+    try:
+        found = await tree_level(
+            ui.client, scope, **level, own_entries=own, reads=_reads(ui, user.id)
+        )
+    except BookStackNotFound:
+        return None, NOT_GRANTABLE
+    except TooManyReads:
+        return None, BROWSE_TOO_MANY_READS
+    except BookStackError:
+        return None, UNREADABLE
+    return found, None
+
+
 async def _editor(
-    ui: Ui, signed: Signed, grant: Grant, *, messages: Sequence[str] = ()
+    ui: Ui,
+    signed: Signed,
+    grant: Grant,
+    *,
+    messages: Sequence[str] = (),
+    browse: dict[str, int] | None = None,
 ) -> Response:
+    level: TreeLevel | None = None
+    browse_message: str | None = None
+    if browse is not None and grant.revoked_at is None:
+        level, browse_message = await _browse(ui, signed, browse)
     rows = [
         {
             "kind": entry.kind,
@@ -184,6 +245,9 @@ async def _editor(
         default_lifetime=DEFAULT_LIFETIME_DAYS,
         max_entries=MAX_ENTRIES,
         messages=list(messages),
+        level=level,
+        browse_message=browse_message,
+        added={entry_key(entry.kind, entry.id) for entry in grant.entries},
     )
 
 
@@ -222,6 +286,8 @@ async def _set_entries(
     grant: Grant,
     entries: Sequence[GrantEntry],
     labels: dict[str, str],
+    *,
+    back: str = "",
 ) -> Response:
     try:
         await ui.store.set_grant_entries(grant.id, entries, labels, version=grant.version)
@@ -232,7 +298,7 @@ async def _set_entries(
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
     await ui.store.audit(signed.user.id, "grant_updated", f"grant:{grant.id}", _detail(entries))
-    return redirect(_grant_path(grant.id))
+    return redirect(_grant_path(grant.id) + back)
 
 
 async def _add(ui: Ui, request: Request, signed: Signed) -> Response:
@@ -252,18 +318,19 @@ async def _add(ui: Ui, request: Request, signed: Signed) -> Response:
     if len(grant.entries) >= MAX_ENTRIES:
         return await _editor(ui, signed, grant, messages=[_FULL])
     scope = await picker_scope(ui.env_scope, ui.store, signed.user)
-    reader = _Reader(ui, signed.user.id)
+    reader = _reads(ui, signed.user.id)
     try:
         label, _rights = await resolve_item(ui.client, scope, kind, item_id, read=reader)
     except BookStackNotFound:
         return await _editor(ui, signed, grant, messages=[NOT_GRANTABLE])
-    except _TooManyReads:
+    except TooManyReads:
         return await _editor(ui, signed, grant, messages=[TOO_MANY_READS])
     except BookStackError:
         return await _editor(ui, signed, grant, messages=[UNREADABLE])
     entry = GrantEntry(kind=kind, id=item_id, rights=frozenset({"r"}))
     labels = {**grant.labels, entry_key(kind, item_id): label}
-    return await _set_entries(ui, signed, grant, (*grant.entries, entry), labels)
+    entries = (*grant.entries, entry)
+    return await _set_entries(ui, signed, grant, entries, labels, back=_back(signed))
 
 
 async def _save(ui: Ui, request: Request, signed: Signed) -> Response:
@@ -280,7 +347,7 @@ async def _save(ui: Ui, request: Request, signed: Signed) -> Response:
         )
     if tuple(entries) == grant.entries:
         return redirect(_grant_path(grant.id))
-    reader = _Reader(ui, signed.user.id)
+    reader = _reads(ui, signed.user.id)
     picker: Scope | None = None
     # What the new entries give, within the env grant: the allowance is left out, as it is
     # what the entries are checked against.
@@ -304,7 +371,7 @@ async def _save(ui: Ui, request: Request, signed: Signed) -> Response:
 
     try:
         problems = await check_entries_within(grant.entries, entries, grantable, granted)
-    except _TooManyReads:
+    except TooManyReads:
         return await _editor(ui, signed, grant, messages=[TOO_MANY_READS])
     except BookStackError:
         return await _editor(ui, signed, grant, messages=[UNREADABLE])
@@ -384,7 +451,8 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
         return await _list(ui, signed)
 
     async def editor(request: Request, signed: Signed) -> Response:
-        return await _editor(ui, signed, await _grant(ui, request, signed))
+        grant = await _grant(ui, request, signed)
+        return await _editor(ui, signed, grant, browse=_query_level(request))
 
     async def add(request: Request, signed: Signed) -> Response:
         return await _add(ui, request, signed)
