@@ -478,32 +478,44 @@ class Scope:
                 f"book:{book_id}={format_rights(current | extra)} if that should be allowed."
             )
 
-    async def require_move(
+    async def require_move_item(
         self,
         kind: Literal["page", "chapter"],
-        item_id: int,
-        from_book: object,
-        to_book: object,
+        item: Mapping[str, Any],
         *,
+        to_book: object,
+        to_chapter: Mapping[str, Any] | None,
         to_via: ItemKind | None = None,
     ) -> None:
-        """Pass when page or chapter `item_id` may move from book `from_book` to `to_book`: `u`
-        on the current book, `c` on the new one, and the new book may not allow anything the
-        current one does not. Reads the shelves again first."""
-        if not self._active or from_book == to_book:
+        """Pass when page or chapter `item` (as read) may move to `to_book`, into `to_chapter`
+        (a page only; as read) when given: `u` on the item, `c` on the destination (the
+        chapter, else the book), and the item's rights there no wider than now, judged on
+        freshly read shelves. Nothing moves, and nothing is checked, when the book and the
+        chapter stay the same. Outside the grant the item looks missing; the destination does
+        too with `to_via`, else `ScopeError` says it is not in the grant."""
+        if not self._active:
             return
-        await self.refresh()
-        await self.require(from_book, need="u", via=kind)
-        await self.require(to_book, need="c", via=to_via)
-        before = await self.book_rights(from_book) or frozenset()
-        after = await self.book_rights(to_book) or frozenset()
+        same_book = _id(_book_id(item)) == _id(to_book)
+        to_chapter_id = _id((to_chapter or {}).get("id")) or 0
+        if same_book and (kind == "chapter" or to_chapter_id == (_id(item.get("chapter_id")) or 0)):
+            return
+        if not same_book or self.has_item_entries:
+            await self.refresh()
+        await self.require_item(kind, item, need="u")
+        if to_chapter is not None:
+            await self.require_item("chapter", to_chapter, need="c", via=to_via)
+        else:
+            await self.require(to_book, need="c", via=to_via)
+        before = await self.item_rights(kind, item) or frozenset()
+        moved = {**item, "book_id": to_book}
+        if kind == "page":
+            moved["chapter_id"] = to_chapter_id
+        after = await self.item_rights(kind, moved) or frozenset()
         if extra := after - before:
             raise ScopeError(
-                f"{kind.capitalize()} {item_id} cannot move from book {from_book} to book "
-                f"{to_book}: the grant allows {format_rights(extra)} more in book {to_book} than "
-                f"in book {from_book}. Nothing was written; copy the content into the new book "
-                "instead, or ask the server's operator for a wider entry on book "
-                f"{from_book} if moving should be allowed."
+                f"{kind.capitalize()} {item.get('id')} cannot move there: the grant allows "
+                f"{format_rights(extra)} more there than where it is now. Nothing was written; "
+                "copy the content instead, or ask the server's operator for a matching entry."
             )
 
     @property

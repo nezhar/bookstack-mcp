@@ -648,8 +648,8 @@ async def test_move_into_a_delete_book_needs_delete_on_the_page_book(
     server = make_server(tools=[update_page], scope=MOVE_SCOPE)
     message = await error(server, "update_page", page_id=20, **args)
     assert message.startswith(
-        f"Page 20 cannot move from book 2 to book {target}: the grant allows d more "
-        f"in book {target} than in book 2. Nothing was written"
+        "Page 20 cannot move there: the grant allows d more there than where it is now. "
+        "Nothing was written"
     )
     assert sent(library, "PUT") == []
 

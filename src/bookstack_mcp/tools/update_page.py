@@ -195,7 +195,7 @@ async def update_page(
             move_to = Move(book_id)
         if chapter_id is not None:
             chapter = await deps.scope.chapter(chapter_id, need="c")
-            move_to = Move(chapter.get("book_id"), via="chapter")
+            move_to = Move(chapter.get("book_id"), chapter=chapter, via="chapter")
 
     changed = [k for k in ("name",) if k in meta]
     if content_field is not None:

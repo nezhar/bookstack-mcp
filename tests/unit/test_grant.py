@@ -209,3 +209,43 @@ async def test_search_hits_use_their_type() -> None:
 async def test_carved_out_book_is_not_readable() -> None:
     scope = make_scope([grant("shelf", 3, "r"), grant("book", 12, "")], shelves={3: [12, 13]})
     assert await scope.readable_books() == frozenset({13})
+
+
+async def test_move_of_a_read_only_page_into_a_writable_book_keeps_its_entry() -> None:
+    # The page's own entry decides before and after: no widening, but it lacks u.
+    scope = make_scope([grant("book", 12, "rcu"), grant("book", 13, "rcu"), grant("page", 42, "r")])
+    with pytest.raises(ScopeError, match="Page 42 does not allow update"):
+        await scope.require_move_item("page", page(42, 12), to_book=13, to_chapter=None)
+
+
+async def test_move_out_of_a_narrow_chapter_into_a_wider_book_is_refused() -> None:
+    scope = make_scope(
+        [grant("book", 12, "rcud"), grant("chapter", 7, "rcu"), grant("book", 13, "rcud")]
+    )
+    with pytest.raises(ScopeError, match="allows d more"):
+        await scope.require_move_item(
+            "page", page(42, 12, chapter_id=7), to_book=13, to_chapter=None
+        )
+
+
+async def test_move_between_write_books_is_allowed() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("book", 13, "rcu")])
+    await scope.require_move_item("page", page(42, 12), to_book=13, to_chapter=None)
+
+
+async def test_move_into_a_chapter_needs_create_there() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("chapter", 7, "ru")])
+    with pytest.raises(ScopeError, match="does not allow create"):
+        await scope.require_move_item(
+            "page", page(42, 12), to_book=12, to_chapter={"id": 7, "book_id": 12}
+        )
+
+
+async def test_move_that_changes_nothing_checks_nothing() -> None:
+    requests: list[str] = []
+    scope = make_scope([grant("shelf", 3, "ru")], shelves={3: [12]}, requests=requests)
+    await scope.require_move_item(
+        "page", page(42, 12, chapter_id=7), to_book=12, to_chapter={"id": 7, "book_id": 12}
+    )
+    await scope.require_move_item("chapter", {"id": 7, "book_id": 12}, to_book=12, to_chapter=None)
+    assert requests == []

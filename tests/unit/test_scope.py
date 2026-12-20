@@ -535,21 +535,25 @@ async def test_require_join_keeps_a_book_from_getting_a_wider_mode(make_scope: A
     await unscoped.require_join(1, 7)
 
 
+def item(item_id: int, book_id: int) -> dict[str, Any]:
+    return {"id": item_id, "book_id": book_id, "chapter_id": 0}
+
+
 async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: Any) -> None:
     scope = make_scope("book:1=write,book:2=delete,book:3=delete,book:4=read")
-    await scope.require_move("page", 10, 2, 3)
-    await scope.require_move("page", 10, 2, 1)
-    await scope.require_move("chapter", 11, 1, 1)
+    await scope.require_move_item("page", item(10, 2), to_book=3, to_chapter=None)
+    await scope.require_move_item("page", item(10, 2), to_book=1, to_chapter=None)
+    await scope.require_move_item("chapter", item(11, 1), to_book=1, to_chapter=None)
     with pytest.raises(ScopeError) as info:
-        await scope.require_move("chapter", 11, 1, 2)
+        await scope.require_move_item("chapter", item(11, 1), to_book=2, to_chapter=None)
     assert str(info.value).startswith(
-        "Chapter 11 cannot move from book 1 to book 2: the grant allows d more in "
-        "book 2 than in book 1. Nothing was written; copy the content into the new book"
+        "Chapter 11 cannot move there: the grant allows d more there than where it is now. "
+        "Nothing was written; copy the content instead"
     )
     with pytest.raises(ScopeError, match=r"^Book 4 does not allow update on this server"):
-        await scope.require_move("page", 10, 4, 1)
+        await scope.require_move_item("page", item(10, 4), to_book=1, to_chapter=None)
     unscoped = make_scope(None, allow_delete=True)
-    await unscoped.require_move("page", 10, 1, 2)
+    await unscoped.require_move_item("page", item(10, 1), to_book=2, to_chapter=None)
 
 
 async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
@@ -585,27 +589,30 @@ async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
 async def test_require_move_reads_the_shelves_again(make_scope: Any) -> None:
     shelves = Shelves(s6=[2, 3], s7=[4])
     scope = make_scope("shelf:6=write,shelf:7=delete,book:1=write", shelves)
-    await scope.require_move("page", 10, 2, 3)
+    await scope.require_move_item("page", item(10, 2), to_book=3, to_chapter=None)
     assert sorted(shelves.requests) == ["/api/shelves/6", "/api/shelves/7"]
-    await scope.require_move("page", 10, 2, 2)  # no move between books: nothing to read
+    # No move between books: nothing to read.
+    await scope.require_move_item("page", item(10, 2), to_book=2, to_chapter=None)
     assert len(shelves.requests) == 2
 
     shelves.shelves[7] = [4, 3]  # book 3 joins the delete shelf
-    with pytest.raises(ScopeError, match=r"^Page 10 cannot move from book 2 to book 3: "):
-        await scope.require_move("page", 10, 2, 3)
+    with pytest.raises(ScopeError, match=r"^Page 10 cannot move there: "):
+        await scope.require_move_item("page", item(10, 2), to_book=3, to_chapter=None)
     assert len(shelves.requests) == 4
 
     shelves.shelves[6] = [3]  # book 2 leaves the scope: its page looks missing
     with pytest.raises(BookStackNotFound) as found:
-        await scope.require_move("page", 10, 2, 1)
+        await scope.require_move_item("page", item(10, 2), to_book=1, to_chapter=None)
     assert found.value.message == "Page not found."
 
     shelves.shelves[6], shelves.shelves[7] = [2], [4]  # book 3 leaves the scope
     with pytest.raises(BookStackNotFound) as found:
-        await scope.require_move("page", 10, 2, 3, to_via="chapter")
+        await scope.require_move_item(
+            "page", item(10, 2), to_book=3, to_chapter=None, to_via="chapter"
+        )
     assert found.value.message == MODEL_NOT_FOUND
     with pytest.raises(ScopeError, match=r"^Book 3 is not in this server's grant"):
-        await scope.require_move("chapter", 11, 2, 3)
+        await scope.require_move_item("chapter", item(11, 2), to_book=3, to_chapter=None)
 
 
 async def test_require_write_on_a_read_book(make_scope: Any) -> None:

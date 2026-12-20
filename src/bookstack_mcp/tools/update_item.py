@@ -166,12 +166,10 @@ async def update_item(
 
 async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> UpdatedItem:
     book_id = body.get("book_id")
-    if book_id is not None:
-        await deps.scope.require(book_id, need="c")
     if deps.scope.active:
         chapter = await deps.scope.chapter(chapter_id, need="u")
         if book_id is not None:
-            await deps.scope.require_move("chapter", chapter_id, chapter.get("book_id"), book_id)
+            await deps.scope.require_move_item("chapter", chapter, to_book=book_id, to_chapter=None)
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
         found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})

@@ -622,8 +622,8 @@ async def test_scope_a_chapter_cannot_move_into_a_book_where_it_could_be_deleted
     server = _server(make_server, scope=MOVE_SCOPE)
     message = await _error(server, kind="chapter", id=21, book_id=target)
     assert message.startswith(
-        f"Chapter 21 cannot move from book {source} to book {target}: the grant "
-        f"allows d more in book {target} than in book {source}. Nothing was written"
+        "Chapter 21 cannot move there: the grant allows d more there than where it is "
+        "now. Nothing was written"
     )
     assert _paths(fake_bookstack, "PUT") == []
 

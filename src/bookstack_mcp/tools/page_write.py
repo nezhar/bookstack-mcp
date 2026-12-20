@@ -56,16 +56,17 @@ class ChangeContext(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class Move:
-    """Where a write moves a page under a scope: `book`, named by the caller itself or, with
-    `via`, by an item in it (the chapter the page moves into)."""
+    """Where a write moves a page under a grant: book `book`, into `chapter` (as read) when
+    given; `via` names the item the destination was named by (the chapter)."""
 
     book: Any
+    chapter: Mapping[str, Any] | None = None
     via: ItemKind | None = None
 
     async def check(self, deps: Deps, page_id: int, page: Mapping[str, Any]) -> None:
-        """`Scope.require_move` for moving `page` (as read) to this book."""
-        await deps.scope.require_move(
-            "page", page_id, page.get("book_id"), self.book, to_via=self.via
+        """`Scope.require_move_item` for moving `page` (as read) here."""
+        await deps.scope.require_move_item(
+            "page", page, to_book=self.book, to_chapter=self.chapter, to_via=self.via
         )
 
 
