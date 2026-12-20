@@ -494,8 +494,10 @@ async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
         move = await mcp.call_tool(tool, args, raise_on_error=False)
     assert move.is_error
     item = "Chapter 21" if tool == "update_item" else "Page 20"
+    target = "chapter 31" if "chapter_id" in args else "book 3"
     assert move.content[0].text.startswith(
-        f"{item} cannot move there: the grant allows d more there than where it is now."
+        f"{item} cannot move from book 2 to {target}: the grant allows d more in {target} "
+        "than in book 2."
     )
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
@@ -558,7 +560,8 @@ async def test_a_move_reads_the_shelves_again_when_its_target_joined_a_shelf(
         )
     assert move.is_error
     assert move.content[0].text.startswith(
-        "Page 20 cannot move there: the grant allows d more there than where it is now."
+        "Page 20 cannot move from book 2 to book 6: the grant allows d more in book 6 "
+        "than in book 2."
     )
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 

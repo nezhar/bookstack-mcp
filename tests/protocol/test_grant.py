@@ -15,6 +15,7 @@ from bookstack_mcp.tools.images import list_images
 from bookstack_mcp.tools.read_page import read_page
 from bookstack_mcp.tools.recent_changes import recent_changes
 from bookstack_mcp.tools.search import search
+from bookstack_mcp.tools.update_page import update_page
 
 from .conftest import FakeBookStack, MakeServer, page
 
@@ -241,3 +242,26 @@ async def test_recent_changes_scans_nothing_when_the_grant_reads_no_book(
         result = await mcp.call_tool("recent_changes", {})
     assert result.structured_content["pages"] == []
     assert not [r for r in library.requests if r.url.path == "/api/pages"]
+
+
+async def test_update_page_into_a_chapter_needs_create_on_the_chapter(
+    make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    grant_library.add("GET", "/api/chapters/8", {"id": 8, "book_id": 12, "name": "Ch"})
+    grant_library.add("PUT", "/api/pages/42", page(42, 12, chapter_id=8))
+    scope = Scope([grant("book", 12, "rcu"), grant("chapter", 8, "rcu")], bookstack_client)
+    async with Client(make_server(tools=[update_page], scope=scope)) as mcp:
+        moved = await mcp.call_tool("update_page", {"page_id": 42, "chapter_id": 8})
+    assert moved.structured_content is not None
+    assert [r.url.path for r in writes(grant_library)] == ["/api/pages/42"]
+
+    refused_library = grant_library
+    refused_library.requests.clear()
+    scope = Scope([grant("book", 12, "rcu"), grant("chapter", 8, "ru")], bookstack_client)
+    async with Client(make_server(tools=[update_page], scope=scope)) as mcp:
+        refused = await mcp.call_tool(
+            "update_page", {"page_id": 42, "chapter_id": 8}, raise_on_error=False
+        )
+    assert refused.is_error
+    assert "Chapter 8 does not allow create" in refused.content[0].text  # type: ignore[union-attr]
+    assert not writes(grant_library)

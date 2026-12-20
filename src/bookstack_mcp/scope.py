@@ -9,7 +9,7 @@ on the first check after `SHELF_REFRESH_S`, so a book added to a shelf is covere
 refresh. A shelf this server changes itself is refreshed right after the change
 (`refresh_shelf`), and one it deletes covers no books from then on (`shelf_deleted`). Before a
 real delete, the shelf entries with `d` holding the book are read again (`require(fresh=True)`),
-and all shelves before a page or chapter moves to another book (`require_move`). A book's rights:
+and all shelves before a page or chapter moves (`require_move_item`). A book's rights:
 
 1. A book entry decides for its book, whatever shelves the book is on.
 2. Otherwise the book gets the union of the rights of the shelf entries it is on.
@@ -512,10 +512,23 @@ class Scope:
             moved["chapter_id"] = to_chapter_id
         after = await self.item_rights(kind, moved) or frozenset()
         if extra := after - before:
+            from_book = _book_id(item)
+            from_chapter = _id(item.get("chapter_id")) if kind == "page" else None
+            source = (
+                f"chapter {from_chapter} in book {from_book}"
+                if from_chapter
+                else f"book {from_book}"
+            )
+            target = f"chapter {to_chapter_id}" if to_chapter_id else f"book {to_book}"
+            if entry := self._item_entry(kind, item):
+                label = f"{entry[0]}:{entry[1]}={format_rights(entry[2] | extra)}"
+            else:
+                label = f"book:{from_book}={format_rights(before | extra)}"
             raise ScopeError(
-                f"{kind.capitalize()} {item.get('id')} cannot move there: the grant allows "
-                f"{format_rights(extra)} more there than where it is now. Nothing was written; "
-                "copy the content instead, or ask the server's operator for a matching entry."
+                f"{kind.capitalize()} {item.get('id')} cannot move from {source} to {target}: "
+                f"the grant allows {format_rights(extra)} more in {target} than in {source}. "
+                "Nothing was written; copy the content into the new place instead, or ask the "
+                f"server's operator for an entry such as {label} if moving should be allowed."
             )
 
     @property

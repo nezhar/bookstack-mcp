@@ -647,9 +647,10 @@ async def test_move_into_a_delete_book_needs_delete_on_the_page_book(
     library.add("GET", "/api/chapters/51", {"id": 51, "book_id": 5, "name": "Ch"})
     server = make_server(tools=[update_page], scope=MOVE_SCOPE)
     message = await error(server, "update_page", page_id=20, **args)
+    place = f"chapter {args['chapter_id']}" if "chapter_id" in args else f"book {target}"
     assert message.startswith(
-        "Page 20 cannot move there: the grant allows d more there than where it is now. "
-        "Nothing was written"
+        f"Page 20 cannot move from book 2 to {place}: the grant allows d more in "
+        f"{place} than in book 2. Nothing was written"
     )
     assert sent(library, "PUT") == []
 

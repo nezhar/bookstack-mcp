@@ -249,3 +249,14 @@ async def test_move_that_changes_nothing_checks_nothing() -> None:
     )
     await scope.require_move_item("chapter", {"id": 7, "book_id": 12}, to_book=12, to_chapter=None)
     assert requests == []
+
+
+async def test_same_book_chapter_change_with_item_entries_reads_the_shelves_again() -> None:
+    requests: list[str] = []
+    scope = make_scope(
+        [grant("shelf", 3, "rcu"), grant("chapter", 7, "rcu")], shelves={3: [12]}, requests=requests
+    )
+    await scope.require_move_item(
+        "page", page(42, 12), to_book=12, to_chapter={"id": 7, "book_id": 12}
+    )
+    assert requests == ["/api/shelves/3"]

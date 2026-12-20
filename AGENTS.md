@@ -165,10 +165,12 @@ async def rename_page(
     joining a shelf entry gets that entry's rights: read the shelves again
     (`await deps.scope.refresh()`, once for all books), then check each with
     `await deps.scope.require_join(book_id, shelf_id)`; leaving needs only
-    `require(book_id, need="u")`. A page or chapter moving to another book gets that book's
-    rights: `await deps.scope.require_move(kind, item_id, from_book, to_book)` reads the shelves
-    again itself, checks `u` on the current book and `c` on the new one and refuses a move into a book
-    allowing anything the current one does not; pass `to_via="chapter"` when a chapter named the new
+    `require(book_id, need="u")`. A page or chapter moving gets the rights of its destination: `await
+    deps.scope.require_move_item(kind, item, to_book=..., to_chapter=..., to_via=...)` (the item and
+    the target chapter as read) reads the shelves again, checks `u` on the item and `c` at the
+    destination (the chapter, else the book) and refuses a move that would give the item rights
+    it has not now; nothing moves, so nothing is checked, when book and chapter stay the same. Pass
+    `to_via="chapter"` when a chapter named the new
     book, so that it looks missing outside the scope. Creating content needs `c` only.
   - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
     `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;

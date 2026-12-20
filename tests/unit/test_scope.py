@@ -547,8 +547,8 @@ async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: 
     with pytest.raises(ScopeError) as info:
         await scope.require_move_item("chapter", item(11, 1), to_book=2, to_chapter=None)
     assert str(info.value).startswith(
-        "Chapter 11 cannot move there: the grant allows d more there than where it is now. "
-        "Nothing was written; copy the content instead"
+        "Chapter 11 cannot move from book 1 to book 2: the grant allows d more in book 2 "
+        "than in book 1. Nothing was written; copy the content into the new place instead"
     )
     with pytest.raises(ScopeError, match=r"^Book 4 does not allow update on this server"):
         await scope.require_move_item("page", item(10, 4), to_book=1, to_chapter=None)
@@ -596,7 +596,7 @@ async def test_require_move_reads_the_shelves_again(make_scope: Any) -> None:
     assert len(shelves.requests) == 2
 
     shelves.shelves[7] = [4, 3]  # book 3 joins the delete shelf
-    with pytest.raises(ScopeError, match=r"^Page 10 cannot move there: "):
+    with pytest.raises(ScopeError, match=r"^Page 10 cannot move from book 2 to book 3: "):
         await scope.require_move_item("page", item(10, 2), to_book=3, to_chapter=None)
     assert len(shelves.requests) == 4
 

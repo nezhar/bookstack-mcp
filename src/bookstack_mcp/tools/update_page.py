@@ -189,7 +189,7 @@ async def update_page(
     move_to: Move | None = None
     if deps.scope.active:
         # A move needs write on the target's book here, and on the page's own book, which
-        # both write paths below check after reading the page, together with `require_move`.
+        # both write paths below check after reading the page, together with `require_move_item`.
         if book_id is not None:
             await deps.scope.require(book_id, need="c")
             move_to = Move(book_id)
