@@ -965,3 +965,47 @@ def test_check_names_the_http_transport(
     err = capsys.readouterr().err
     assert "Transport: http at https://mcp.example.com/mcp" in err
     assert "OAuth issuer: https://keycloak.example.com/realms/team" in err
+
+
+def test_check_reports_the_accounts_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "store.sqlite3"
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/x")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert (
+        f"Accounts store: {db} (schema 1, 0 users, no admin: run bookstack-mcp admin create)" in err
+    )
+    assert "no effect over stdio" not in err
+
+
+def test_check_warns_that_the_store_has_no_effect_over_stdio(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert "Warning: BOOKSTACK_MCP_DB_PATH has no effect over stdio" in capsys.readouterr().err
+
+
+def test_check_fails_for_an_unusable_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "nope" / "store.sqlite3"))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 1
+    assert "Check failed:" in capsys.readouterr().err

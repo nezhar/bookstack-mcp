@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import pytest
+
+from bookstack_mcp.accounts.passwords import (
+    PasswordProblem,
+    check_password_policy,
+    check_username,
+    generate_initial_password,
+    hash_password,
+    verify_password,
+)
+
+
+async def test_hash_is_argon2id_and_verifies() -> None:
+    hashed = await hash_password("correct horse battery")
+    assert hashed.startswith("$argon2id$")
+    assert await verify_password(hashed, "correct horse battery")
+    assert not await verify_password(hashed, "correct horse batterx")
+
+
+async def test_unknown_user_is_verified_against_a_dummy_hash() -> None:
+    assert not await verify_password(None, "anything at all")
+
+
+@pytest.mark.parametrize(
+    ("password", "problem"),
+    [("short", "at least 12"), ("x" * 257, "at most 256"), ("alice-alice!", None)],
+)
+def test_policy(password: str, problem: str | None) -> None:
+    if problem is None:
+        check_password_policy(password, username="bob")
+    else:
+        with pytest.raises(PasswordProblem, match=problem):
+            check_password_policy(password, username="bob")
+
+
+def test_password_may_not_be_the_user_name() -> None:
+    with pytest.raises(PasswordProblem, match="user name"):
+        check_password_policy("alice-in-wonderland", username="alice-in-wonderland")
+
+
+@pytest.mark.parametrize("name", ["Alice", "bob.smith", "x1"])
+def test_usernames_are_lowered(name: str) -> None:
+    assert check_username(name) == name.lower()
+
+
+@pytest.mark.parametrize("name", ["", "a", "-bob", "bob smith", "bob@x", "b" * 65])
+def test_bad_usernames(name: str) -> None:
+    with pytest.raises(PasswordProblem):
+        check_username(name)
+
+
+def test_initial_passwords_are_random_and_long() -> None:
+    first, second = generate_initial_password(), generate_initial_password()
+    assert first != second and len(first) == 20
+    check_password_policy(first, username="bob")

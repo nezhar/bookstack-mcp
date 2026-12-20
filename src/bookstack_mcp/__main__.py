@@ -3,6 +3,7 @@
 - `bookstack-mcp` runs the MCP server over stdio, or over streamable HTTP with OAuth when
   `BOOKSTACK_MCP_TRANSPORT=http` (see `http_transport`).
 - `bookstack-mcp check` tests the configuration against BookStack and exits.
+- `bookstack-mcp admin create|reset-password|list` manages the accounts of the web UI.
 - `bookstack-mcp --version` prints the version.
 
 stdout carries MCP messages only: everything else, help and errors included, goes to stderr.
@@ -17,10 +18,13 @@ import itertools
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NoReturn
 
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
+from bookstack_mcp.accounts.store import Store, StoreError
 from bookstack_mcp.client import (
     BookStackClient,
     BookStackError,
@@ -87,6 +91,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print the version and exit")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("check", help="test the configuration against BookStack and exit")
+    add_admin_parser(commands)
     return parser
 
 
@@ -102,6 +107,8 @@ def main(argv: list[str] | None = None) -> NoReturn:
         sys.exit(2)
     if args.command == "check":
         sys.exit(asyncio.run(check(settings)))
+    if args.command == "admin":
+        sys.exit(asyncio.run(run_admin(args, settings)))
     setup_logging(settings.log_level)
     for notice in settings.notices:
         logger.info(notice)
@@ -376,6 +383,28 @@ async def serve(settings: Settings) -> None:
             await run_http(mcp, settings, Health(checker))
 
 
+async def _check_store(settings: Settings, out: Callable[[str], None]) -> bool:
+    """Report the accounts store; returns whether it failed."""
+    if settings.db_path is None:
+        return False
+    try:
+        store = await Store.open(settings.db_path)
+    except StoreError as exc:
+        out(f"Check failed: accounts store: {exc}")
+        return True
+    try:
+        users = await store.users()
+        admins = await store.enabled_admins()
+        version = store.schema_version
+    finally:
+        await store.close()
+    ending = f"{admins} enabled admin(s)" if admins else "no admin: run bookstack-mcp admin create"
+    out(f"Accounts store: {settings.db_path} (schema {version}, {len(users)} users, {ending})")
+    if settings.transport == "stdio":
+        out("Warning: BOOKSTACK_MCP_DB_PATH has no effect over stdio")
+    return False
+
+
 async def check(settings: Settings) -> int:
     """Test the configuration and print a report to stderr. Returns the exit code."""
 
@@ -421,10 +450,11 @@ async def check(settings: Settings) -> int:
         out(f"Warning: {warning}")
     if settings.allow_delete and scope.active:
         out(f"Warning: {ALLOW_DELETE_IGNORED}.")
+    store_failed = await _check_store(settings, out)
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
         out(f"Check failed: shelf {status.shelf_id} in {settings.access_variable}: {status.error}")
-    return 1 if failed else 0
+    return 1 if failed or store_failed else 0
 
 
 if __name__ == "__main__":
