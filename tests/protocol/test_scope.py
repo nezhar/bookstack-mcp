@@ -23,7 +23,13 @@ from bookstack_mcp.tools.recent_changes import recent_changes
 from bookstack_mcp.tools.search import search
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import (
+    MISSING_BOOK,
+    SECRET,
+    FakeBookStack,
+    MakeServer,
+    page,
+)
 
 WRITE_TOOLS = {"append_to_page", "create_page", "edit_page", "update_page"}
 READ_TOOLS = {"browse", "read_page", "recent_changes", "search"}
@@ -31,44 +37,6 @@ READ_TOOLS = {"browse", "read_page", "recent_changes", "search"}
 # Book 1 is read, book 2 is write (both through book entries), book 3 is on shelf 7
 # (read), book 9 is outside the scope.
 SCOPE = "book:1=read,book:2=write,shelf:7=read"
-MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
-MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
-MISSING_BOOK = {"error": {"code": 404, "message": "The requested resource could not be found."}}
-MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
-SECRET = "Quarterly salaries"  # noqa: S105 - page text that must not leak
-
-
-def page(page_id: int, book_id: int, **fields: Any) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "id": page_id,
-        "name": f"{SECRET} {page_id}",
-        "book_id": book_id,
-        "chapter_id": 0,
-        "editor": "markdown",
-        "markdown": f"{SECRET}: the content of page {page_id}.",
-        "raw_html": "",
-        "html": "",
-        "updated_at": "2026-10-01T10:00:00.000000Z",
-        "revision_count": 1,
-        "tags": [],
-    }
-    body.update(fields)
-    return body
-
-
-@pytest.fixture
-def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
-    """Shelf 7 holds book 3; pages 10, 20, 30 and 90 live in books 1, 2, 3 and 9."""
-    fake_bookstack.add("GET", "/api/shelves/7", {"id": 7, "books": [{"id": 3, "name": "C"}]})
-    for page_id, book_id in ((10, 1), (20, 2), (30, 3), (90, 9)):
-        fake_bookstack.add("GET", f"/api/pages/{page_id}", page(page_id, book_id))
-    fake_bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
-    fake_bookstack.add("GET", "/api/chapters/11", {"id": 11, "book_id": 1, "name": "Ch"})
-    fake_bookstack.add("GET", "/api/chapters/91", {"id": 91, "book_id": 9, "name": SECRET})
-    fake_bookstack.add("GET", "/api/chapters/99", MISSING_CHAPTER, status=404)
-    fake_bookstack.add("GET", "/api/books/99", MISSING_BOOK, status=404)
-    fake_bookstack.add("GET", "/api/shelves/99", MISSING_SHELF, status=404)
-    return fake_bookstack
 
 
 async def tool_names(server: Any) -> set[str]:

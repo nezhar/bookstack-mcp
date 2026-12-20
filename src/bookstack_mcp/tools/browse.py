@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from typing import Annotated, Any, Literal
 
 from fastmcp.exceptions import ToolError
@@ -265,7 +265,7 @@ async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
 
 async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
     chapter = await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
-    await deps.scope.require(chapter.get("book_id"), via="chapter")
+    await deps.scope.require_item("chapter", chapter if isinstance(chapter, Mapping) else {})
     links = deps.links
     pages = [
         _item(p, links.page(int(p["id"])))

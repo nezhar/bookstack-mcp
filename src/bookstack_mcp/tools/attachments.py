@@ -108,7 +108,7 @@ async def list_attachments(
             page = await deps.client.get_json(PAGES_READ.path(page_id))
         except BookStackNotFound:
             return empty  # what BookStack lists for a page that does not exist
-        if not await deps.scope.can_read(_field(page, "book_id")):
+        if not await deps.scope.item_readable("page", page if isinstance(page, Mapping) else {}):
             return empty
     result = await deps.client.list_page(
         ATTACHMENTS_LIST.path(), count=MAX_COUNT, sort="order", filters={"uploaded_to": page_id}
@@ -277,7 +277,9 @@ async def _require_page(deps: Deps, attachment: Mapping[str, Any]) -> None:
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("attachment") from None
-    await deps.scope.require(_field(page, "book_id"), via="attachment")
+    await deps.scope.require_item(
+        "page", page if isinstance(page, Mapping) else {}, via="attachment"
+    )
 
 
 def _too_large(

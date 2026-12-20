@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import httpx2
 import pytest
 from pydantic import ValidationError
 
+from bookstack_mcp.client import BookStackClient, BookStackNotFound, RetryPolicy
 from bookstack_mcp.config import LADDER, GrantEntry, format_rights, parse_scope
+from bookstack_mcp.scope import Scope, ScopeError
 
 
 def grant(kind: str, item_id: int, rights: str) -> GrantEntry:
@@ -52,3 +57,83 @@ def test_parse_scope_gives_grant_entries() -> None:
         grant("book", 12, "rcu"),
         grant("book", 14, "rcud"),
     )
+
+
+BASE_URL = "https://docs.example.com"
+
+
+def make_scope(entries: list[GrantEntry], shelves: dict[int, list[int]] | None = None) -> Scope:
+    shelves = shelves or {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        shelf_id = int(request.url.path.rsplit("/", 1)[1])
+        books = [{"id": b} for b in shelves.get(shelf_id, [])]
+        return httpx2.Response(200, json={"id": shelf_id, "books": books})
+
+    client = BookStackClient(
+        BASE_URL, "id", "secret", transport=httpx2.MockTransport(handler), retry=RetryPolicy(0)
+    )
+    return Scope(entries, client)
+
+
+def page(page_id: int, book_id: int, chapter_id: int = 0) -> dict[str, Any]:
+    return {"id": page_id, "book_id": book_id, "chapter_id": chapter_id}
+
+
+async def test_page_entry_beats_its_book() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("page", 42, "r")])
+    assert await scope.item_rights("page", page(42, 12)) == frozenset({"r"})
+    assert await scope.item_rights("page", page(43, 12)) == frozenset({"r", "c", "u", "d"})
+
+
+async def test_chapter_entry_beats_book_for_its_pages() -> None:
+    scope = make_scope([grant("book", 12, "r"), grant("chapter", 7, "ru")])
+    assert await scope.item_rights("page", page(42, 12, chapter_id=7)) == frozenset({"r", "u"})
+    assert await scope.item_rights("chapter", {"id": 7, "book_id": 12}) == frozenset({"r", "u"})
+    assert await scope.item_rights("page", page(43, 12)) == frozenset({"r"})
+
+
+async def test_page_entry_beats_its_chapter() -> None:
+    scope = make_scope([grant("chapter", 7, "rcud"), grant("page", 42, "")])
+    assert await scope.item_rights("page", page(42, 12, chapter_id=7)) == frozenset()
+
+
+async def test_shelf_reaches_pages_through_their_book() -> None:
+    scope = make_scope([grant("shelf", 3, "ru")], shelves={3: [12]})
+    assert await scope.item_rights("page", page(42, 12)) == frozenset({"r", "u"})
+
+
+async def test_page_alone_in_an_ungranted_book() -> None:
+    scope = make_scope([grant("page", 42, "ru")])
+    assert await scope.item_rights("page", page(42, 99)) == frozenset({"r", "u"})
+    assert await scope.item_rights("page", page(43, 99)) is None
+
+
+async def test_carved_out_page_looks_missing() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("page", 42, "")])
+    with pytest.raises(BookStackNotFound, match=r"Page not found\."):
+        await scope.require_item("page", page(42, 12))
+
+
+async def test_read_only_page_in_a_writable_book_refuses_update() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("page", 42, "r")])
+    with pytest.raises(ScopeError, match=r"Page 42 does not allow update.*page:42=ru"):
+        await scope.require_item("page", page(42, 12), need="u")
+
+
+async def test_require_item_via_names_the_missing_kind() -> None:
+    scope = make_scope([grant("page", 42, "")])
+    with pytest.raises(BookStackNotFound, match="could not be found"):
+        await scope.require_item("page", page(42, 12), via="attachment")
+
+
+async def test_has_item_entries() -> None:
+    assert not make_scope([grant("book", 1, "r")]).has_item_entries
+    assert make_scope([grant("chapter", 1, "r")]).has_item_entries
+    assert make_scope([grant("page", 1, "")]).has_item_entries
+
+
+async def test_rights_from_the_book_name_the_book_when_refusing() -> None:
+    scope = make_scope([grant("book", 12, "r"), grant("page", 7, "ru")])
+    with pytest.raises(ScopeError, match=r"Book 12 does not allow update.*book:12=ru"):
+        await scope.require_item("page", page(42, 12), need="u")

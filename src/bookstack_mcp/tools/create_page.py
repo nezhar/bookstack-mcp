@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any
 
 from fastmcp.exceptions import ToolError
@@ -197,7 +198,7 @@ async def create_page(
         field, content = "html", html
     elif template_page_id is not None:
         template = await deps.client.get_json(PAGES_READ.path(template_page_id))
-        await deps.scope.require(template.get("book_id"), via="page")
+        await deps.scope.require_item("page", template if isinstance(template, Mapping) else {})
         source = select_source(template)
         if not source.text:
             raise ToolError(

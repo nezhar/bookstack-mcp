@@ -168,7 +168,7 @@ async def _page_readable(deps: Deps, page_id: int) -> bool:
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         return False
-    return await deps.scope.can_read(_book_id(page))
+    return await deps.scope.item_readable("page", page if isinstance(page, Mapping) else {})
 
 
 async def _scoped_images(
@@ -659,7 +659,12 @@ async def _require_page(deps: Deps, image: Mapping[str, Any], *, write: bool = F
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("image") from None
-    await deps.scope.require(_book_id(page), need="u" if write else "r", via="image")
+    await deps.scope.require_item(
+        "page",
+        page if isinstance(page, Mapping) else {},
+        need="u" if write else "r",
+        via="image",
+    )
 
 
 def _summary(image: Mapping[str, Any], notes: list[str] | None = None) -> ImageSummary:

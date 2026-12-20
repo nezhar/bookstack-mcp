@@ -33,6 +33,7 @@ from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
 from bookstack_mcp.client.version import Features
 from bookstack_mcp.config import Settings
 from bookstack_mcp.logs import setup_logging
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import ToolSpec
 
@@ -181,19 +182,70 @@ MakeServer = Callable[..., FastMCP[Any]]
 def make_server(bookstack_client: BookStackClient, registry_check: RegistryCheck) -> MakeServer:
     """`make_server(tools=[...], version="v26.05.5", read_only=True, ...)`.
 
-    Keyword arguments other than `tools` and `version` are settings fields. `version` also
-    sets what `registry_check` allows.
+    Keyword arguments other than `tools` and `version` are settings fields; `scope` may
+    also be a built `Scope`, used as it is. `version` also sets what `registry_check` allows.
     """
 
     def factory(
-        *, tools: Sequence[ToolSpec], version: str = VERSION, **settings: Any
+        *,
+        tools: Sequence[ToolSpec],
+        version: str = VERSION,
+        scope: Scope | str | None = None,
+        **settings: Any,
     ) -> FastMCP[Any]:
         registry_check.features = Features.from_version(version)
+        if scope is not None and not isinstance(scope, Scope):
+            settings["scope"] = scope  # the BOOKSTACK_MCP_SCOPE text
+            scope = None
         return build_server(
-            make_settings(**settings), bookstack_client, system_info(version), tools=tools
+            make_settings(**settings),
+            bookstack_client,
+            system_info(version),
+            tools=tools,
+            scope=scope,
         )
 
     return factory
+
+
+MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
+MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_BOOK = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
+SECRET = "Quarterly salaries"  # noqa: S105 - page text that must not leak
+
+
+def page(page_id: int, book_id: int, **fields: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "id": page_id,
+        "name": f"{SECRET} {page_id}",
+        "book_id": book_id,
+        "chapter_id": 0,
+        "editor": "markdown",
+        "markdown": f"{SECRET}: the content of page {page_id}.",
+        "raw_html": "",
+        "html": "",
+        "updated_at": "2026-10-01T10:00:00.000000Z",
+        "revision_count": 1,
+        "tags": [],
+    }
+    body.update(fields)
+    return body
+
+
+@pytest.fixture
+def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
+    """Shelf 7 holds book 3; pages 10, 20, 30 and 90 live in books 1, 2, 3 and 9."""
+    fake_bookstack.add("GET", "/api/shelves/7", {"id": 7, "books": [{"id": 3, "name": "C"}]})
+    for page_id, book_id in ((10, 1), (20, 2), (30, 3), (90, 9)):
+        fake_bookstack.add("GET", f"/api/pages/{page_id}", page(page_id, book_id))
+    fake_bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
+    fake_bookstack.add("GET", "/api/chapters/11", {"id": 11, "book_id": 1, "name": "Ch"})
+    fake_bookstack.add("GET", "/api/chapters/91", {"id": 91, "book_id": 9, "name": SECRET})
+    fake_bookstack.add("GET", "/api/chapters/99", MISSING_CHAPTER, status=404)
+    fake_bookstack.add("GET", "/api/books/99", MISSING_BOOK, status=404)
+    fake_bookstack.add("GET", "/api/shelves/99", MISSING_SHELF, status=404)
+    return fake_bookstack
 
 
 @pytest.fixture

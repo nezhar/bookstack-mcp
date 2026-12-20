@@ -514,7 +514,7 @@ async def _owners_in_scope(deps: Deps, owners: frozenset[int]) -> bool:
             page = await deps.client.get_json(PAGES_READ.path(owner))
         except BookStackNotFound:
             return False
-        if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
+        if not isinstance(page, Mapping) or not await deps.scope.item_readable("page", page):
             return False
     return True
 
@@ -892,7 +892,7 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: s
             page = await deps.client.get_json(PAGES_READ.path(owner))
         except BookStackNotFound:
             return False
-        if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
+        if not isinstance(page, Mapping) or not await deps.scope.item_readable("page", page):
             return False
         owners.add(owner)
     return True

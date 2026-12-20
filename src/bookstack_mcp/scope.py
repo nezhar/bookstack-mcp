@@ -191,6 +191,10 @@ class Scope:
         self._shelves: dict[int, Rights] = {
             e.id: e.rights for e in self._entries if e.kind == "shelf"
         }
+        self._chapters: dict[int, Rights] = {
+            e.id: e.rights for e in self._entries if e.kind == "chapter"
+        }
+        self._pages: dict[int, Rights] = {e.id: e.rights for e in self._entries if e.kind == "page"}
         self._client = client
         self._refresh_s = refresh_s
         self._retry_s = min(retry_s, refresh_s)
@@ -496,21 +500,91 @@ class Scope:
                 f"{from_book} if moving should be allowed."
             )
 
+    @property
+    def has_item_entries(self) -> bool:
+        """Whether any chapter or page entry exists. Then a book's contents can differ from the
+        book's own rights, so no list or search inside a book may be passed through unfiltered."""
+        return bool(self._chapters or self._pages)
+
+    async def item_rights(
+        self, kind: Literal["page", "chapter"], item: Mapping[str, Any]
+    ) -> Rights | None:
+        """What the grant allows on page or chapter `item` (as read from BookStack, with its
+        `id`, `book_id` and, for a page, `chapter_id`): its own entry, else (a page) its
+        chapter's, else its book's rights. `None` when nothing covers it."""
+        if not self._active:
+            return self._unscoped
+        item_id = _id(item.get("id"))
+        if kind == "page" and item_id in self._pages:
+            return self._pages[item_id]
+        chapter_id = item_id if kind == "chapter" else _id(item.get("chapter_id"))
+        if chapter_id in self._chapters:
+            return self._chapters[chapter_id]
+        return await self.book_rights(_book_id(item))
+
+    async def item_readable(
+        self, kind: Literal["page", "chapter"], item: Mapping[str, Any]
+    ) -> bool:
+        """Whether the grant allows reading page or chapter `item` (always, without a grant)."""
+        rights = await self.item_rights(kind, item)
+        return rights is not None and "r" in rights
+
+    def _decided_by_item(self, kind: Literal["page", "chapter"], item: Mapping[str, Any]) -> bool:
+        """Whether a page or chapter entry decides for `item`, so no shelf list matters."""
+        item_id = _id(item.get("id"))
+        chapter_id = item_id if kind == "chapter" else _id(item.get("chapter_id"))
+        return (kind == "page" and item_id in self._pages) or chapter_id in self._chapters
+
+    async def require_item(
+        self,
+        kind: Literal["page", "chapter"],
+        item: Mapping[str, Any],
+        *,
+        need: Right = "r",
+        via: ItemKind | None = None,
+        fresh: bool = False,
+    ) -> None:
+        """Pass when the grant allows `need` on page or chapter `item`. Without `r` it looks
+        missing (as `via`, else as `kind`); with `r` but not `need`, `ScopeError`.
+        `fresh` with `need="d"`: re-read the `d` shelf entries first, unless an entry on the
+        item, its chapter or its book decides."""
+        book = _book_id(item)
+        if (
+            fresh
+            and need == "d"
+            and self._active
+            and book is not None
+            and book not in self._books
+            and not self._decided_by_item(kind, item)
+        ):
+            await self._reread_delete_shelves(book)
+        rights = await self.item_rights(kind, item)
+        if rights is None or "r" not in rights:
+            raise not_found(via or kind)
+        if need not in rights:
+            if book is not None and not self._decided_by_item(kind, item):
+                # The book's rights decide: name the book, as `require` does.
+                raise self._lacks(f"Book {book}", need, rights, f"book:{book}")
+            item_id = item.get("id")
+            raise self._lacks(f"{kind.capitalize()} {item_id}", need, rights, f"{kind}:{item_id}")
+
     async def page(
         self, page_id: int, *, need: Right = "r", fresh: bool = False
     ) -> Mapping[str, Any]:
         """`GET /pages/{page_id}`, then check `need` on it (`fresh` before a real delete)."""
         page = await self._client.get_json(PAGES_READ.path(page_id))
-        await self.require(_book_id(page), need=need, via="page", fresh=fresh)
-        return page if isinstance(page, Mapping) else {}
+        item: Mapping[str, Any] = page if isinstance(page, Mapping) else {}
+        await self.require_item("page", item, need=need, fresh=fresh)
+        return item
 
     async def chapter(
         self, chapter_id: int, *, need: Right = "r", fresh: bool = False
     ) -> Mapping[str, Any]:
         """`GET /chapters/{chapter_id}`, then check `need` on it."""
         chapter = await self._client.get_json(CHAPTERS_READ.path(chapter_id))
-        await self.require(_book_id(chapter), need=need, via="chapter", fresh=fresh)
-        return chapter if isinstance(chapter, Mapping) else {}
+        item: Mapping[str, Any] = chapter if isinstance(chapter, Mapping) else {}
+        await self.require_item("chapter", item, need=need, fresh=fresh)
+        return item
 
     def search_hit_in_scope(self, hit: Mapping[str, Any], readable: frozenset[int]) -> bool:
         """Whether a `/api/search` hit is in the scope, given `readable_books()`.

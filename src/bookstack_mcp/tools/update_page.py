@@ -268,7 +268,7 @@ async def update_page(
         page: Mapping[str, Any] | None = None
         if expected_updated_at is not None or dry_run or deps.scope.active:
             page = await deps.client.get_json(PAGES_READ.path(page_id))
-            await deps.scope.require(page.get("book_id"), need="u", via="page")
+            await deps.scope.require_item("page", page, need="u")
             if move_to is not None:
                 await move_to.check(deps, page_id, page)
             try:
