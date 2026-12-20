@@ -90,6 +90,8 @@ async def create_book(
     if shelf_id is not None:
         deps.scope.require_shelf(shelf_id)  # outside the grant the shelf looks missing
         deps.scope.require_shelf(shelf_id, need="c")
+    if deps.scope.active and default_template_id is not None:
+        await deps.scope.page(default_template_id)  # one the grant hides looks missing
     body: dict[str, Any] = {"name": name}
     if description is not None:
         body["description"] = description

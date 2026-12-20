@@ -338,3 +338,25 @@ async def test_create_book_note_when_the_read_back_lacks_the_book(
     assert result.structured_content["shelf_id"] is None
     [note] = result.structured_content["notes"]
     assert "may not be on shelf 3" in note and "update_item" in note
+
+
+async def test_create_book_template_the_grant_hides_looks_missing(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/90", {"id": 90, "name": "Secret", "book_id": 9})
+    fake_bookstack.add("GET", "/api/pages/42", {"id": 42, "name": "Secret", "book_id": 1})
+    fake_bookstack.add(
+        "GET", "/api/pages/99", {"error": {"code": 404, "message": "Page not found."}}, status=404
+    )
+    _live_shelf(fake_bookstack, [1])
+    server = make_server(
+        tools=[create_book], toolsets=STRUCTURE, grant="shelf:3=rc,book:1=r,page:42="
+    )
+    args = {"name": "Handbook", "shelf_id": 3}
+    missing = await _call(server, "create_book", {**args, "default_template_id": 99})
+    assert missing.content[0].text.startswith("BookStack error (HTTP 404): Page not found.")
+    for template in (90, 42):
+        hidden = await _call(server, "create_book", {**args, "default_template_id": template})
+        assert hidden.is_error
+        assert hidden.content[0].text == missing.content[0].text
+    assert not [r for r in fake_bookstack.requests if r.method in {"POST", "PUT"}]
