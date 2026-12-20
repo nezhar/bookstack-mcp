@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{ title }} - BookStack MCP</title>
+<link rel="stylesheet" href="/admin/static/ui.css">
+</head>
+<body>
+<header>
+<p class="brand">BookStack MCP</p>
+{% if user %}
+<nav aria-label="Main">
+<ul>
+<li><a href="/admin/grants">My grants</a></li>
+{% if user.role == "admin" %}
+<li><a href="/admin/users">Users</a></li>
+<li><a href="/admin/all-grants">All grants</a></li>
+<li><a href="/admin/audit">Audit log</a></li>
+{% endif %}
+<li><a href="/admin/password">Change password</a></li>
+<li>
+<form method="post" action="/admin/logout" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Sign out</button>
+</form>
+</li>
+</ul>
+<p class="who">Signed in as {{ user.username }}</p>
+</nav>
+{% endif %}
+</header>
+<main>
+<h1>{{ title }}</h1>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

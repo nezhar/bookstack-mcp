@@ -25,6 +25,7 @@ from typing import NoReturn
 from bookstack_mcp import __version__
 from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
 from bookstack_mcp.accounts.store import Store, StoreError, inspect_store
+from bookstack_mcp.accounts.throttle import LoginThrottle
 from bookstack_mcp.client import (
     BookStackClient,
     BookStackError,
@@ -51,6 +52,7 @@ from bookstack_mcp.http_transport import (
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
+from bookstack_mcp.ui.app import Ui, add_ui_routes, make_templates
 
 logger = logging.getLogger("bookstack_mcp")
 
@@ -346,7 +348,7 @@ async def startup_scope(
 async def serve(settings: Settings) -> None:
     """Run the server until stopped. Over HTTP with `BOOKSTACK_MCP_DB_PATH`, the accounts store
     is opened first (a `StoreError` stops startup) and closed on the way out; grant tokens are
-    checked against it."""
+    checked against it, and the web UI is served under `/admin`."""
     if settings.transport != "http" or settings.db_path is None:
         if settings.db_path is not None:
             logger.warning(
@@ -380,6 +382,10 @@ async def _serve(settings: Settings, store: Store | None) -> None:
         http = settings.transport == "http"
         auth = build_auth(settings, store=store) if http else None
         mcp = build_server(settings, client, system, scope=scope, late_system=late, auth=auth)
+        if http and store is not None:
+            # The web UI under /admin: only over HTTP with the store.
+            ui = Ui(settings, store, client, scope, LoginThrottle(), make_templates())
+            add_ui_routes(mcp, ui)
         extra: dict[str, object] = {
             "version": system.version,
             "toolsets": sorted(settings.toolsets),

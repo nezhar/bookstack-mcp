@@ -925,6 +925,10 @@ async def test_serve_over_http_with_oauth_and_health(
     assert start.listen == "127.0.0.1:8123"  # type: ignore[attr-defined]
 
 
+def _route_paths(mcp: FastMCP) -> set[str]:
+    return {getattr(route, "path", "") for route in mcp._get_additional_http_routes()}
+
+
 async def test_serve_over_http_opens_the_store_for_grant_tokens(
     env: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -957,6 +961,7 @@ async def test_serve_over_http_opens_the_store_for_grant_tokens(
     [mcp] = runs
     assert isinstance(mcp.auth, KeycloakAuthProvider)
     assert isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+    assert "/admin/login" in _route_paths(mcp)  # the web UI comes with the store
     assert db_path.exists()
     assert len(closed) == 1
     [opened] = [r for r in caplog.records if r.getMessage() == "accounts store opened"]
@@ -1016,6 +1021,7 @@ async def test_serve_over_http_without_a_store_takes_no_grant_tokens(
     [mcp] = runs
     assert isinstance(mcp.auth, KeycloakAuthProvider)
     assert not isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+    assert not any(path.startswith("/admin") for path in _route_paths(mcp))
 
 
 def test_a_store_that_cannot_be_opened_stops_startup(
