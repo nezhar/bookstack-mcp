@@ -1,5 +1,5 @@
 # Keeps the pinned digests and versions current: the base images in the Dockerfile, Caddy in the
-# compose example, and the actions in the workflows.
+# compose example, Keycloak in the local stack, and the actions in the workflows.
 version: 2
 updates:
   - package-ecosystem: docker
@@ -12,6 +12,10 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: docker-compose
     directory: /deploy
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
     schedule:
       interval: weekly
   - package-ecosystem: github-actions
