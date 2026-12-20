@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 import httpx2
+import pytest
 from fastmcp.utilities.tests import asgi_server
 
 from bookstack_mcp.accounts.passwords import verify_password
@@ -16,6 +17,7 @@ from bookstack_mcp.config import parse_grant
 from bookstack_mcp.http_transport import MCP_PATH, build_auth, http_options
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.update_page import update_page
+from bookstack_mcp.ui import admin_views
 
 from .conftest import FakeBookStack, IssueGrant, system_info
 from .http_helpers import (  # noqa: F401 - fixtures by name
@@ -499,3 +501,76 @@ async def test_the_audit_log_pages_newest_first(ui: UiClient) -> None:
     assert 'href="/admin/audit?offset=200"' not in second.text
     for bad in ("-1", "x", "1&offset=2", "99999999"):
         assert (await ui.http.get(f"/admin/audit?offset={bad}")).status_code == 400, bad
+
+
+async def test_an_admin_disabled_mid_reset_gets_no_password(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # B resets A's password; while B's argon2 hash runs, A disables B. B must get no password.
+    a = await make_user(ui.store, "alice", ADMIN_PASSWORD, role="admin")
+    b = await admin(ui, "bert")
+    real = admin_views.hash_password
+
+    async def slow_hash(password: str) -> str:
+        await ui.store.disable_user(b.id, by=a.id)
+        return await real(password)
+
+    monkeypatch.setattr(admin_views, "hash_password", slow_hash)
+    page = await ui.http.get("/admin/users")
+    response = await ui.http.post(
+        f"/admin/users/{a.id}/reset-password",
+        data={"csrf": ui.csrf(page)},
+        headers={"Origin": ORIGIN},
+    )
+    assert response.status_code == 403 and not INITIAL.search(response.text)
+    kept = await ui.store.user(a.id)
+    assert kept is not None and kept.password_hash == a.password_hash
+    assert not kept.must_change_password
+    assert all(r.action != "password_reset" for r in await ui.store.audit_rows(offset=0, count=20))
+
+
+async def test_an_admin_demoted_mid_change_changes_nothing(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = await make_user(ui.store, "alice", ADMIN_PASSWORD, role="admin")
+    b = await admin(ui, "bert")
+    real = admin_views.hash_password
+
+    async def slow_hash(password: str) -> str:
+        await ui.store.set_role(b.id, "user", by=a.id)
+        return await real(password)
+
+    monkeypatch.setattr(admin_views, "hash_password", slow_hash)
+    page = await ui.http.get("/admin/users")
+    response = await ui.http.post(
+        "/admin/users",
+        data={"csrf": ui.csrf(page), "username": "mallory", "role": "admin"},
+        headers={"Origin": ORIGIN},
+    )
+    assert response.status_code == 403 and not INITIAL.search(response.text)
+    assert await ui.store.user_by_name("mallory") is None
+
+
+async def test_one_time_password_pages_warn_against_reloading(ui: UiClient) -> None:
+    await admin(ui)
+    created = await ui.post(
+        "/admin/users", {"username": "bob", "role": "user"}, from_page="/admin/users"
+    )
+    assert "do not reload this page" in created.text.lower()
+    again = await ui.http.post(
+        "/admin/users",
+        data={"csrf": ui.csrf(created), "username": "bob", "role": "user"},
+        headers={"Origin": ORIGIN},
+    )
+    assert "taken" in again.text and not INITIAL.search(again.text)  # a reload shows nothing
+    bob = await ui.store.user_by_name("bob")
+    assert bob is not None
+    reset = await act(ui, bob.id, "reset-password")
+    assert "reloading creates a new password and signs bob out again" in reset.text.lower()
+
+
+async def test_the_role_buttons_warn_about_the_allowance(ui: UiClient) -> None:
+    await admin(ui)
+    await make_user(ui.store, "bob", PASSWORD)
+    page = await ui.http.get("/admin/users")
+    assert "no allowance" in page.text and "full entries" in page.text

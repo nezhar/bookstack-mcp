@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from bookstack_mcp.accounts.store import Session, User
+from bookstack_mcp.accounts.store import NotAdmin, Session, User
 from bookstack_mcp.config import Settings
 from bookstack_mcp.ui import sessions
 
@@ -32,6 +32,7 @@ __all__ = [
     "MAX_FIELD_BYTES",
     "MAX_FORM_BYTES",
     "MAX_FORM_FIELDS",
+    "NOT_ADMIN_NOW",
     "PASSWORD_PATH",
     "SECURITY_HEADERS",
     "Signed",
@@ -93,6 +94,11 @@ _MESSAGES = {
     405: "No such page.",
     413: "The form is too large.",
 }
+
+NOT_ADMIN_NOW = (
+    "You are no longer an enabled admin: nothing was changed. Ask another admin if this is "
+    "unexpected."
+)
 
 Outcome = Literal["ok", "refused", "failed", "throttled", "error"]
 
@@ -260,6 +266,10 @@ async def run(
         response = await work()
     except HTTPException as exc:
         response = error_page(ui, exc.status_code)
+    except NotAdmin:
+        # Demoted or disabled after `guarded` read the role: the store refused the change.
+        outcome(request, "refused")
+        response = error_page(ui, 403, NOT_ADMIN_NOW)
     except Exception as exc:
         # The type only: an exception's text may quote a form value.
         logger.error("ui request failed", extra={"action": action, "outcome": type(exc).__name__})

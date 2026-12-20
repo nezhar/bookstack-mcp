@@ -10,8 +10,11 @@ read from the store on each request, so a demoted admin loses them at once.
   (`no-store`), never in a URL, a log line or an audit row; only its hash is stored.
 - The allowance editor is the grant editor's entry logic (`ui.entries`) on the allowance,
   within the admin's picker scope (the env grant), versioned like a grant.
-- Every change is audited in its own transaction, by ids, entries, a role or a count: never a
-  user name, password or item name. User names are untrusted (the store may hold names from
+- Every change is audited in the same transaction as the change itself, by ids, entries, a
+  role or a count: never a user name, password or item name. That transaction also checks
+  again that the acting admin is still an enabled admin (`NotAdmin`, a 403 page through
+  `security.run`): the role `guarded` read may be stale by then, as an argon2 hash runs in
+  between. User names are untrusted (the store may hold names from
   older rules): templates escape them.
 """
 
@@ -56,6 +59,7 @@ from bookstack_mcp.ui.entries import (
     query_level,
     reads_for,
 )
+from bookstack_mcp.ui.grant_views import ALL_GRANTS_PATH
 from bookstack_mcp.ui.security import (
     Endpoint,
     Signed,
@@ -74,7 +78,6 @@ if TYPE_CHECKING:
 __all__ = ["AUDIT_PAGE", "USERS_PATH", "routes"]
 
 USERS_PATH = "/admin/users"
-ALL_GRANTS_PATH = "/admin/all-grants"
 AUDIT_PATH = "/admin/audit"
 AUDIT_PAGE = 100
 _AUDIT_OFFSET_MAX = 10_000_000

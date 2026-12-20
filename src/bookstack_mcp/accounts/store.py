@@ -35,6 +35,7 @@ __all__ = [
     "Inspection",
     "LastAdmin",
     "LimitReached",
+    "NotAdmin",
     "Role",
     "Session",
     "Store",
@@ -87,6 +88,13 @@ class LimitReached(StoreError):
 
 class AllowanceChanged(StoreError):
     """The allowance's version is not the one the caller read: it changed meanwhile."""
+
+
+class NotAdmin(StoreError):
+    """The acting user is no longer an enabled admin (demoted or disabled meanwhile)."""
+
+    def __init__(self) -> None:
+        super().__init__("the acting user is no longer an enabled admin")
 
 
 class LastAdmin(StoreError):
@@ -393,6 +401,18 @@ class Store:
             raise StoreError("no such user")
 
     @staticmethod
+    def _require_admin(conn: sqlite3.Connection, user_id: int | None) -> None:
+        """Inside an admin change's transaction: the actor must still be an enabled admin
+        (`NotAdmin`), whatever the page checked before; `None` is the CLI on the host."""
+        if user_id is None:
+            return
+        row = conn.execute("SELECT role, disabled FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            raise StoreError("no such user")
+        if row["role"] != "admin" or row["disabled"]:
+            raise NotAdmin
+
+    @staticmethod
     def _audit_in(
         conn: sqlite3.Connection,
         now: int,
@@ -434,7 +454,7 @@ class Store:
                     row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,))
                     created = _user(row.fetchone())
                     if audited_by is not None:
-                        self._require_user(conn, audited_by[0])
+                        self._require_admin(conn, audited_by[0])
                         self._audit_in(
                             conn,
                             now,
@@ -503,7 +523,7 @@ class Store:
             now = self.now()
             with self._tx(conn, "reset password"):
                 self._require_user(conn, user_id)
-                self._require_user(conn, by)
+                self._require_admin(conn, by)
                 conn.execute(
                     "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
                     (password_hash, int(must_change_password), user_id),
@@ -536,7 +556,7 @@ class Store:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
             with self._tx(conn, "set role"):
-                self._require_user(conn, by)
+                self._require_admin(conn, by)
                 if role != "admin":
                     self._keep_an_admin(conn, user_id)
                 else:
@@ -554,7 +574,7 @@ class Store:
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
             with self._tx(conn, "disable user"):
-                self._require_user(conn, by)
+                self._require_admin(conn, by)
                 self._keep_an_admin(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 1 WHERE id = ?", (user_id,))
                 revoked = conn.execute(
@@ -577,7 +597,7 @@ class Store:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
             with self._tx(conn, "enable user"):
-                self._require_user(conn, by)
+                self._require_admin(conn, by)
                 self._require_user(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 0 WHERE id = ?", (user_id,))
                 self._audit_in(conn, now, by, "user_enabled", f"user:{user_id}")
@@ -606,7 +626,7 @@ class Store:
             now = self.now()
             with self._tx(conn, "set allowance"):
                 self._require_user(conn, user_id)
-                self._require_user(conn, by)
+                self._require_admin(conn, by)
                 row = conn.execute(
                     "SELECT version FROM allowances WHERE user_id = ?", (user_id,)
                 ).fetchone()
@@ -776,7 +796,13 @@ class Store:
         def work(conn: sqlite3.Connection) -> bool:
             now = self.now()
             with self._tx(conn, "revoke grant"):
-                self._require_user(conn, by)
+                owner = conn.execute(
+                    "SELECT owner_id FROM grants WHERE id = ?", (grant_id,)
+                ).fetchone()
+                if by is not None and (owner is None or owner["owner_id"] != by):
+                    self._require_admin(conn, by)  # another's grant: admins only
+                else:
+                    self._require_user(conn, by)
                 return (
                     conn.execute(
                         "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"

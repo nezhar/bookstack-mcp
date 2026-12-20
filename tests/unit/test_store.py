@@ -18,6 +18,7 @@ from bookstack_mcp.accounts.store import (
     GrantChanged,
     LastAdmin,
     LimitReached,
+    NotAdmin,
     Store,
     StoreError,
 )
@@ -331,7 +332,7 @@ async def test_allowance_is_read_and_overwritten(store: Store) -> None:
     bob = await store.create_user("bob", "h", role="user", must_change_password=False)
     assert await store.allowance(bob.id) == ((), {})
     await store.set_allowance(bob.id, parse_grant("book:1=r"), {"book:1": "A"}, by=None)
-    await store.set_allowance(bob.id, parse_grant("book:2=ru"), {"book:2": "B"}, by=bob.id)
+    await store.set_allowance(bob.id, parse_grant("book:2=ru"), {"book:2": "B"}, by=None)
     entries, labels = await store.allowance(bob.id)
     assert [str(e) for e in entries] == ["book:2=ru"]
     assert labels == {"book:2": "B"}
@@ -582,3 +583,59 @@ async def test_a_reset_may_force_a_password_change(store: Store) -> None:
     await store.reset_password(bob.id, "new-hash", by=None, must_change_password=True)
     changed = await store.user(bob.id)
     assert changed is not None and changed.must_change_password
+
+
+async def _actors(store: Store) -> tuple[int, int, int]:
+    """An enabled admin, a demoted one (a user now) and a disabled admin."""
+    root = await store.create_user("root", "h", role="admin", must_change_password=False)
+    demoted = await store.create_user("dee", "h", role="admin", must_change_password=False)
+    disabled = await store.create_user("dis", "h", role="admin", must_change_password=False)
+    await store.set_role(demoted.id, "user", by=root.id)
+    await store.disable_user(disabled.id, by=root.id)
+    return root.id, demoted.id, disabled.id
+
+
+async def test_every_admin_change_needs_an_enabled_admin(store: Store) -> None:
+    root, demoted, disabled = await _actors(store)
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    before = len(await store.audit_rows(offset=0, count=100))
+    for actor in (demoted, disabled):
+        changes = [
+            store.disable_user(bob.id, by=actor),
+            store.enable_user(bob.id, by=actor),
+            store.set_role(bob.id, "admin", by=actor),
+            store.reset_password(bob.id, "x", by=actor, must_change_password=True),
+            store.set_allowance(bob.id, parse_grant("book:1=r"), {}, by=actor),
+            store.create_user(
+                f"new{actor}",
+                "h",
+                role="admin",
+                must_change_password=True,
+                audited_by=(actor, "admin"),
+            ),
+        ]
+        for change in changes:
+            with pytest.raises(NotAdmin):
+                await change
+    kept = await store.user(bob.id)
+    assert kept is not None and kept.role == "user" and not kept.disabled
+    assert kept.password_hash == "h" and not kept.must_change_password  # noqa: S105
+    assert await store.allowance(bob.id) == ((), {})
+    assert [u.username for u in await store.users()] == ["root", "dee", "dis", "bob"]
+    assert len(await store.audit_rows(offset=0, count=100)) == before
+    await store.set_role(bob.id, "admin", by=root)  # an enabled admin still may
+    await store.set_role(bob.id, "user", by=None)  # and the CLI
+
+
+async def test_revoking_anothers_grant_needs_an_enabled_admin(store: Store) -> None:
+    root, demoted, disabled = await _actors(store)
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(bob.id, "laptop")
+    for actor in (demoted, disabled):
+        with pytest.raises(NotAdmin):
+            await store.revoke_grant(grant.id, by=actor)
+    kept = await store.grant(grant.id)
+    assert kept is not None and kept.revoked_at is None
+    assert await store.revoke_grant(grant.id, by=root)
+    own = await store.create_grant(bob.id, "own")
+    assert await store.revoke_grant(own.id, by=bob.id)  # an owner revokes their own
