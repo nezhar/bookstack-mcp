@@ -273,6 +273,32 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 - `/health` and the OAuth metadata answer without a token and reveal nothing about BookStack beyond whether it answers.
 - In the web UI (`/admin`, with `BOOKSTACK_MCP_DB_PATH`), an admin has no allowance: their grants are bounded by the server's own limits only. Making a user an admin therefore lets that user's existing grants give their full entries at once; making an admin a user again bounds their grants by the allowance row they had before, if any, or gives them nothing. Check a user's grants under "All grants" before changing their role.
 
+## Accounts, grants and grant tokens
+
+Besides Keycloak, the HTTP server can issue its own bearer tokens, grant tokens, to people it has accounts for. Each token carries a grant of its own, a list of shelf, book, chapter and page entries as in [Limiting the server with a grant](#limiting-the-server-with-a-grant), that can only be narrower than what the server allows. The accounts, allowances, grants and the audit log live in one SQLite file, and people manage them in a small web UI at `{BOOKSTACK_MCP_PUBLIC_URL}/admin`. Everything stays off until `BOOKSTACK_MCP_DB_PATH` is set; over stdio it does nothing.
+
+1. **Turn it on.** Set `BOOKSTACK_MCP_DB_PATH` to the absolute path of the store file, on a local filesystem (not a network share) in a directory that exists. The server creates the file, readable by its user only (mode 0600), and refuses one that others may read. `bookstack-mcp check` reports the file without creating, migrating or writing it.
+2. **Create the first admin** on the host, with the same settings:
+
+   ```sh
+   bookstack-mcp admin create --username alice
+   ```
+
+   The password comes from a prompt (or the first line of stdin), never from an argument or the environment. `admin reset-password --username alice` sets a new one and `admin list` shows the users.
+3. **Sign in** at `https://mcp.example.com/admin`. Admins create users there: the new user's one-time password is shown once, and the user must choose their own at the first sign-in. A user name gets 5 failed sign-ins, and a client address 20, within 15 minutes before further attempts fail; the limits are kept in memory, so a restart clears them. A sign-in lasts `BOOKSTACK_MCP_UI_SESSION_MINUTES` (480 by default) from the moment of sign-in, with no extension while it is used, and ends earlier when a user is disabled or signs out.
+4. **Set allowances.** A user can grant only what their allowance, set by an admin under Users, allows (the same entries as a grant, narrower than the server's own `BOOKSTACK_MCP_GRANT`). A new user with no allowance can grant nothing. An admin has no allowance, so their grants are bounded only by the server's own limits: making a user an admin drops the allowance's effect, as the [security model](#security-model) says.
+5. **Issue a grant.** Under Grants a user makes a grant, adds items to it, sets their rights (`r`, `c`, `u`, `d`) and issues a token with a lifetime of 7, 30, 90 or 365 days. Items are chosen in a picker that browses BookStack one level at a time, without JavaScript, and shows only what the user may grant; a carve-out (empty rights) hides an item inside one the grant allows. The token, `bsmcp_gt_` followed by 43 characters, is shown once, in the answer to issuing it: copy it then, since the server keeps only its SHA-256. Rotating a token replaces it; revoking it ends it at the next request.
+6. **Use the token** in an MCP client as a bearer token:
+
+   ```sh
+   claude mcp add --transport http bookstack https://mcp.example.com/mcp \
+     --header "Authorization: Bearer bsmcp_gt_..."
+   ```
+
+What a request with a grant token may do is the intersection of three limits, worked out for every request: the grant's entries, the allowance of the user who issued it and the server's own `BOOKSTACK_MCP_GRANT`, `BOOKSTACK_MCP_SCOPE` and `BOOKSTACK_MCP_READ_ONLY`. A lowered allowance or an edited grant applies at the next request; a token whose grant is revoked or expired, or whose owner is disabled, gets a 401 at the next request. The tool list shows only the tools the request may use, and one that is hidden is refused like an unknown tool. Deletes need `d` in the grant and `BOOKSTACK_MCP_ALLOW_DELETE=true` or an entry with `d` in the server's own grant before any grant can delete. BookStack still sees only the service account: the grant token decides what this server allows, not who BookStack thinks it is.
+
+Back up the store like a secret: it holds password hashes and the hashes of tokens and sessions, and whoever can write it can create grants. A consistent copy while the server runs: `sqlite3 store.sqlite3 ".backup copy.sqlite3"`. The `/admin` pages use a session cookie of their own and never a bearer token, send no script and cannot be framed; see [docs/security.md](docs/security.md).
+
 ## Troubleshooting
 
 Run `bookstack-mcp check` first: it shows BookStack's answer and a hint. Tool errors carry the same message to the assistant.

@@ -11,12 +11,16 @@ The [deployment checklist](#deployment-checklist) at the end lists what to set u
 - **The BookStack API token.** It belongs to one BookStack user, the service account, and every request the server sends acts as that user. Over HTTP everyone who signs in shares it. Whoever holds the token can do anything that user may do through BookStack's API, without the server's limits.
 - **BookStack content:** shelves, books, chapters, pages and their revisions, attachments, images and comments, including content the people using the server should not see or change.
 - **Keycloak access tokens** of the people who sign in over HTTP.
+- **The accounts store** (`BOOKSTACK_MCP_DB_PATH`, over HTTP only): a SQLite file holding password hashes (argon2id), the SHA-256 of every grant token and of every UI session id, the users' allowances, the grants' entries and the audit log. A copy of it holds no usable secret, but whoever can write the file can make users, allowances and grants, and so tokens for the service account's access.
+- **Grant tokens** (`bsmcp_gt_...`) and **UI sessions:** bearer secrets of the people who issued or opened them, valid until they expire or are revoked.
 - **The network the server runs in.** Hosts the server can reach, such as cloud metadata services or internal applications, that a URL from a model could aim at.
 - **BookStack's capacity:** its API rate limit for the service account, its CPU and storage.
 
 **Actors**
 
 - **People who use the server**, through an MCP client: over stdio the person who configured it, over HTTP everyone who can sign in to the Keycloak realm. Trusted with what the service account may do, within the server's settings.
+- **UI users and admins** (with the accounts store): a signed-in user may issue grant tokens for themselves within their allowance; an admin also manages users and allowances, revokes any grant and reads the audit log. Both are trusted with no more than their allowance (an admin: the server's own limits) and can be steered by phishing, cross-site requests or a stolen cookie or token.
+- **Whoever administers the host:** can read and change the store file and run `bookstack-mcp admin`. Trusted.
 - **The model.** It acts for the person but reads content written by others, so it may follow instructions planted there (prompt injection). The server treats every tool call as possibly steered: its limits hold whatever the model sends.
 - **Page authors:** anyone who can write content the server reads (pages, names, tags, comments, attachments, images, revision notes). Untrusted.
 - **MCP clients** and their registration with Keycloak; other web pages open in a user's browser.
@@ -124,7 +128,7 @@ A model can be steered by text it reads. What it can do then is bounded, from th
 
 ### Unauthorised HTTP callers
 
-**Keycloak access tokens, or grant tokens.** Every request but `/health`, the OAuth metadata and the web UI under `/admin` (which takes its own session cookie and never a bearer token, see [the web UI](#the-web-ui)) needs a bearer token: a grant token (below), or a Keycloak access token that is:
+**Keycloak access tokens, or grant tokens.** Every request but `/health`, the OAuth metadata and the web UI under `/admin` (which takes its own session cookie and never a bearer token, see [accounts, grants and the web UI](#accounts-grants-and-the-web-ui)) needs a bearer token: a grant token (below), or a Keycloak access token that is:
 
 - signed with RS256 by one of the realm's signing keys, fetched from its JWKS (keys published for encryption do not count, nor do unsigned tokens or other algorithms);
 - issued by `BOOKSTACK_MCP_OAUTH_ISSUER`, for the audience (the public URL, or `BOOKSTACK_MCP_OAUTH_AUDIENCE`), with `openid` and the scopes in `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`;
@@ -167,7 +171,7 @@ Anything else gets a 401 before a tool runs, so BookStack gets no request.
 
 **Dynamic client registration only with consent.** The server issues no tokens and registers no clients; Keycloak does. Its "Consent Required" and "Trusted Hosts" registration policies decide whether a self-registered client can get a token for a user, and with it the shared account (see [the realm](#the-keycloak-realm)). There is no automated test for this: it is Keycloak's configuration. The release checklist checks the maintainers' realm by hand; every deployment has to check its own.
 
-### The web UI
+### Accounts, grants and the web UI
 
 With the HTTP transport and `BOOKSTACK_MCP_DB_PATH`, the server serves a web UI under `/admin` for accounts and grants; without both it serves none. Its pages are FastMCP custom routes on the same app as `/mcp`, behind the same Host and Origin checks.
 
@@ -210,6 +214,26 @@ With the HTTP transport and `BOOKSTACK_MCP_DB_PATH`, the server serves a web UI 
 
 - Code: `src/bookstack_mcp/ui/security.py`, `run`, `outcome`.
 - Tests: `tests/protocol/test_ui_auth.py::test_the_session_cookie_is_not_logged`.
+
+**11. Passwords: argon2id, a policy, one failure message.** The UI's passwords are hashed with argon2id (64 MiB, a random salt, parameters kept in the hash) after NFKC normalisation, so only the hash is stored. A password needs at least 12 characters (at most `MAX_PASSWORD`) and may not be the user name; an initial or reset password made by the server is random and long and shown once, and its user must choose a new one before anything else. A sign-in for a name that does not exist, or a disabled user, verifies against a dummy hash computed once, so the time tells nothing (see the sign-in limits above).
+
+- Code: `src/bookstack_mcp/accounts/passwords.py`, `hash_password`, `verify_password`, `check_password_policy`, `check_username`, `MAX_ARGON2_AT_ONCE`; `src/bookstack_mcp/accounts/throttle.py`, `LoginThrottle`.
+- Tests: `tests/unit/test_passwords.py::test_hash_is_argon2id_and_verifies`, `tests/unit/test_passwords.py::test_unknown_user_is_verified_against_a_dummy_hash`, `tests/unit/test_passwords.py::test_policy`, `tests/unit/test_passwords.py::test_password_may_not_be_the_user_name`, `tests/unit/test_passwords.py::test_initial_passwords_are_random_and_long`, `tests/unit/test_passwords.py::test_passwords_are_nfkc_normalised`, `tests/unit/test_passwords.py::test_dummy_hash_is_computed_lazily`, `tests/unit/test_throttle.py::test_five_failures_block_the_name_for_the_window`.
+
+**12. The store file: private, local, versioned.** The server creates the store file with mode 0600 and refuses to open one that group or other may access (and its `-wal` and `-shm` files), one that is not a regular file, a missing directory, or one whose schema version is newer than the code knows. Migrations run in order, each in its own transaction with its version bump, and a migration run by two processes at once runs once. The file is opened in WAL mode with foreign keys on, so keep it on a local filesystem. `bookstack-mcp check` reports the store without creating, migrating or writing it.
+
+- Code: `src/bookstack_mcp/accounts/store.py`, `Store.open`, `_check_file`, `_prepare`, `inspect_store`; `src/bookstack_mcp/accounts/migrations.py`, `migrate`; `src/bookstack_mcp/__main__.py`, `_check_store`.
+- Tests: `tests/unit/test_store.py::test_new_file_is_private_and_in_wal_mode`, `tests/unit/test_store.py::test_file_others_may_read_is_refused`, `tests/unit/test_store.py::test_missing_directory_is_refused`, `tests/unit/test_store.py::test_newer_schema_is_refused`, `tests/unit/test_store.py::test_reopening_migrates_nothing_twice`, `tests/unit/test_store.py::test_dangling_symlink_directory_and_foreign_file_are_refused`, `tests/unit/test_store.py::test_side_files_are_private_after_use`, `tests/unit/test_store.py::test_migrate_rereads_the_version_inside_the_transaction`, `tests/unit/test_store.py::test_foreign_keys_are_on_and_tables_are_strict`, `tests/unit/test_main.py::test_check_reports_the_accounts_store`, `tests/unit/test_main.py::test_check_reports_an_existing_store`, `tests/unit/test_main.py::test_check_fails_for_an_unusable_store`, `tests/unit/test_main.py::test_a_store_that_cannot_be_opened_stops_startup`.
+
+**13. The audit log holds no secrets.** Sign-ins, sign-outs, password changes, user, role, allowance and grant changes are written to the store's `audit` table, in the transaction of the change they record, from a fixed list of actions (`AUDIT_ACTIONS`; any other is refused). A row holds the time, the actor's id, the action, a target such as `grant:7` and a detail made of entries (`book:12=ru`) or roles only: never a password, token, cookie, session id, user name typed at sign-in or item name. Rows older than a year are removed at startup; the log is shown to admins only, 100 rows a page.
+
+- Code: `src/bookstack_mcp/accounts/store.py`, `Store.audit`, `Store._audit_in`, `AUDIT_ACTIONS`, `AUDIT_KEEP_S`, `Store.prune`; `src/bookstack_mcp/ui/entries.py`, `detail`; `src/bookstack_mcp/ui/admin_views.py`, `_audit`.
+- Tests: `tests/unit/test_store.py::test_audit_keeps_a_year`, `tests/unit/test_store.py::test_unknown_audit_action_is_refused`, `tests/unit/test_store.py::test_create_user_audits_in_the_same_transaction`, `tests/unit/test_store.py::test_user_changes_are_audited_in_their_transaction`, `tests/protocol/test_ui_admin.py::test_audit_log_holds_no_secrets`, `tests/protocol/test_ui_grants.py::test_every_change_is_audited_without_names_or_tokens`, `tests/protocol/test_ui_auth.py::test_sign_in_and_out_are_audited`.
+
+**14. The admin commands never take a password from arguments or the environment.** `bookstack-mcp admin create`, `reset-password` and `list` work on the store from the host, with no network. A password is read from the terminal (asked twice, no echo) or the first line of stdin, at most `MAX_PASSWORD` characters, and is never printed or logged; there is no option for it, so it appears in no process list, shell history or environment. The commands need `BOOKSTACK_MCP_DB_PATH` and act as no signed-in user (`by=None`), which is why only someone with the host's access to the store file can use them.
+
+- Code: `src/bookstack_mcp/accounts/cli.py`, `add_admin_parser`, `run_admin`, `_read_password`.
+- Tests: `tests/unit/test_admin_cli.py::test_there_is_no_password_option`, `tests/unit/test_admin_cli.py::test_admin_create_reads_the_password_from_stdin`, `tests/unit/test_admin_cli.py::test_admin_create_refuses_a_short_password`, `tests/unit/test_admin_cli.py::test_overlong_stdin_is_refused`, `tests/unit/test_admin_cli.py::test_tty_prompt_mismatch_exits_1`, `tests/unit/test_admin_cli.py::test_admin_needs_the_db_path`, `tests/unit/test_admin_cli.py::test_reset_password_ends_sessions_and_audits`.
 
 ### Accountability under a shared account
 
@@ -340,6 +364,16 @@ Never grant `settings-manage`, `users-manage`, `user-roles-manage`, `restriction
 - The proxy caps request bodies at about four thirds of `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` plus 1 MB (base64). For the default, the compose example's Caddyfile sets `request_body { max_size 15MB }`, and its nginx note `client_max_body_size 15m;`; raise the cap with the setting. The proxy can also limit requests per client.
 - MCP answers come as server-sent events: no response buffering at the proxy, and a read timeout of at least 300 seconds.
 - Outgoing traffic from the server: BookStack and Keycloak, and the public internet only when URL fetching is on.
+
+### The accounts store and the web UI
+
+Only when `BOOKSTACK_MCP_DB_PATH` is set (HTTP):
+
+- Keep the store file on a local volume of the server alone (a Docker named volume mounted at `/data`, not a network share), readable by the server's user only (mode 0600; the directory 0700), and back it up (`sqlite3 store.sqlite3 ".backup copy.sqlite3"`) as carefully as the BookStack token: it holds password hashes and token hashes, and whoever can write it can create grants.
+- Create the first admin with `bookstack-mcp admin create --username alice` (password from the prompt or stdin), then keep the admin group small; an admin has no allowance, so give people the user role and an allowance of their own.
+- Serve `/admin` only through the TLS proxy at the public URL (cookies are `Secure` and the Origin check names it); the sign-in limits live in memory, so restart resets them.
+- Set `BOOKSTACK_MCP_UI_SESSION_MINUTES` to the shortest sessions people accept (absolute expiry, no idle timeout), and issue grant tokens with short lifetimes; rotate or revoke tokens that may have leaked, and disable users who leave.
+- A grant can delete only where `BOOKSTACK_MCP_ALLOW_DELETE=true` or the env grant has `d` allows it.
 
 ### The Keycloak realm
 

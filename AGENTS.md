@@ -38,6 +38,7 @@ Tests:
 - `tests/protocol/` drives the server through the FastMCP in-memory client.
 - `tests/integration/` runs against a real BookStack in Docker.
   The `bookstack` fixture starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875) and provisions admin and viewer API tokens. `bookstack` and `admin_client` are in `tests/conftest.py`, shared with `tests/contract/`; `viewer_client`, `sandbox_book`, `tinker` and the helpers are in `tests/integration/conftest.py`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
+- Accounts and web UI: `tests/unit/` covers the store, passwords, throttle, tokens, templates and the admin commands; `tests/protocol/test_grant_tokens.py`, `test_ui_auth.py`, `test_ui_grants.py`, `test_ui_admin.py` and `test_ui_tree.py` drive grant tokens and `/admin`. Fixtures in `tests/protocol/conftest.py`: `store` (a `Store` in `tmp_path` on the controllable `store_clock`) and `issue_grant` (`await issue_grant("book:1=r", allowance="book:1=rcu")` returns an issued token); `ui` (a signed-in-capable `UiClient` over the real routes) is in `tests/protocol/ui_helpers.py`. `tests/integration/test_accounts.py` covers the picker's reads and a grant token against a real BookStack.
 - `tests/contract/` checks `client/endpoints.py` against the API docs of a real BookStack (`GET /api/docs.json`), on the same fixture.
 - `tests/keycloak/` checks the HTTP transport's token checks against a real Keycloak (`RUN_KEYCLOAK=1`, with Keycloak on `localhost:8080` and the realms in `tests/keycloak/realms` imported; see the Keycloak job in `.github/workflows/integration.yml`). `tests/protocol/test_http.py` covers the same with tokens signed by a local key; `tests/protocol/http_helpers.py` holds its realm, token and request helpers, shared with `tests/protocol/test_grant_tokens.py` (grant tokens over HTTP, with the `store` and `issue_grant` fixtures of `tests/protocol/conftest.py`). `tests/protocol/ui_helpers.py` holds the `ui` fixture (the real HTTP app with the UI routes on httpx2's `ASGITransport`, `UiClient.login`, `.post` with the page's CSRF token) and `make_user`, used by `tests/protocol/test_ui_*.py`.
 - `tests/image/` smoke-tests the Docker image as a running container, and `deploy/compose.yml` through its Caddy (`RUN_IMAGE=1`; see the image job in `.github/workflows/integration.yml`, which starts both with the BookStack fixture, the image also with the Keycloak test realm).
@@ -70,6 +71,9 @@ CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog se
 - Never log page content, markdown, HTML, file data, tokens, secrets, passwords or query strings.
 - Errors reach the model as FastMCP `ToolError`, stating what failed, BookStack's message, and how to fix it.
 - After adding or changing a tool (name, docstring, inputs, toolset, annotations, `needs`), resource or prompt, run `uv run python scripts/gen_tool_docs.py` and commit `docs/tools.md`. Never edit that file by hand.
+- Store access only through `Store` methods, with times from its clock (`Store.now`), never `time.time()` in a caller; the actor's rights are checked again inside the change's transaction.
+- UI templates never use `|safe` or `Markup`, and every page goes through `ui.security.guarded` (or `run` for the public ones).
+- Audit actions come from `AUDIT_ACTIONS`; a row's detail holds entries or roles only, never a name typed by a user, a password or a token.
 - Every new setting goes into the README's configuration table and `.env.example`, with its default and meaning.
 
 ### Writing a tool
