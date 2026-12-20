@@ -229,7 +229,7 @@ async def test_browse_says_when_the_list_was_too_long_to_check(
     assert (out["books"]["items"], out["books"]["total"]) == ([], 0)
     assert out["notes"] == [
         "BookStack lists more than 5000 books; only the first 5000 by name were checked "
-        "against BOOKSTACK_MCP_SCOPE, so books in the scope after those are not listed, and "
+        "against the server's grant, so books in the scope after those are not listed, and "
         "the total counts only those found. Narrow the list with name_contains."
     ]
 
@@ -254,8 +254,24 @@ async def test_recent_changes_says_when_there_were_too_many_to_check(
     assert (out["pages"], out["total"]) == ([], 0)
     assert out["notes"] == [
         "More than 5000 pages changed since then; only the 5000 newest were checked against "
-        "BOOKSTACK_MCP_SCOPE, so older changes in the scope are not listed, and the total "
+        "the server's grant, so older changes in the scope are not listed, and the total "
         "counts only those found. Use a later since, or book_id for one book in the scope."
+    ]
+
+
+async def test_recent_changes_in_one_book_does_not_suggest_book_id_when_capped(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/pages", long_list(5500))
+    # A page entry makes even a call for one book read the list and filter it.
+    server = make_server(tools=[recent_changes], grant="book:1=r,page:99999=")
+
+    out = await call(server, "recent_changes", book_id=1)
+
+    assert out["notes"] == [
+        "More than 5000 pages changed since then; only the 5000 newest were checked against "
+        "the server's grant, so older changes in the scope are not listed, and the total "
+        "counts only those found. Use a later since."
     ]
 
 
@@ -565,9 +581,7 @@ async def test_create_page_needs_a_writable_target(
     on_shelf = await error(server, "create_page", name="New", book_id=3, markdown="x")
     assert on_shelf.startswith("Book 3 does not allow create on this server")
     outside = await error(server, "create_page", name="New", book_id=9, markdown="x")
-    assert outside.startswith(
-        "Book 9 is not in this server's grant (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE)"
-    )
+    assert outside.startswith("Book 9 is not in this server's grant (BOOKSTACK_MCP_SCOPE)")
     chapter = await error(server, "create_page", name="New", chapter_id=11, markdown="x")
     assert chapter.startswith("Book 1 does not allow create on this server")
     outside_chapter = await error(server, "create_page", name="New", chapter_id=91, markdown="x")

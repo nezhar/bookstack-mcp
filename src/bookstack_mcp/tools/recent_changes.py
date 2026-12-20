@@ -150,8 +150,12 @@ async def _scoped_pages(
     if not found.complete:
         notes.append(
             f"More than {found.read} pages changed since then; only the {found.read} newest "
-            "were checked against BOOKSTACK_MCP_SCOPE, so older changes in the scope are not "
-            "listed, and the total counts only those found. Use a later since, or book_id "
-            "for one book in the scope."
+            "were checked against the server's grant, so older changes in the scope are not "
+            "listed, and the total counts only those found. Use a later since"
+            + (
+                "."
+                if filters.get("book_id") is not None
+                else ", or book_id for one book in the scope."
+            )
         )
     return ListPage(found.rows[offset : offset + count], len(found.rows)), notes

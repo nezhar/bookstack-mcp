@@ -49,6 +49,7 @@ __all__ = [
     "ConfigError",
     "GrantEntry",
     "GrantKind",
+    "GrantVariable",
     "LogLevel",
     "Right",
     "Rights",
@@ -98,6 +99,9 @@ LADDER: Mapping[AccessMode, Rights] = {
 """What each `BOOKSTACK_MCP_SCOPE` mode grants."""
 
 GrantKind = Literal["shelf", "book", "chapter", "page"]
+
+GrantVariable = Literal["BOOKSTACK_MCP_GRANT", "BOOKSTACK_MCP_SCOPE"]
+"""The settings a grant may come from."""
 
 
 def format_rights(rights: Rights) -> str:
@@ -242,8 +246,8 @@ def parse_grant(value: str) -> tuple[GrantEntry, ...]:
     return tuple(entries)
 
 
-_SCOPE_VAR = "BOOKSTACK_MCP_SCOPE"
-_GRANT_VAR = "BOOKSTACK_MCP_GRANT"
+_SCOPE_VAR: GrantVariable = "BOOKSTACK_MCP_SCOPE"
+_GRANT_VAR: GrantVariable = "BOOKSTACK_MCP_GRANT"
 _BLANK_REFUSED = (_SCOPE_VAR, _GRANT_VAR)
 """The settings whose blank value is refused rather than read as unset (see `_BlankScope`)."""
 
@@ -584,7 +588,7 @@ class Settings(BaseSettings):
         return self.grant if self.grant is not None else self.scope
 
     @property
-    def access_variable(self) -> str:
+    def access_variable(self) -> GrantVariable:
         """The variable the grant comes from: `BOOKSTACK_MCP_SCOPE` when that one is set, else
         `BOOKSTACK_MCP_GRANT` (also when neither is)."""
         return _SCOPE_VAR if self.scope is not None else _GRANT_VAR

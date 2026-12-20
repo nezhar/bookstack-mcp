@@ -1,9 +1,12 @@
-"""`BOOKSTACK_MCP_SCOPE` at run time: which books this server may read, create in, update or
-delete in.
+"""The grant at run time (`BOOKSTACK_MCP_GRANT`, or `BOOKSTACK_MCP_SCOPE`): which shelves,
+books, chapters and pages this server may read, create in, update or delete.
 
-The setting lists shelves and books, each `read`, `write` or `delete` (`config.parse_scope`),
-shorthand for the rights `r` (read), `rcu` (also create inside and update) and `rcud` (also
-delete); `config.LADDER` maps them. A book entry covers that book. A shelf entry covers the
+`BOOKSTACK_MCP_GRANT` lists entries with rights `r` (read), `c` (create inside), `u` (update)
+and `d` (delete) (`config.parse_grant`). `BOOKSTACK_MCP_SCOPE` lists shelves and books, each
+`read`, `write` or `delete` (`config.parse_scope`), shorthand for the rights `r`, `rcu` and
+`rcud`; `config.LADDER` maps them. Refusals suggest entries in the form of the setting in use.
+
+A book entry covers that book. A shelf entry covers the
 books on the shelf, as `GET /api/shelves/{id}` lists them; shelves are read at startup and again
 on the first check after `SHELF_REFRESH_S`, so a book added to a shelf is covered after the next
 refresh. A shelf this server changes itself is refreshed right after the change
@@ -44,7 +47,16 @@ from typing import Any, Literal
 from bookstack_mcp.client import BookStackClient, BookStackError, BookStackNotFound
 from bookstack_mcp.client.endpoints import CHAPTERS_READ, PAGES_READ, SHELVES_READ
 from bookstack_mcp.client.http import MAX_COUNT, ParamValue
-from bookstack_mcp.config import GrantEntry, Right, Rights, Settings, format_rights
+from bookstack_mcp.config import (
+    LADDER,
+    GrantEntry,
+    GrantKind,
+    GrantVariable,
+    Right,
+    Rights,
+    Settings,
+    format_rights,
+)
 
 __all__ = [
     "NOT_FOUND_MESSAGES",
@@ -81,7 +93,6 @@ _RIGHT_WORDS: Mapping[Right, tuple[str, str]] = {
     "d": ("delete", "deleted"),
 }
 """Each right as a verb, and what "Nothing was ..." says when it is missing."""
-_GRANT_VARS = "BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE"
 
 NOT_FOUND_MESSAGES: Mapping[ItemKind, str] = {
     "page": "Page not found.",
@@ -162,7 +173,7 @@ def _shelf_book_ids(shelf_id: int, shelf: object) -> frozenset[int]:
 
 def _log_unreadable(shelf_id: int, exc: BookStackError) -> None:
     logger.warning(
-        "a shelf in BOOKSTACK_MCP_SCOPE could not be read; it covers no books until it can be",
+        "a shelf in the grant could not be read; it covers no books until it can be",
         extra={"shelf_id": shelf_id, "status": exc.status},
     )
 
@@ -172,7 +183,9 @@ class Scope:
     (page, its chapter, its book, the union of its shelves). Build it with `Scope.from_settings`.
 
     `refresh_s`, `retry_s` and `clock` decide when shelves are read again; tests pass a fake
-    clock to force a refresh.
+    clock to force a refresh. `variable` names the setting the entries come from, so that a
+    refusal suggests an entry in its form (`book:5=write` for `BOOKSTACK_MCP_SCOPE`,
+    `book:5=ru` for `BOOKSTACK_MCP_GRANT`).
     """
 
     def __init__(
@@ -185,8 +198,10 @@ class Scope:
         refresh_s: float = SHELF_REFRESH_S,
         retry_s: float = SHELF_RETRY_S,
         clock: Callable[[], float] = time.monotonic,
+        variable: GrantVariable = "BOOKSTACK_MCP_GRANT",
     ) -> None:
         self._active = entries is not None
+        self._variable: GrantVariable = variable
         self._unscoped: Rights = _ALL if allow_delete and not read_only else _RCU
         """The rights on every item without a grant."""
         self._entries = tuple(e.read_only() if read_only else e for e in entries or ())
@@ -217,6 +232,7 @@ class Scope:
             client,
             read_only=settings.read_only,
             allow_delete=settings.allow_delete,
+            variable=settings.access_variable,
             **kwargs,
         )
 
@@ -227,6 +243,20 @@ class Scope:
         """Whether `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE` is set. Without either nothing
         is limited."""
         return self._active
+
+    @property
+    def variable(self) -> GrantVariable:
+        """The setting the entries come from: `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`."""
+        return self._variable
+
+    def _suggest(self, kind: GrantKind, item_id: object, rights: Rights) -> str:
+        """An entry giving `rights` on an item, in the form of the setting in use, named: for
+        `BOOKSTACK_MCP_SCOPE` (shelves and books only) the narrowest mode holding `rights`, else
+        letters for `BOOKSTACK_MCP_GRANT`."""
+        if self._variable == "BOOKSTACK_MCP_SCOPE" and kind in ("shelf", "book"):
+            mode = next(mode for mode, held in LADDER.items() if rights <= held)
+            return f"{kind}:{item_id}={mode} in BOOKSTACK_MCP_SCOPE"
+        return f"{kind}:{item_id}={format_rights(rights)} in BOOKSTACK_MCP_GRANT"
 
     @property
     def grants_write(self) -> bool:
@@ -272,7 +302,7 @@ class Scope:
             shelf_books[shelf_id] = ids
             statuses.append(ShelfStatus(shelf_id, len(ids)))
             logger.debug(
-                "read a shelf in BOOKSTACK_MCP_SCOPE",
+                "read a shelf in the grant",
                 extra={"shelf_id": shelf_id, "count": len(ids)},
             )
         failed = any(status.books is None for status in statuses)
@@ -414,15 +444,17 @@ class Scope:
             if need != "r" and via is None:
                 verb, done = _RIGHT_WORDS[need]
                 raise ScopeError(
-                    f"Book {book_id} is not in this server's grant ({_GRANT_VARS}), so it cannot "
-                    f"{verb} there. Nothing was {done}; use a book the grant allows {verb} in, "
-                    "or ask the server's operator to add this one."
+                    f"Book {book_id} is not in this server's grant ({self._variable}), so it "
+                    f"cannot {verb} there. Nothing was {done}; use a book the grant allows {verb} "
+                    "in, or ask the server's operator to add this one."
                 )
             raise not_found(via or "book")
         if need not in rights:
-            raise self._lacks(f"Book {book_id}", need, rights, f"book:{book_id}")
+            raise self._lacks(f"Book {book_id}", need, rights, ("book", book_id))
 
-    def _lacks(self, item: str, need: Right, rights: Rights, entry: str) -> ScopeError:
+    def _lacks(
+        self, item: str, need: Right, rights: Rights, entry: tuple[GrantKind, object]
+    ) -> ScopeError:
         """The error for `need` missing where the grant gives `rights`."""
         verb, done = _RIGHT_WORDS[need]
         if not self._active and need == "d":
@@ -436,7 +468,7 @@ class Scope:
         return ScopeError(
             f"{item} does not allow {verb} on this server: its grant gives "
             f"{format_rights(rights)}, not {need}. Nothing was {done}; ask the server's "
-            f"operator for an entry such as {entry}={format_rights(rights | {need})} if that "
+            f"operator for an entry such as {self._suggest(*entry, rights | {need})} if that "
             "should be allowed."
         )
 
@@ -446,20 +478,20 @@ class Scope:
         shelf; anything else raises `ScopeError` saying the shelf is not in the grant."""
         if not self._active:
             if need not in self._unscoped:
-                raise self._lacks(f"Shelf {shelf_id}", need, self._unscoped, "")
+                raise self._lacks(f"Shelf {shelf_id}", need, self._unscoped, ("shelf", shelf_id))
             return
         rights = self._shelves.get(shelf_id)
         if rights is None or "r" not in rights:
             if need != "r":
                 verb, done = _RIGHT_WORDS[need]
                 raise ScopeError(
-                    f"Shelf {shelf_id} is not in this server's grant ({_GRANT_VARS}), so it "
+                    f"Shelf {shelf_id} is not in this server's grant ({self._variable}), so it "
                     f"cannot {verb} it. Nothing was {done}; use a shelf the grant allows that "
                     "on, or ask the server's operator to add this one."
                 )
             raise not_found("shelf")
         if need not in rights:
-            raise self._lacks(f"Shelf {shelf_id}", need, rights, f"shelf:{shelf_id}")
+            raise self._lacks(f"Shelf {shelf_id}", need, rights, ("shelf", shelf_id))
 
     async def require_join(self, book_id: int, shelf_id: int) -> None:
         """Pass when book `book_id` may join shelf `shelf_id`: `u` on the book, and unless a book
@@ -476,7 +508,7 @@ class Scope:
                 f"{format_rights(current | extra)} in the book, where it allows only "
                 f"{format_rights(current)} now. Nothing was written; leave the book off this "
                 "shelf, or ask the server's operator for an entry such as "
-                f"book:{book_id}={format_rights(current | extra)} if that should be allowed."
+                f"{self._suggest('book', book_id, current | extra)} if that should be allowed."
             )
 
     async def require_move_item(
@@ -528,10 +560,14 @@ class Scope:
             target = (
                 f"chapter {to_chapter_id} in book {to_book}" if to_chapter_id else f"book {to_book}"
             )
-            if entry := self._item_entry(kind, item):
-                label = f"{entry[0]}:{entry[1]}={format_rights(entry[2] | extra)}"
+            if self._variable == "BOOKSTACK_MCP_SCOPE":
+                # Shelf and book entries only: the source book's mode would have to widen.
+                label = self._suggest("book", from_book, before | extra)
             else:
-                label = f"book:{from_book}={format_rights(before | extra)}"
+                # The item's own entry travels with it and keeps its rights as they are; a page
+                # entry never holds c.
+                kept = before - {"c"} if kind == "page" else before
+                label = self._suggest(kind, item.get("id"), kept)
             raise ScopeError(
                 f"{kind.capitalize()} {item.get('id')} cannot move from {source} to {target}: "
                 f"the grant allows {format_rights(extra)} more in {target} than in {source}. "
@@ -604,11 +640,12 @@ class Scope:
         if rights is None or "r" not in rights:
             raise not_found(via or kind)
         if need not in rights:
+            label: tuple[GrantKind, object]
             if entry := self._item_entry(kind, item):
                 entry_kind, entry_id, _ = entry
-                name, label = f"{entry_kind.capitalize()} {entry_id}", f"{entry_kind}:{entry_id}"
+                name, label = f"{entry_kind.capitalize()} {entry_id}", (entry_kind, entry_id)
             else:  # the book's rights decide: name the book, as `require` does
-                name, label = f"Book {book}", f"book:{book}"
+                name, label = f"Book {book}", ("book", book)
             raise self._lacks(name, need, rights, label)
 
     async def require_contents_deletable(
@@ -634,7 +671,7 @@ class Scope:
                     f"inside it has a grant entry without d ({entry[0]}:{entry[1]}="
                     f"{format_rights(rights)}). Nothing was deleted; delete the other items one "
                     "by one, or ask the server's operator for d there (an entry such as "
-                    f"{entry[0]}:{entry[1]}={format_rights(rights | {'d'})})."
+                    f"{self._suggest(entry[0], entry[1], rights | {'d'})})."
                 )
 
     async def page(
@@ -710,7 +747,7 @@ class Scope:
             if len(page.data) < MAX_COUNT or read >= page.total:
                 return ScanResult(rows, complete=True, read=read)
         logger.warning(
-            "stopped reading a list for BOOKSTACK_MCP_SCOPE; later items are left out",
+            "stopped reading a list for the grant; later items are left out",
             extra={"path": path, "count": read},
         )
         return ScanResult(rows, complete=False, read=read)

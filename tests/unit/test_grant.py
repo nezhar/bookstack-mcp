@@ -1,4 +1,5 @@
-"""Rights and grant entries: the model behind BOOKSTACK_MCP_SCOPE and BOOKSTACK_MCP_GRANT."""
+"""BOOKSTACK_MCP_GRANT: parsing the setting, rights and grant entries (BOOKSTACK_MCP_SCOPE's
+too), and how chapter and page entries decide."""
 
 from __future__ import annotations
 
@@ -424,8 +425,8 @@ async def test_move_out_of_a_narrower_chapter_to_the_top_level_is_refused() -> N
     assert str(info.value) == (
         "Page 42 cannot move from chapter 7 in book 12 to book 12: the grant allows d more in "
         "book 12 than in chapter 7 in book 12. Nothing was written; copy the content into the "
-        "new place instead, or ask the server's operator for an entry such as chapter:7=rcud "
-        "if moving should be allowed."
+        "new place instead, or ask the server's operator for an entry such as page:42=ru in "
+        "BOOKSTACK_MCP_GRANT if moving should be allowed."
     )
 
 
@@ -438,9 +439,17 @@ async def test_move_into_a_wider_chapter_is_refused() -> None:
     assert str(info.value) == (
         "Page 42 cannot move from book 12 to chapter 8 in book 12: the grant allows d more in "
         "chapter 8 in book 12 than in book 12. Nothing was written; copy the content into the "
-        "new place instead, or ask the server's operator for an entry such as book:12=rcud "
-        "if moving should be allowed."
+        "new place instead, or ask the server's operator for an entry such as page:42=ru in "
+        "BOOKSTACK_MCP_GRANT if moving should be allowed."
     )
+
+
+async def test_refused_chapter_move_suggests_the_chapters_own_entry() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("book", 13, "rcud")])
+    with pytest.raises(ScopeError, match=r"such as chapter:7=rcu in BOOKSTACK_MCP_GRANT"):
+        await scope.require_move_item(
+            "chapter", {"id": 7, "book_id": 12}, to_book=13, to_chapter=None
+        )
 
 
 async def test_move_into_a_chapter_is_for_pages_only() -> None:
@@ -495,7 +504,7 @@ async def test_a_hidden_chapter_does_not_hide_a_page_entry_without_delete() -> N
     with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 43 inside") as info:
         await scope.require_contents_deletable("book", 12, rows)
     assert "delete the other items one by one" in str(info.value)
-    assert "page:43=rd" in str(info.value)
+    assert "an entry such as page:43=rd in BOOKSTACK_MCP_GRANT" in str(info.value)
 
 
 async def test_a_page_entry_with_delete_in_a_chapter_without_it_passes() -> None:

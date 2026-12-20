@@ -195,7 +195,7 @@ async def _scoped_images(
     if not images.complete:
         notes.append(
             f"BookStack lists more than {images.read} images; only the {images.read} newest "
-            "were checked against BOOKSTACK_MCP_SCOPE, so older images in the scope are not "
+            "were checked against the server's grant, so older images in the scope are not "
             "listed, and the total counts only those found. Use page_id or name_contains."
         )
     return images.rows[offset : offset + count], len(images.rows), notes
@@ -240,7 +240,7 @@ async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[in
     if not pages.complete:
         notes.append(
             f"BookStack lists more than {pages.read} pages; only images on the {pages.read} "
-            "newest were checked against BOOKSTACK_MCP_SCOPE, so images on older pages in the "
+            "newest were checked against the server's grant, so images on older pages in the "
             "scope are not listed, and the total counts only those found. Use page_id for one "
             "page."
         )

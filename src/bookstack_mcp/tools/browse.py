@@ -163,7 +163,7 @@ async def _scoped_list(
         what = path.strip("/")
         notes.append(
             f"BookStack lists more than {found.read} {what}; only the first {found.read} by "
-            f"name were checked against BOOKSTACK_MCP_SCOPE, so {what} in the scope after "
+            f"name were checked against the server's grant, so {what} in the scope after "
             "those are not listed, and the total counts only those found. Narrow the list "
             "with name_contains."
         )

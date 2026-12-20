@@ -282,6 +282,7 @@ async def make_scope() -> AsyncIterator[Callable[..., Scope]]:
         )
         clients.append(client)
         entries = parse_scope(raw) if raw is not None else None
+        kwargs.setdefault("variable", "BOOKSTACK_MCP_SCOPE")
         return Scope(entries, client, **kwargs)
 
     yield factory
@@ -490,8 +491,13 @@ async def test_require_outside_looks_missing(make_scope: Any) -> None:
 
 async def test_require_write_on_a_book_named_outside_the_scope(make_scope: Any) -> None:
     scope = make_scope("book:1=write")
-    with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's grant"):
+    with pytest.raises(ScopeError) as info:
         await scope.require(9, need="u")
+    assert str(info.value) == (
+        "Book 9 is not in this server's grant (BOOKSTACK_MCP_SCOPE), so it cannot update there. "
+        "Nothing was written; use a book the grant allows update in, or ask the server's "
+        "operator to add this one."
+    )
 
 
 async def test_require_delete(make_scope: Any) -> None:
@@ -502,10 +508,10 @@ async def test_require_delete(make_scope: Any) -> None:
         for via in (None, "page", "chapter", "book"):
             with pytest.raises(ScopeError) as info:
                 await scope.require(book_id, need="d", via=via)
-            assert str(info.value).startswith(
+            assert str(info.value) == (
                 f"Book {book_id} does not allow delete on this server: its grant gives "
                 f"{letters}, not d. Nothing was deleted; ask the server's operator for an entry "
-                f"such as book:{book_id}={letters}d"
+                f"such as book:{book_id}=delete in BOOKSTACK_MCP_SCOPE if that should be allowed."
             )
     with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's grant .* delete"):
         await scope.require(9, need="d")
@@ -526,8 +532,10 @@ async def test_require_join_keeps_a_book_from_getting_a_wider_mode(make_scope: A
         "Book 1 cannot join shelf 7: on it, the grant would allow rcud in the book, "
         "where it allows only rcu now. Nothing was written"
     )
-    assert "book:1=rcud" in str(info.value)
+    assert "an entry such as book:1=delete in BOOKSTACK_MCP_SCOPE" in str(info.value)
     with pytest.raises(ScopeError, match=r"^Book 3 does not allow update"):
+        await scope.require_join(3, 6)
+    with pytest.raises(ScopeError, match=r"such as book:3=write in BOOKSTACK_MCP_SCOPE"):
         await scope.require_join(3, 6)
     with pytest.raises(ScopeError, match=r"^Book 9 is not in this server's grant"):
         await scope.require_join(9, 6)
@@ -550,10 +558,45 @@ async def test_require_move_keeps_content_from_getting_a_wider_mode(make_scope: 
         "Chapter 11 cannot move from book 1 to book 2: the grant allows d more in book 2 "
         "than in book 1. Nothing was written; copy the content into the new place instead"
     )
+    assert "an entry such as book:1=delete in BOOKSTACK_MCP_SCOPE" in str(info.value)
     with pytest.raises(ScopeError, match=r"^Book 4 does not allow update on this server"):
         await scope.require_move_item("page", item(10, 4), to_book=1, to_chapter=None)
     unscoped = make_scope(None, allow_delete=True)
     await unscoped.require_move_item("page", item(10, 1), to_book=2, to_chapter=None)
+
+
+async def test_refusals_under_the_grant_setting_suggest_letters(make_scope: Any) -> None:
+    scope = make_scope("book:1=read,shelf:6=write", variable="BOOKSTACK_MCP_GRANT")
+    with pytest.raises(ScopeError) as info:
+        await scope.require(1, need="u")
+    assert "an entry such as book:1=ru in BOOKSTACK_MCP_GRANT" in str(info.value)
+    with pytest.raises(ScopeError) as info:
+        scope.require_shelf(6, need="d")
+    assert "an entry such as shelf:6=rcud in BOOKSTACK_MCP_GRANT" in str(info.value)
+    with pytest.raises(ScopeError, match=r"grant \(BOOKSTACK_MCP_GRANT\), so it cannot"):
+        await scope.require(9, need="c")
+    with pytest.raises(ScopeError, match=r"grant \(BOOKSTACK_MCP_GRANT\), so it cannot"):
+        scope.require_shelf(9, need="u")
+
+
+async def test_shelf_refusals_under_the_scope_setting_name_a_mode(make_scope: Any) -> None:
+    scope = make_scope("shelf:6=read")
+    with pytest.raises(ScopeError) as info:
+        scope.require_shelf(6, need="c")
+    assert "an entry such as shelf:6=write in BOOKSTACK_MCP_SCOPE" in str(info.value)
+    with pytest.raises(ScopeError, match=r"grant \(BOOKSTACK_MCP_SCOPE\), so it cannot"):
+        scope.require_shelf(9, need="u")
+
+
+def test_from_settings_names_the_variable_in_use() -> None:
+    client: Any = None  # not used to build the scope
+    base = Settings(url=BASE_URL, token_id="id", token_secret="secret")  # noqa: S106
+    for update, variable in (
+        ({"scope": parse_scope("book:1=read")}, "BOOKSTACK_MCP_SCOPE"),
+        ({"grant": parse_scope("book:1=read")}, "BOOKSTACK_MCP_GRANT"),
+        ({}, "BOOKSTACK_MCP_GRANT"),
+    ):
+        assert Scope.from_settings(base.model_copy(update=update), client).variable == variable
 
 
 async def test_require_fresh_reads_again_the_delete_shelves_holding_the_book(
