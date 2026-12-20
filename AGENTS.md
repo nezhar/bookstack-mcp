@@ -184,7 +184,9 @@ async def rename_page(
     would give the item rights it has not now, suggesting the item's own entry; nothing moves,
     so nothing is checked, when book and chapter stay the same. `to_via` applies to the
     destination: pass `to_via="chapter"` when a chapter named it, so that it looks missing
-    outside the grant. Creating content needs `c` only. `c` on a shelf lets `create_book`
+    outside the grant. A chapter moving to another book takes its pages along: then also call
+    `await deps.scope.require_contents("chapter", chapter_id, pages, need="u")` with the pages
+    of the chapter as read (see "Writing a destructive tool" for what it refuses). Creating content needs `c` only. `c` on a shelf lets `create_book`
     append its new book to that shelf; under `BOOKSTACK_MCP_GRANT` `create_book` needs a
     `shelf_id` (`update_item` on a shelf still needs `u`). Under `BOOKSTACK_MCP_SCOPE` it stays
     hidden (`hidden_by_shorthand`) and refuses a call: that variable never allowed creating
@@ -261,7 +263,7 @@ possible; `delete_item` is the pattern.
   again the shelf entries with `d` holding the book. A page, chapter or book entry, or a
   shelf's own entry, decides without any list, so then nothing is read.
 - Deleting a book or chapter also deletes what is inside: after the `need="d"` check on it,
-  call `await deps.scope.require_contents_deletable(kind, item_id, contents)` with its
+  call `await deps.scope.require_contents(kind, item_id, contents, need="d")` with its
   chapters and pages (`type`, `id`, `book_id`, `chapter_id`), in the dry run too. It refuses
   when an item inside has its own (or its chapter's) entry without `d`, naming a visible
   one; an item the grant hides (empty rights) blocks the delete too, and the refusal names

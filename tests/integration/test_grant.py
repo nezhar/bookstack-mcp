@@ -417,6 +417,29 @@ async def test_move_into_a_book_allowing_more_is_refused(
     assert get(admin_client, f"/pages/{from_wide}")["book_id"] == narrow
 
 
+# -- 5b. a chapter move may not take pages whose entry lacks u ------------------------
+
+
+async def test_chapter_move_refused_for_a_page_entry_without_u(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, make: Maker
+) -> None:
+    source = make.book("a")
+    target = make.book("b")
+    chapter = make.chapter(source, "c")
+    kept = make.page("p", chapter_id=chapter)
+    make.page("q", chapter_id=chapter)
+
+    async with _mcp(bookstack, f"book:{source}=rcu,book:{target}=rcu,page:{kept}=r") as mcp:
+        refused = await error(mcp, "update_item", kind="chapter", id=chapter, book_id=target)
+
+    assert refused.startswith(
+        f"Chapter {chapter} cannot be moved: page {kept} inside it has a grant entry without u "
+        f"(page:{kept}=r). Nothing was written"
+    )
+    assert get(admin_client, f"/chapters/{chapter}")["book_id"] == source
+    assert get(admin_client, f"/pages/{kept}")["book_id"] == source
+
+
 # -- 6. a delete may not take items whose entry lacks d --------------------------------
 
 

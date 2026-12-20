@@ -182,13 +182,14 @@ async def _page(deps: Deps, page_id: int, fresh: bool) -> DeleteOutcome:
 async def _chapter(deps: Deps, chapter_id: int, fresh: bool) -> DeleteOutcome:
     chapter = await deps.scope.chapter(chapter_id, need="d", fresh=fresh)
     pages_raw = _rows(chapter.get("pages"))
-    await deps.scope.require_contents_deletable(
+    await deps.scope.require_contents(
         "chapter",
         chapter_id,
         [
             {**p, "type": "page", "book_id": chapter.get("book_id"), "chapter_id": chapter_id}
             for p in pages_raw
         ],
+        need="d",
     )
     pages = [_listed("page", p) for p in pages_raw]
     return DeleteOutcome(
@@ -223,7 +224,7 @@ async def _book(deps: Deps, book_id: int, fresh: bool) -> DeleteOutcome:
         elif entry.get("type") == "page":
             items.append(_listed("page", entry))
             rows.append({"chapter_id": 0, **entry, "book_id": book_id})
-    await deps.scope.require_contents_deletable("book", book_id, rows)
+    await deps.scope.require_contents("book", book_id, rows, need="d")
     return DeleteOutcome(
         kind="book",
         id=book_id,

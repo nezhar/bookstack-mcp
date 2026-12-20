@@ -650,3 +650,57 @@ async def test_chapter_url_leaves_the_slug_of_a_book_the_grant_hides_out(
     out = await _ok(server, kind="chapter", id=8, name="New")
     assert out["url"] == ""
     assert "hidden-book" not in json.dumps(out)
+
+
+# -- a chapter move takes its pages along -----------------------------------------------
+
+
+def _chapter_with_pages(fake: FakeBookStack) -> None:
+    """Chapter 8 in book 1 with pages 41 and 42, movable to book 2."""
+    pages = [{"id": 41, "name": "Loose"}, {"id": 42, "name": "Kept"}]
+    fake.add("GET", "/api/chapters/8", _chapter(book_id=1, pages=pages))
+    fake.add("GET", "/api/books", {"data": [{"id": 2}], "total": 1})
+    fake.add("PUT", "/api/chapters/8", _chapter(book_id=2, pages=pages))
+
+
+async def test_chapter_move_refused_when_a_page_inside_lacks_update(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    _chapter_with_pages(fake_bookstack)
+    server = _server(make_server, grant="book:1=rcu,book:2=rcu,page:42=r")
+    message = await _error(server, kind="chapter", id=8, book_id=2)
+    assert message.startswith(
+        "Chapter 8 cannot be moved: page 42 inside it has a grant entry without u (page:42=r)."
+    )
+    assert "Nothing was written" in message
+    assert "page:42=ru in BOOKSTACK_MCP_GRANT" in message
+    assert _paths(fake_bookstack, "PUT") == []
+
+
+async def test_chapter_move_refused_when_a_page_inside_is_hidden(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    _chapter_with_pages(fake_bookstack)
+    server = _server(make_server, grant="book:1=rcu,book:2=rcu,page:42=")
+    message = await _error(server, kind="chapter", id=8, book_id=2)
+    assert message.startswith("Chapter 8 cannot be moved: it holds an item the grant hides")
+    assert "42" not in message and "Kept" not in message
+    assert _paths(fake_bookstack, "PUT") == []
+
+
+async def test_chapter_move_allowed_when_pages_inside_allow_update(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    _chapter_with_pages(fake_bookstack)
+    server = _server(make_server, grant="book:1=rcu,book:2=rcu,page:42=ru")
+    assert (await _ok(server, kind="chapter", id=8, book_id=2))["book_id"] == 2
+    assert _paths(fake_bookstack, "PUT") == ["/api/chapters/8"]
+
+
+async def test_chapter_move_without_item_entries_reads_nothing_more(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    _chapter_with_pages(fake_bookstack)
+    server = _server(make_server, grant="book:1=rcu,book:2=rcu")
+    assert (await _ok(server, kind="chapter", id=8, book_id=2))["book_id"] == 2
+    assert _paths(fake_bookstack, "GET") == ["/api/chapters/8", "/api/books"]

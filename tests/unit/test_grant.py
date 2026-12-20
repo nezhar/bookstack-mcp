@@ -507,24 +507,24 @@ async def test_contents_without_delete_block_the_container() -> None:
     scope = make_scope([grant("book", 12, "rcud"), grant("page", 42, "r")])
     contents = [page(41, 12), page(42, 12)]
     with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 42 inside"):
-        await scope.require_contents_deletable("book", 12, contents)
-    await scope.require_contents_deletable("book", 12, [page(41, 12)])
+        await scope.require_contents("book", 12, contents, need="d")
+    await scope.require_contents("book", 12, [page(41, 12)], need="d")
 
 
 async def test_a_chapter_entry_without_delete_blocks_its_book() -> None:
     scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, "rcu")])
     rows = [{"type": "chapter", "id": 7, "book_id": 12}, page(43, 12, 7)]
     with pytest.raises(ScopeError, match="Book 12 cannot be deleted: chapter 7 inside"):
-        await scope.require_contents_deletable("book", 12, rows)
+        await scope.require_contents("book", 12, rows, need="d")
     with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 43 inside"):
-        await scope.require_contents_deletable("book", 12, [page(43, 12, 7)])
+        await scope.require_contents("book", 12, [page(43, 12, 7)], need="d")
 
 
 async def test_a_hidden_chapter_does_not_hide_a_page_entry_without_delete() -> None:
     scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, ""), grant("page", 43, "r")])
     rows = [{"type": "chapter", "id": 7, "book_id": 12}, page(43, 12, 7)]
     with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 43 inside") as info:
-        await scope.require_contents_deletable("book", 12, rows)
+        await scope.require_contents("book", 12, rows, need="d")
     assert "delete the other items one by one" in str(info.value)
     assert "an entry such as page:43=rd in BOOKSTACK_MCP_GRANT" in str(info.value)
 
@@ -533,19 +533,19 @@ async def test_a_page_entry_with_delete_in_a_chapter_without_it_passes() -> None
     scope = make_scope(
         [grant("book", 12, "rcud"), grant("chapter", 7, "rcu"), grant("page", 43, "rud")]
     )
-    await scope.require_contents_deletable("chapter", 7, [page(43, 12, 7)])
+    await scope.require_contents("chapter", 7, [page(43, 12, 7)], need="d")
 
 
 async def test_hidden_contents_block_the_container_without_being_named() -> None:
     scope = make_scope([grant("book", 12, "rcud"), grant("page", 42, "")])
     with pytest.raises(ScopeError) as info:
-        await scope.require_contents_deletable("book", 12, [page(41, 12), page(42, 12)])
+        await scope.require_contents("book", 12, [page(41, 12), page(42, 12)], need="d")
     message = str(info.value)
     assert message.startswith("Book 12 cannot be deleted: it holds an item the grant hides")
     assert "Nothing was deleted" in message
     assert "42" not in message
-    await make_scope([grant("book", 12, "rcud")]).require_contents_deletable(
-        "book", 12, [page(42, 12)]
+    await make_scope([grant("book", 12, "rcud")]).require_contents(
+        "book", 12, [page(42, 12)], need="d"
     )
 
 
@@ -553,6 +553,6 @@ async def test_a_hidden_chapter_blocks_its_book_and_its_pages_too() -> None:
     scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, "")])
     for rows in ([{"type": "chapter", "id": 7, "book_id": 12}], [page(43, 12, 7)]):
         with pytest.raises(ScopeError, match="it holds an item the grant hides") as info:
-            await scope.require_contents_deletable("book", 12, rows)
+            await scope.require_contents("book", 12, rows, need="d")
         assert "7" not in str(info.value).replace("Book 12", "")
         assert "43" not in str(info.value)

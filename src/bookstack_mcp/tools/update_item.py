@@ -171,6 +171,24 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
         chapter = await deps.scope.chapter(chapter_id, need="u")
         if book_id is not None:
             await deps.scope.require_move_item("chapter", chapter, to_book=book_id, to_chapter=None)
+            if book_id != chapter.get("book_id"):
+                # The pages move along; one whose own entry withholds u, or hides it, stays.
+                pages = chapter.get("pages")
+                await deps.scope.require_contents(
+                    "chapter",
+                    chapter_id,
+                    [
+                        {
+                            **p,
+                            "type": "page",
+                            "book_id": chapter.get("book_id"),
+                            "chapter_id": chapter_id,
+                        }
+                        for p in (pages if isinstance(pages, list) else [])
+                        if isinstance(p, Mapping)
+                    ],
+                    need="u",
+                )
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
         found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
