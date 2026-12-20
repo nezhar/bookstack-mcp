@@ -22,6 +22,7 @@ from bookstack_mcp.config import GrantEntry, GrantKind, Rights
 from bookstack_mcp.scope import GrantLayer, Scope
 from bookstack_mcp.ui.security import Signed, parse_id
 from bookstack_mcp.ui.tree import (
+    PAGE_SIZE,
     Reads,
     TooManyReads,
     TreeLevel,
@@ -73,8 +74,9 @@ def reads_for(ui: Ui, user_id: int) -> Reads:
 
 def parse_level(params: Mapping[str, Sequence[str]]) -> dict[str, int] | None:
     """The picker level a query names: `shelf`, `book` or `chapter` with an id, or the root
-    (`browse`, with an `offset` of at most `_OFFSET_MAX`); `None` without any of them. Raises
-    `HTTPException(400)` for anything else (two levels, a repeated key, a bad number)."""
+    (`browse`, with an `offset`: a multiple of `PAGE_SIZE`, at most `_OFFSET_MAX`); `None`
+    without any of them. Raises `HTTPException(400)` for anything else (two levels, a repeated
+    key, a bad number)."""
     if any(len(values) != 1 for values in params.values()):
         raise HTTPException(400)
     given = [kind for kind in _LEVEL_KINDS if kind in params]
@@ -86,7 +88,7 @@ def parse_level(params: Mapping[str, Sequence[str]]) -> dict[str, int] | None:
         return {given[0]: parse_id(params[given[0]][0])}
     text = params.get("offset", ["0"])[0]
     offset = 0 if text == "0" else parse_id(text)
-    if offset > _OFFSET_MAX:
+    if offset > _OFFSET_MAX or offset % PAGE_SIZE:
         raise HTTPException(400)
     return {"offset": offset}
 

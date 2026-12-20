@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from bookstack_mcp.client import BookStackClient, BookStackNotFound, ListPage
+from bookstack_mcp.client import BookStackClient, BookStackError, BookStackNotFound, ListPage
 from bookstack_mcp.client.endpoints import (
     BOOKS_LIST,
     BOOKS_READ,
@@ -18,6 +18,7 @@ from bookstack_mcp.client.endpoints import (
     SHELVES_LIST,
     SHELVES_READ,
 )
+from bookstack_mcp.client.http import MAX_COUNT
 from bookstack_mcp.config import GrantEntry, GrantKind, Rights, format_rights
 from bookstack_mcp.scope import Scope, not_found
 
@@ -25,6 +26,7 @@ __all__ = [
     "NAME_MAX",
     "OWN_MAX",
     "PAGE_SIZE",
+    "SCAN_REQUESTS",
     "Read",
     "Reads",
     "TooManyReads",
@@ -42,6 +44,10 @@ NAME_MAX = 200
 
 PAGE_SIZE = 100
 """Shelves and books the picker's root reads from each BookStack list per page."""
+
+SCAN_REQUESTS = 4
+"""The most requests (of `MAX_COUNT` rows) the root reads of each BookStack list under a
+grant, to find the rows the picker scope keeps."""
 
 OWN_MAX = 10
 """The most items the root lists from a user's own allowance entries (one read each)."""
@@ -142,10 +148,10 @@ class Reads:
             raise found
         return found
 
-    async def list_page(self, path: str, *, offset: int) -> ListPage:
-        """One page of list `path`, `PAGE_SIZE` rows sorted by name."""
+    async def list_page(self, path: str, *, offset: int, count: int = PAGE_SIZE) -> ListPage:
+        """One page of list `path`, `count` rows sorted by name."""
         self._spend()
-        return await self._client.list_page(path, count=PAGE_SIZE, offset=offset, sort="name")
+        return await self._client.list_page(path, count=count, offset=offset, sort="name")
 
 
 @dataclass(frozen=True)
@@ -205,9 +211,13 @@ def _dicts(value: object) -> list[dict[str, Any]]:
     return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
-def _row_id(row: Mapping[str, Any]) -> int | None:
-    value = row.get("id")
+def _id(value: object) -> int | None:
+    """A positive integer id (never a boolean), else `None`."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _row_id(row: Mapping[str, Any]) -> int | None:
+    return _id(row.get("id"))
 
 
 async def _row(
@@ -223,6 +233,63 @@ async def _row(
     return TreeRow(kind, item_id, _name(row), format_rights(rights), kind != "page")
 
 
+async def _own_rows(
+    client: BookStackClient, scope: Scope, reads: Reads, own_entries: Sequence[GrantEntry]
+) -> tuple[list[TreeRow], list[str]]:
+    """The chapters and pages `own_entries` name with `r` (at most `OWN_MAX`), each read and
+    checked through `scope`; one BookStack cannot read now is left out with a note."""
+    rows: list[TreeRow] = []
+    notes: list[str] = []
+    own = [e for e in own_entries if e.kind in ("chapter", "page") and "r" in e.rights]
+    failed = False
+    for entry in own[:OWN_MAX]:
+        try:
+            name, rights = await resolve_item(client, scope, entry.kind, entry.id, read=reads)
+        except BookStackNotFound:
+            continue
+        except BookStackError:
+            failed = True
+            continue
+        rows.append(
+            TreeRow(entry.kind, entry.id, name, format_rights(rights), entry.kind != "page")
+        )
+    if failed:
+        notes.append(
+            "Some chapters or pages your allowance names could not be read from BookStack just "
+            "now and are left out: try again in a moment, or add them by id."
+        )
+    if len(own) > OWN_MAX:
+        notes.append(
+            f"Your allowance names {len(own) - OWN_MAX} more chapters or pages by their own "
+            "entry than are listed here: add those by id."
+        )
+    return rows, notes
+
+
+async def _scan(
+    scope: Scope, reads: Reads, kind: GrantKind, path: str, want: int
+) -> tuple[list[TreeRow], bool, int]:
+    """Read list `path` by name, `MAX_COUNT` rows a request, keeping the rows `scope` can
+    read, until its end, `want` kept rows or `SCAN_REQUESTS` requests. Returns the kept rows,
+    whether the bound cut the reading short (fewer than `want` kept, more in the list), and
+    how many rows were read."""
+    rows: list[TreeRow] = []
+    read = 0
+    for _ in range(SCAN_REQUESTS):
+        listed = await reads.list_page(path, offset=read, count=MAX_COUNT)
+        for raw in listed.data:
+            if (row := await _row(scope, kind, raw, {})) is not None:
+                rows.append(row)
+        read += len(listed.data)
+        # The end is a short page, never BookStack's total, which counts hidden rows.
+        if len(listed.data) < MAX_COUNT or len(rows) >= want:
+            return rows, False, read
+    return rows, True, read
+
+
+_LIST_NAMES: Mapping[GrantKind, str] = {"shelf": "shelves", "book": "books"}
+
+
 async def _root(
     client: BookStackClient,
     scope: Scope,
@@ -233,49 +300,59 @@ async def _root(
     rows: list[TreeRow] = []
     notes: list[str] = []
     if offset == 0:
-        own = [e for e in own_entries if e.kind in ("chapter", "page") and "r" in e.rights]
-        for entry in own[:OWN_MAX]:
-            try:
-                name, rights = await resolve_item(client, scope, entry.kind, entry.id, read=reads)
-            except BookStackNotFound:
-                continue
-            rows.append(
-                TreeRow(entry.kind, entry.id, name, format_rights(rights), entry.kind != "page")
-            )
-        if len(own) > OWN_MAX:
-            notes.append(
-                f"Your allowance names {len(own) - OWN_MAX} more chapters or pages by their own "
-                "entry than are listed here: add those by id."
-            )
-    # Skip a list the scope cannot read anything of: no request at all.
-    read_shelves = not scope.active or bool(scope.readable_shelf_ids)
-    read_books = not scope.active or bool(await scope.readable_books())
-    full = False
-    lists: tuple[tuple[GrantKind, bool, str], ...] = (
-        ("shelf", read_shelves, SHELVES_LIST.path()),
-        ("book", read_books, BOOKS_LIST.path()),
+        rows, notes = await _own_rows(client, scope, reads, own_entries)
+    lists: tuple[tuple[GrantKind, str], ...] = (
+        ("shelf", SHELVES_LIST.path()),
+        ("book", BOOKS_LIST.path()),
     )
-    for kind, wanted, path in lists:
-        if not wanted:
-            continue
-        listed = await reads.list_page(path, offset=offset)
-        full = full or len(listed.data) >= PAGE_SIZE
-        for raw in listed.data:
-            if (row := await _row(scope, kind, raw, {})) is not None:
-                rows.append(row)
-    if full:
-        # BookStack's totals count what the scope hides: never shown, nor used.
-        notes.append(
-            f"This page checked BookStack's shelves and books {offset + 1} to "
-            f"{offset + PAGE_SIZE} by name, and lists only those you may grant; BookStack may "
-            "list more, so continue on the next page."
-        )
+    more: int | None = None
+    if scope.active:
+        # Page over the rows the scope keeps, so that what a page shows, and whether a next
+        # page exists, never depends on the rows it hides. A list the scope can read nothing
+        # of is not read at all.
+        wanted = {
+            "shelf": bool(scope.readable_shelf_ids),
+            "book": bool(await scope.readable_books()),
+        }
+        want = offset + PAGE_SIZE + 1
+        kept: list[TreeRow] = []
+        for kind, path in lists:
+            if not wanted[kind] or len(kept) >= want:
+                continue
+            found, cut, read = await _scan(scope, reads, kind, path, want - len(kept))
+            kept += found
+            if cut:
+                what = _LIST_NAMES[kind]
+                notes.append(
+                    f"BookStack lists more than {read} {what}; only the first {read} {what} by "
+                    f"name were checked, so {what} you may grant after those are not listed "
+                    "here: add them by id."
+                )
+        rows += kept[offset : offset + PAGE_SIZE]
+        if len(kept) > offset + PAGE_SIZE:
+            more = offset + PAGE_SIZE
+    else:
+        # Without a grant every row is kept: page over BookStack's own lists.
+        full: list[str] = []
+        for kind, path in lists:
+            listed = await reads.list_page(path, offset=offset)
+            if len(listed.data) >= PAGE_SIZE:
+                full.append(_LIST_NAMES[kind])
+            for raw in listed.data:
+                if (row := await _row(scope, kind, raw, {})) is not None:
+                    rows.append(row)
+        if full:
+            more = offset + PAGE_SIZE
+            notes.append(
+                f"This page shows {' and '.join(full)} {offset + 1} to {offset + PAGE_SIZE} by "
+                "name; BookStack may list more, so continue on the next page."
+            )
     return TreeLevel(
         title="Library",
         rows=rows,
         query=level_query(offset=offset),
         up=None,
-        more=offset + PAGE_SIZE if full else None,
+        more=more,
         notes=notes,
     )
 
@@ -327,7 +404,8 @@ async def _chapter(scope: Scope, reads: Reads, chapter_id: int) -> TreeLevel:
         for raw in _dicts(chapter.get("pages"))
         if (row := await _row(scope, "page", {**raw, "book_id": book_id, "chapter_id": chapter_id}))
     ]
-    up = level_query(book=book_id) if isinstance(book_id, int) else ROOT_QUERY
+    book = _id(book_id)
+    up = level_query(book=book) if book is not None else ROOT_QUERY
     return TreeLevel(f"Chapter {_name(chapter)}", rows, level_query(chapter=chapter_id), up)
 
 

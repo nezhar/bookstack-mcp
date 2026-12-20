@@ -10,9 +10,10 @@ import pytest
 
 from bookstack_mcp.accounts.throttle import ReadLimit
 from bookstack_mcp.client import BookStackClient, BookStackNotFound
+from bookstack_mcp.client.http import MAX_COUNT
 from bookstack_mcp.config import parse_grant
 from bookstack_mcp.scope import GrantLayer, Scope
-from bookstack_mcp.ui.tree import PAGE_SIZE, Reads, TooManyReads, tree_level
+from bookstack_mcp.ui.tree import PAGE_SIZE, SCAN_REQUESTS, Reads, TooManyReads, tree_level
 
 from .conftest import FakeBookStack
 from .http_helpers import jwks_client, jwks_requests, realm_key  # noqa: F401 - fixtures by name
@@ -24,6 +25,17 @@ def as_user(client: BookStackClient, allowance: str, env: str | None = None) -> 
     """A user's picker scope: the env grant (none: unscoped) narrowed to `allowance`."""
     env_scope = Scope(parse_grant(env) if env is not None else None, client)
     return env_scope.narrowed([GrantLayer(parse_grant(allowance), source="allowance")])
+
+
+def paged(rows: list[dict[str, Any]]) -> Any:
+    """A list endpoint's answer to the request's `offset` and `count`, as BookStack pages."""
+
+    def answer(request: httpx2.Request) -> dict[str, Any]:
+        offset = int(request.url.params.get("offset", "0"))
+        count = int(request.url.params.get("count", "100"))
+        return {"data": rows[offset : offset + count], "total": len(rows)}
+
+    return answer
 
 
 def requested(fake: FakeBookStack, path: str) -> list[httpx2.Request]:
@@ -65,7 +77,7 @@ async def test_root_lists_only_readable_shelves_and_books(
     assert "Salaries" not in repr(level) and "HR" not in repr(level)
     assert level.more is None and level.notes == []
     shelves = requested(fake_bookstack, "/api/shelves")[0]
-    assert shelves.url.params["count"] == str(PAGE_SIZE)
+    assert shelves.url.params["count"] == str(MAX_COUNT)
     assert shelves.url.params["offset"] == "0"
     assert shelves.url.params["sort"] == "name"
 
@@ -146,16 +158,78 @@ async def test_root_skips_lists_the_scope_cannot_read(
     assert not fake_bookstack.requests
 
 
-async def test_a_full_list_says_there_is_more_and_never_counts(
+def hidden_books(count: int) -> list[dict[str, Any]]:
+    return [{"id": 1000 + n, "name": f"Hidden {n:05}"} for n in range(count)]
+
+
+@pytest.mark.parametrize("offset", [0, PAGE_SIZE, 2 * PAGE_SIZE])
+async def test_hidden_rows_do_not_change_the_page(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack, offset: int
+) -> None:
+    scope = Scope(parse_grant("book:2=r,book:3=r"), bookstack_client)
+    granted = [{"id": 2, "name": "Wiki"}, {"id": 3, "name": "Wiki 2"}]
+    fake_bookstack.add("GET", "/api/books", paged(granted))
+    alone = await tree_level(bookstack_client, scope, offset=offset)
+    many = hidden_books(150)
+    fake_bookstack.add("GET", "/api/books", paged([*many[:70], granted[0], *many[70:], granted[1]]))
+    among_hidden = await tree_level(bookstack_client, scope, offset=offset)
+    assert alone == among_hidden
+    assert alone.more is None and alone.notes == []
+    expected = [("book", 2), ("book", 3)] if offset == 0 else []
+    assert [(r.kind, r.id) for r in alone.rows] == expected
+
+
+async def test_a_granted_book_among_many_hidden_shows_on_the_first_page(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    rows = [*hidden_books(3 * MAX_COUNT // 2), {"id": 2, "name": "Wiki"}]
+    fake_bookstack.add("GET", "/api/books", paged(rows))
+    level = await tree_level(bookstack_client, Scope(parse_grant("book:2=r"), bookstack_client))
+    assert [(r.kind, r.id) for r in level.rows] == [("book", 2)]
+    assert level.more is None and level.notes == []
+    assert "Hidden" not in repr(level)
+
+
+async def test_pages_count_the_rows_the_grant_keeps(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    kept = [{"id": n, "name": f"Book {n:04}"} for n in range(1, PAGE_SIZE + 6)]
+    rows = [row for pair in zip(hidden_books(len(kept)), kept, strict=True) for row in pair]
+    fake_bookstack.add("GET", "/api/books", paged(rows))
+    grant = ",".join(f"book:{row['id']}=r" for row in kept)
+    scope = Scope(parse_grant(grant), bookstack_client)
+    first = await tree_level(bookstack_client, scope)
+    assert [r.id for r in first.rows] == [row["id"] for row in kept[:PAGE_SIZE]]
+    assert first.more == PAGE_SIZE and first.notes == []
+    second = await tree_level(bookstack_client, scope, offset=PAGE_SIZE)
+    assert [r.id for r in second.rows] == [row["id"] for row in kept[PAGE_SIZE:]]
+    assert second.more is None
+
+
+async def test_a_list_cut_short_says_so_and_never_counts(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    rows = hidden_books(SCAN_REQUESTS * MAX_COUNT + 10)
+    fake_bookstack.add("GET", "/api/books", paged(rows))
+    level = await tree_level(bookstack_client, Scope(parse_grant("book:2=r"), bookstack_client))
+    assert level.rows == [] and level.more is None
+    assert len(level.notes) == 1
+    note = level.notes[0]
+    assert f"first {SCAN_REQUESTS * MAX_COUNT} books" in note and "shelves" not in note
+    assert str(len(rows)) not in note
+    assert len(requested(fake_bookstack, "/api/books")) == SCAN_REQUESTS
+
+
+async def test_unscoped_paging_names_the_lists_it_read(
     bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
 ) -> None:
     rows = [{"id": n, "name": f"Book {n}"} for n in range(1, PAGE_SIZE + 1)]
+    fake_bookstack.add("GET", "/api/shelves", {"data": [], "total": 0})
     fake_bookstack.add("GET", "/api/books", {"data": rows, "total": 4321})
-    scope = Scope(parse_grant("book:2=r"), bookstack_client)
-    level = await tree_level(bookstack_client, scope, offset=200)
-    assert [(r.kind, r.id) for r in level.rows] == [("book", 2)]
+    level = await tree_level(bookstack_client, Scope(None, bookstack_client), offset=200)
     assert level.more == 200 + PAGE_SIZE
     assert level.notes and "next page" in level.notes[0]
+    assert "books" in level.notes[0] and "shelves" not in level.notes[0]
     assert "4321" not in repr(level)
     assert requested(fake_bookstack, "/api/books")[0].url.params["offset"] == "200"
 
@@ -233,6 +307,31 @@ async def test_root_lists_the_allowances_own_items(
     # Page 8's book is outside the env grant: neither its name nor its id shows.
     assert [(r.kind, r.id, r.name) for r in level.rows] == [("page", 9, "Grid")]
     assert "Secret" not in repr(level) and ", 8" not in repr(level)
+
+
+async def test_an_unreadable_own_item_is_skipped_with_a_note(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add(
+        "GET", "/api/pages/9", {"id": 9, "book_id": 1, "chapter_id": 7, "name": "Grid"}
+    )
+    fake_bookstack.add("GET", "/api/pages/8", {"error": {"message": "No"}}, status=403)
+    fake_bookstack.add("GET", "/api/books", paged([]))
+    allowance = "page:8=r,page:9=r,book:1=r"
+    scope = as_user(bookstack_client, allowance)
+    level = await tree_level(bookstack_client, scope, own_entries=parse_grant(allowance))
+    assert [(r.kind, r.id) for r in level.rows] == [("page", 9)]
+    assert any("could not be read" in note for note in level.notes)
+
+
+async def test_a_chapter_with_a_bad_book_id_goes_up_to_the_library(
+    bookstack_client: BookStackClient, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add(
+        "GET", "/api/chapters/7", {"id": 7, "book_id": True, "name": "Pay", "pages": []}
+    )
+    level = await tree_level(bookstack_client, Scope(None, bookstack_client), chapter=7)
+    assert level.up == "browse=1"
 
 
 async def test_names_are_cut(
@@ -364,7 +463,15 @@ async def test_the_editor_reads_nothing_until_asked_to_browse(
 
 
 @pytest.mark.parametrize(
-    "query", ["book=1&chapter=2", "book=0", "book=x", "offset=-1&browse=1", "book=1&offset=100"]
+    "query",
+    [
+        "book=1&chapter=2",
+        "book=0",
+        "book=x",
+        "offset=-1&browse=1",
+        "book=1&offset=100",
+        "browse=1&offset=150",
+    ],
 )
 async def test_a_bad_level_is_400(ui: UiClient, query: str) -> None:
     await signed_in(ui)
