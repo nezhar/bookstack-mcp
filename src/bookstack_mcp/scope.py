@@ -194,6 +194,9 @@ class Scope:
         self._shelves: dict[int, Rights] = {
             e.id: e.rights for e in self._entries if e.kind == "shelf"
         }
+        self._readable_shelf_ids = frozenset(
+            shelf for shelf, rights in self._shelves.items() if "r" in rights
+        )
         self._chapters: dict[int, Rights] = {
             e.id: e.rights for e in self._entries if e.kind == "chapter"
         }
@@ -596,7 +599,7 @@ class Scope:
     @property
     def readable_shelf_ids(self) -> frozenset[int]:
         """The shelves with their own entry allowing `r`."""
-        return frozenset(shelf for shelf, rights in self._shelves.items() if "r" in rights)
+        return self._readable_shelf_ids
 
     def row_readable(
         self, kind: object, row: Mapping[str, Any], books: Mapping[int, Rights]

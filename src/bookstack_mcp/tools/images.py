@@ -206,10 +206,9 @@ async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[in
 
     Without chapter or page entries, up to `BOOKS_READ_ONE_BY_ONE` books are read one at a
     time (`filter[book_id]`), so pages outside the scope take no part in the bound, each book
-    bounded on its own, at up to
-    `SCAN_MAX_REQUESTS` requests; for more, the instance's page list is read and filtered,
-    at up to `SCAN_MAX_REQUESTS` requests in all. Each list is read newest first, so a bound
-    leaves out the oldest pages.
+    bounded on its own, at up to `SCAN_MAX_REQUESTS` requests; for more, the instance's page
+    list is read and filtered, at up to `SCAN_MAX_REQUESTS` requests in all. Each list is
+    read newest first, so a bound leaves out the oldest pages.
     """
     page_ids: set[int] = set()
     notes: list[str] = []

@@ -230,3 +230,14 @@ async def test_search_in_a_missing_book_fails_under_item_entries(
     async with Client(make_server(tools=[search], scope=scope)) as mcp:
         result = await mcp.call_tool("search", {"query": "x", "book_id": 12}, raise_on_error=False)
     assert result.is_error
+
+
+async def test_recent_changes_scans_nothing_when_the_grant_reads_no_book(
+    make_server: MakeServer, library: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    library.add("GET", "/api/shelves/5", {"id": 5, "books": []})
+    scope = Scope([grant("shelf", 5, "r")], bookstack_client)
+    async with Client(make_server(tools=[recent_changes], scope=scope)) as mcp:
+        result = await mcp.call_tool("recent_changes", {})
+    assert result.structured_content["pages"] == []
+    assert not [r for r in library.requests if r.url.path == "/api/pages"]

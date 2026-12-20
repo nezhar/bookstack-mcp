@@ -247,6 +247,8 @@ def _visible_contents(
     for row in rows:
         kind = row.get("type")
         if kind == "chapter":
+            # A hidden chapter hides its pages from browse even when a page there has its own
+            # entry (read_page and search still reach it): intended for now.
             chapter = {**row, "book_id": book_id}
             if not deps.scope.row_readable("chapter", chapter, books):
                 continue
@@ -259,6 +261,7 @@ def _visible_contents(
             ]
             kept.append({**row, "pages": pages})
         elif kind == "page":
+            # Top-level book rows are not in a chapter.
             if deps.scope.row_readable("page", {"chapter_id": 0, **row, "book_id": book_id}, books):
                 kept.append(row)
     return kept
