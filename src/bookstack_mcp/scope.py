@@ -492,10 +492,15 @@ class Scope:
         chapter, else the book), and the item's rights there no wider than now, judged on
         freshly read shelves. Nothing moves, and nothing is checked, when the book and the
         chapter stay the same. Outside the grant the item looks missing; the destination does
-        too with `to_via`, else `ScopeError` says it is not in the grant."""
+        too with `to_via`, else `ScopeError` says it is not in the grant. `to_chapter` is for a
+        page only (`ValueError` otherwise)."""
+        if to_chapter is not None and kind != "page":
+            raise ValueError("only a page moves into a chapter")
         if not self._active:
             return
-        same_book = _id(_book_id(item)) == _id(to_book)
+        if to_chapter is not None and _id(to_chapter.get("id")) is None:
+            raise not_found("chapter")
+        same_book = _book_id(item) == _id(to_book)
         to_chapter_id = _id((to_chapter or {}).get("id")) or 0
         if same_book and (kind == "chapter" or to_chapter_id == (_id(item.get("chapter_id")) or 0)):
             return
@@ -519,7 +524,9 @@ class Scope:
                 if from_chapter
                 else f"book {from_book}"
             )
-            target = f"chapter {to_chapter_id}" if to_chapter_id else f"book {to_book}"
+            target = (
+                f"chapter {to_chapter_id} in book {to_book}" if to_chapter_id else f"book {to_book}"
+            )
             if entry := self._item_entry(kind, item):
                 label = f"{entry[0]}:{entry[1]}={format_rights(entry[2] | extra)}"
             else:

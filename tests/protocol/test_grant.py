@@ -255,8 +255,7 @@ async def test_update_page_into_a_chapter_needs_create_on_the_chapter(
     assert moved.structured_content is not None
     assert [r.url.path for r in writes(grant_library)] == ["/api/pages/42"]
 
-    refused_library = grant_library
-    refused_library.requests.clear()
+    grant_library.requests.clear()
     scope = Scope([grant("book", 12, "rcu"), grant("chapter", 8, "ru")], bookstack_client)
     async with Client(make_server(tools=[update_page], scope=scope)) as mcp:
         refused = await mcp.call_tool(

@@ -494,7 +494,7 @@ async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
         move = await mcp.call_tool(tool, args, raise_on_error=False)
     assert move.is_error
     item = "Chapter 21" if tool == "update_item" else "Page 20"
-    target = "chapter 31" if "chapter_id" in args else "book 3"
+    target = "chapter 31 in book 3" if "chapter_id" in args else "book 3"
     assert move.content[0].text.startswith(
         f"{item} cannot move from book 2 to {target}: the grant allows d more in {target} "
         "than in book 2."

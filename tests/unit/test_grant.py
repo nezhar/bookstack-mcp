@@ -241,6 +241,42 @@ async def test_move_into_a_chapter_needs_create_there() -> None:
         )
 
 
+async def test_move_out_of_a_narrower_chapter_to_the_top_level_is_refused() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, "rcu")])
+    with pytest.raises(ScopeError) as info:
+        await scope.require_move_item(
+            "page", page(42, 12, chapter_id=7), to_book=12, to_chapter=None
+        )
+    assert str(info.value) == (
+        "Page 42 cannot move from chapter 7 in book 12 to book 12: the grant allows d more in "
+        "book 12 than in chapter 7 in book 12. Nothing was written; copy the content into the "
+        "new place instead, or ask the server's operator for an entry such as chapter:7=rcud "
+        "if moving should be allowed."
+    )
+
+
+async def test_move_into_a_wider_chapter_is_refused() -> None:
+    scope = make_scope([grant("book", 12, "rcu"), grant("chapter", 8, "rcud")])
+    with pytest.raises(ScopeError) as info:
+        await scope.require_move_item(
+            "page", page(42, 12), to_book=12, to_chapter={"id": 8, "book_id": 12}
+        )
+    assert str(info.value) == (
+        "Page 42 cannot move from book 12 to chapter 8 in book 12: the grant allows d more in "
+        "chapter 8 in book 12 than in book 12. Nothing was written; copy the content into the "
+        "new place instead, or ask the server's operator for an entry such as book:12=rcud "
+        "if moving should be allowed."
+    )
+
+
+async def test_move_into_a_chapter_is_for_pages_only() -> None:
+    scope = make_scope([grant("book", 12, "rcu")])
+    with pytest.raises(ValueError, match="only a page"):
+        await scope.require_move_item(
+            "chapter", {"id": 7, "book_id": 12}, to_book=12, to_chapter={"id": 8}
+        )
+
+
 async def test_move_that_changes_nothing_checks_nothing() -> None:
     requests: list[str] = []
     scope = make_scope([grant("shelf", 3, "ru")], shelves={3: [12]}, requests=requests)
