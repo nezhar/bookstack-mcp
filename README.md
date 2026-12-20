@@ -233,7 +233,7 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 
 ### Deploy with Docker
 
-The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
+The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp` and a volume at `/data` for the [accounts store](#accounts-grants-and-grant-tokens), and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
 
 1. **BookStack.** Create the service account, its role and an API token as in [Prepare BookStack](#1-prepare-bookstack). Everyone who signs in acts as this one account (see the [security model](#security-model)).
 2. **Secrets.** Write the token ID and secret to files in `deploy/secrets/` (it is git-ignored) that only the container's user, uid 10001, may read. In bash or zsh, from the repository's root:
@@ -263,6 +263,8 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
    ```
 
    `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers, and `docker compose -f deploy/compose.yml logs bookstack-mcp` shows its log. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
+
+6. **First admin.** The compose file sets `BOOKSTACK_MCP_DB_PATH=/data/bookstack-mcp.sqlite3` on the `store` volume, so the web UI at `https://mcp.example.com/admin` is on. Create its first admin, with a password from the prompt: `docker compose -f deploy/compose.yml run --rm bookstack-mcp admin create --username alice`. Remove the setting, or keep the `/admin` path from the public, to run without accounts and grant tokens. Back the volume up (see [Accounts, grants and grant tokens](#accounts-grants-and-grant-tokens)).
 
 ### Security model
 

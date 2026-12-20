@@ -277,10 +277,10 @@ Dependencies are locked in `uv.lock` with hashes. Every workflow sets `UV_LOCKED
 
 ### The container
 
-The image runs the server as uid 10001, which owns none of its code, and works on a read-only root filesystem. The compose example runs it that way with a 16 MB tmpfs at `/tmp`, drops every capability, sets `no-new-privileges`, runs an init as PID 1, passes the token as files only the server's user may read, and gives Caddy nothing beyond binding ports 80 and 443.
+The image runs the server as uid 10001, which owns none of its code, and works on a read-only root filesystem. The compose example runs it that way with a 16 MB tmpfs at `/tmp`, drops every capability, sets `no-new-privileges`, runs an init as PID 1, passes the token as files only the server's user may read, gives the accounts store its own volume at `/data`, owned by the server's user with mode 0700 (the root filesystem stays read-only), and gives Caddy nothing beyond binding ports 80 and 443.
 
 - Code: `Dockerfile`; `deploy/compose.yml`.
-- Tests: `tests/image/test_image.py::test_server_runs_as_uid_10001`, `tests/image/test_image.py::test_the_server_user_can_change_nothing_in_the_code_even_on_a_writable_root`, `tests/image/test_image.py::test_root_filesystem_is_read_only_for_every_user`, `tests/image/test_image.py::test_tmp_is_writable`, `tests/image/test_compose.py::test_compose_runs_the_server_locked_down`, `tests/image/test_compose.py::test_secrets_are_files_only_the_server_user_reads`, `tests/image/test_compose.py::test_init_is_pid_1_and_the_server_stops_promptly`.
+- Tests: `tests/image/test_image.py::test_server_runs_as_uid_10001`, `tests/image/test_image.py::test_the_server_user_can_change_nothing_in_the_code_even_on_a_writable_root`, `tests/image/test_image.py::test_root_filesystem_is_read_only_for_every_user`, `tests/image/test_image.py::test_tmp_is_writable`, `tests/image/test_image.py::test_the_store_is_created_in_data`, `tests/image/test_image.py::test_admin_login_page_answers`, `tests/image/test_compose.py::test_compose_runs_the_server_locked_down`, `tests/image/test_compose.py::test_secrets_are_files_only_the_server_user_reads`, `tests/image/test_compose.py::test_init_is_pid_1_and_the_server_stops_promptly`.
 
 ## Residual risks
 
