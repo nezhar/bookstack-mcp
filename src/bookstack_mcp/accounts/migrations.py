@@ -58,6 +58,11 @@ MIGRATIONS: tuple[str, ...] = (
       detail TEXT NOT NULL DEFAULT ''
     ) STRICT;
     """,
+    # 2: a version per grant, raised by every change, so that an edit or a token made from a
+    # page that is out of date (another tab, a reloaded POST) is refused instead of applied.
+    """
+    ALTER TABLE grants ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+    """,
 )
 
 

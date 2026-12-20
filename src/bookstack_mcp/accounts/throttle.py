@@ -1,4 +1,5 @@
-"""Sign-in limits, in memory: lost on restart, per process."""
+"""Sign-in limits and the UI's BookStack read budget, in memory: lost on restart, per
+process."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
 
-__all__ = ["LoginThrottle", "address_key"]
+__all__ = ["LoginThrottle", "ReadLimit", "address_key"]
 
 _KEY_MAX = 256
 """Characters of a user name kept as its key: a longer name is no user's anyway."""
@@ -135,3 +136,31 @@ class LoginThrottle:
 
     def __len__(self) -> int:
         return len(self._names.times) + len(self._addresses.times)
+
+
+class ReadLimit:
+    """At most `per_window` BookStack reads per UI user within `window_s` (for the grant
+    pages' item reads), so one user's adds and saves cannot use up the service account's rate
+    limit for everyone; at most `max_keys` users kept."""
+
+    def __init__(
+        self,
+        *,
+        per_window: int = 60,
+        window_s: float = 60,
+        max_keys: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._reads = _Failures(per_window, max_keys)
+        self._window_s = window_s
+        self._clock = clock
+
+    def take(self, user_id: int) -> bool:
+        """Whether user `user_id` may read once more now; if so, the read counts."""
+        now = self._clock()
+        since = now - self._window_s
+        key = str(user_id)
+        if self._reads.count(key, since) >= self._reads.limit:
+            return False
+        self._reads.add(key, now, since)
+        return True

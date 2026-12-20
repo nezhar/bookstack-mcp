@@ -3,6 +3,7 @@ with BookStack reads through `fake_bookstack`."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 
 from bookstack_mcp.accounts.grants import MAX_ENTRIES, MAX_OPEN_GRANTS
 from bookstack_mcp.accounts.store import User
+from bookstack_mcp.accounts.throttle import ReadLimit
 from bookstack_mcp.accounts.tokens import token_hash
 from bookstack_mcp.config import parse_grant
 
@@ -41,10 +43,16 @@ def book(fake: FakeBookStack, book_id: int, name: str = "Handbook") -> None:
     fake.add("GET", f"/api/books/{book_id}", {"id": book_id, "name": name, "contents": []})
 
 
+async def version(ui: UiClient, grant_id: int) -> str:
+    """The grant's version as the store has it now, which the editor's forms carry."""
+    grant = await ui.store.grant(grant_id)
+    return str(grant.version if grant else 1)
+
+
 async def add(ui: UiClient, grant_id: int, kind: str, item_id: int | str) -> Any:
     return await ui.post(
         f"/admin/grants/{grant_id}/add",
-        {"kind": kind, "id": str(item_id)},
+        {"kind": kind, "id": str(item_id), "version": await version(ui, grant_id)},
         from_page=f"/admin/grants/{grant_id}",
     )
 
@@ -66,7 +74,7 @@ def rights_form(**entries: str) -> dict[str, str]:
 async def save(ui: UiClient, grant_id: int, **entries: str) -> Any:
     return await ui.post(
         f"/admin/grants/{grant_id}/entries",
-        rights_form(**entries),
+        {**rights_form(**entries), "version": await version(ui, grant_id)},
         from_page=f"/admin/grants/{grant_id}",
     )
 
@@ -79,7 +87,9 @@ async def entries(ui: UiClient, grant_id: int) -> list[str]:
 
 async def issue(ui: UiClient, grant_id: int, days: str = "30", *, verb: str = "issue") -> Any:
     return await ui.post(
-        f"/admin/grants/{grant_id}/{verb}", {"days": days}, from_page=f"/admin/grants/{grant_id}"
+        f"/admin/grants/{grant_id}/{verb}",
+        {"days": days, "version": await version(ui, grant_id)},
+        from_page=f"/admin/grants/{grant_id}",
     )
 
 
@@ -427,7 +437,7 @@ async def test_admins_revoke_any_grant_but_edit_only_their_own(ui: UiClient) -> 
     )
     assert added.status_code == 404
     revoked = await ui.post(f"/admin/grants/{theirs.id}/revoke", {}, from_page="/admin/grants")
-    assert revoked.status_code == 303 and revoked.headers["location"] == "/admin/all-grants"
+    assert revoked.status_code == 303 and revoked.headers["location"] == "/admin/grants"
     grant = await ui.store.grant(theirs.id)
     assert grant is not None and grant.revoked_by is not None
     rows = await ui.store.audit_rows(offset=0, count=1)
@@ -547,3 +557,190 @@ async def test_editing_needs_the_csrf_token(ui: UiClient, fake_bookstack: FakeBo
     )
     assert response.status_code == 403
     assert await entries(ui, grant_id) == []
+
+
+def page_42(fake: FakeBookStack) -> None:
+    fake.add("GET", "/api/pages/42", {"id": 42, "name": "P", "book_id": 1, "chapter_id": 0})
+
+
+async def grant_with(ui: UiClient, text: str) -> int:
+    grant_id = await new_grant(ui)
+    await ui.store.set_grant_entries(grant_id, parse_grant(text), {})
+    return grant_id
+
+
+async def test_removing_a_carve_out_is_refused_beyond_the_allowance(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui, allowance="book:1=rcu,page:42=r")
+    page_42(fake_bookstack)
+    grant_id = await grant_with(ui, "book:1=rcu,page:42=")
+    response = await save(ui, grant_id, page_42="remove")
+    assert "page:42" in response.text and "removing it would allow cu" in response.text
+    assert await entries(ui, grant_id) == ["book:1=rcu", "page:42="]
+
+
+async def test_removing_a_carve_out_of_a_hidden_item_is_refused(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui, allowance="book:1=rcu,page:42=")
+    page_42(fake_bookstack)
+    grant_id = await grant_with(ui, "book:1=rcu,page:42=")
+    response = await save(ui, grant_id, page_42="remove")
+    assert "page:42" in response.text and "outside what you may grant" in response.text
+    assert await entries(ui, grant_id) == ["book:1=rcu", "page:42="]
+
+
+async def test_removing_a_carve_out_within_the_allowance_is_allowed(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui, allowance="book:1=rcu")
+    page_42(fake_bookstack)
+    grant_id = await grant_with(ui, "book:1=rcu,page:42=")
+    assert (await save(ui, grant_id, page_42="remove")).status_code == 303
+    assert await entries(ui, grant_id) == ["book:1=rcu"]
+
+
+async def test_removing_a_narrower_entry_is_checked_too(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    user = await signed_in(ui, allowance="book:1=rcu")
+    page_42(fake_bookstack)
+    grant_id = await grant_with(ui, "book:1=rcu,page:42=r")
+    await ui.store.set_allowance(user.id, parse_grant("book:1=rcu,page:42=r"), {}, by=None)
+    response = await save(ui, grant_id, page_42="remove")
+    assert "page:42" in response.text and "removing it would allow cu" in response.text
+    assert await entries(ui, grant_id) == ["book:1=rcu", "page:42=r"]
+
+
+async def test_the_editor_forms_carry_the_grant_version(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui)
+    book(fake_bookstack, 1)
+    grant_id = await new_grant(ui)
+    await add(ui, grant_id, "book", 1)
+    page = await ui.http.get(f"/admin/grants/{grant_id}")
+    assert page.text.count(f'name="version" value="{await version(ui, grant_id)}"') == 3
+
+
+async def test_an_edit_from_an_old_page_is_refused(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui)
+    book(fake_bookstack, 1)
+    grant_id = await new_grant(ui)
+    await add(ui, grant_id, "book", 1)
+    old = await version(ui, grant_id)
+    await save(ui, grant_id, book_1="ru")  # another tab
+    stale = await ui.post(
+        f"/admin/grants/{grant_id}/entries",
+        {**rights_form(book_1="remove"), "version": old},
+        from_page=f"/admin/grants/{grant_id}",
+    )
+    assert "changed meanwhile" in stale.text
+    assert await entries(ui, grant_id) == ["book:1=ru"]
+
+
+async def test_concurrent_edits_keep_one(ui: UiClient, fake_bookstack: FakeBookStack) -> None:
+    await signed_in(ui)
+    book(fake_bookstack, 1)
+    book(fake_bookstack, 2)
+    await ui.store.set_allowance(1, parse_grant("book:1=rcu,book:2=rcu"), {}, by=None)
+    grant_id = await new_grant(ui)
+    page = await ui.http.get(f"/admin/grants/{grant_id}")
+    form = {"csrf": ui.csrf(page), "version": await version(ui, grant_id)}
+    answers = await asyncio.gather(
+        *(
+            ui.http.post(
+                f"/admin/grants/{grant_id}/add",
+                data={**form, "kind": "book", "id": str(n)},
+                headers={"Origin": ORIGIN},
+            )
+            for n in (1, 2)
+        )
+    )
+    assert sorted(a.status_code for a in answers) == [200, 303]
+    assert len(await entries(ui, grant_id)) == 1
+    assert any("changed meanwhile" in a.text for a in answers)
+
+
+async def test_a_grant_that_only_hides_cannot_be_issued(ui: UiClient) -> None:
+    await signed_in(ui)
+    grant_id = await grant_with(ui, "page:42=")
+    response = await issue(ui, grant_id)
+    assert "bsmcp_gt_" not in response.text and "at least one item a right" in response.text
+    grant = await ui.store.grant(grant_id)
+    assert grant is not None and grant.issued_at is None
+
+
+async def test_a_replayed_rotate_makes_no_new_token(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui)
+    book(fake_bookstack, 1)
+    grant_id = await new_grant(ui)
+    await add(ui, grant_id, "book", 1)
+    await issue(ui, grant_id)
+    page = await ui.http.get(f"/admin/grants/{grant_id}")
+    form = {"csrf": ui.csrf(page), "days": "30", "version": await version(ui, grant_id)}
+
+    async def rotate() -> Any:
+        return await ui.http.post(
+            f"/admin/grants/{grant_id}/rotate", data=form, headers={"Origin": ORIGIN}
+        )
+
+    first = TOKEN.search((await rotate()).text)
+    assert first
+    replay = await rotate()  # a reload of the token page
+    assert "bsmcp_gt_" not in replay.text and "already issued or rotated" in replay.text
+    assert await ui.store.active_grant(token_hash(first.group(0))) is not None
+    rows = [r.action for r in await ui.store.audit_rows(offset=0, count=20)]
+    assert rows.count("grant_rotated") == 1
+
+
+async def test_a_replayed_issue_makes_no_new_token(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    await signed_in(ui)
+    book(fake_bookstack, 1)
+    grant_id = await new_grant(ui)
+    await add(ui, grant_id, "book", 1)
+    page = await ui.http.get(f"/admin/grants/{grant_id}")
+    form = {"csrf": ui.csrf(page), "days": "30", "version": await version(ui, grant_id)}
+    answers = await asyncio.gather(
+        *(
+            ui.http.post(f"/admin/grants/{grant_id}/issue", data=form, headers={"Origin": ORIGIN})
+            for _ in range(3)
+        )
+    )
+    assert sum(1 for a in answers if TOKEN.search(a.text)) == 1
+
+
+async def test_bookstack_reads_are_limited_per_user(
+    ui: UiClient, fake_bookstack: FakeBookStack
+) -> None:
+    ui.app.reads = ReadLimit(per_window=2)
+    await signed_in(ui, allowance="book:1=rcu,book:2=rcu,book:3=rcu")
+    for n in (1, 2, 3):
+        book(fake_bookstack, n)
+    grant_id = await new_grant(ui)
+    assert (await add(ui, grant_id, "book", 1)).status_code == 303
+    assert (await add(ui, grant_id, "book", 2)).status_code == 303
+    refused = await add(ui, grant_id, "book", 3)
+    assert "Too many BookStack reads" in refused.text
+    assert await entries(ui, grant_id) == ["book:1=r", "book:2=r"]
+    assert not [r for r in fake_bookstack.requests if r.url.path == "/api/books/3"]
+
+
+async def test_parallel_creates_stay_within_the_open_grant_limit(ui: UiClient) -> None:
+    user = await signed_in(ui)
+    for n in range(MAX_OPEN_GRANTS - 1):
+        await ui.store.create_grant(user.id, f"g{n}")
+    page = await ui.http.get("/admin/grants")
+    form = {"csrf": ui.csrf(page), "name": "more"}
+    answers = await asyncio.gather(
+        *(ui.http.post("/admin/grants", data=form, headers={"Origin": ORIGIN}) for _ in range(4))
+    )
+    assert sorted(a.status_code for a in answers) == [200, 200, 200, 303]
+    assert await ui.store.open_grant_count(user.id) == MAX_OPEN_GRANTS

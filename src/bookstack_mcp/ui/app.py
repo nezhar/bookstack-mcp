@@ -9,7 +9,7 @@ bearer tokens only, never the cookie.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,7 +17,7 @@ import jinja2
 from fastmcp import FastMCP
 
 from bookstack_mcp.accounts.store import Store
-from bookstack_mcp.accounts.throttle import LoginThrottle
+from bookstack_mcp.accounts.throttle import LoginThrottle, ReadLimit
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.scope import Scope
@@ -38,6 +38,8 @@ class Ui:
     env_scope: Scope
     throttle: LoginThrottle
     templates: jinja2.Environment
+    reads: ReadLimit = field(default_factory=ReadLimit)
+    """The grant pages' BookStack reads per user."""
 
 
 def make_templates() -> jinja2.Environment:

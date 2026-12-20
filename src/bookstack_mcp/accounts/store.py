@@ -24,10 +24,14 @@ from bookstack_mcp.config import GrantEntry, parse_grant
 __all__ = [
     "AUDIT_ACTIONS",
     "AUDIT_KEEP_S",
+    "MAX_ENTRIES",
+    "MAX_OPEN_GRANTS",
     "ActiveGrant",
     "AuditRow",
     "Grant",
+    "GrantChanged",
     "Inspection",
+    "LimitReached",
     "Role",
     "Session",
     "Store",
@@ -59,11 +63,23 @@ AUDIT_ACTIONS = frozenset(
     }
 )
 AUDIT_KEEP_S = 365 * 86400
+MAX_ENTRIES = 100
+"""The most entries a grant may hold; `set_grant_entries` refuses more."""
+MAX_OPEN_GRANTS = 50
+"""The most grants a user may hold that are not revoked; `create_grant` refuses more."""
 _LABEL_MAX = 200
 
 
 class StoreError(Exception):
     """The store cannot be opened, or a change was refused. Messages hold no secrets."""
+
+
+class GrantChanged(StoreError):
+    """The grant's version is not the one the caller read: it changed meanwhile."""
+
+
+class LimitReached(StoreError):
+    """A user's open grants or a grant's entries would pass their limit."""
 
 
 @dataclass(frozen=True)
@@ -91,6 +107,8 @@ class Grant:
     revoked_at: int | None
     revoked_by: int | None
     last_used_at: int | None
+    version: int
+    """Raised by every change (entries, token, revocation), never by a use."""
 
     def state(self, now: int) -> GrantState:
         if self.revoked_at is not None:
@@ -168,6 +186,7 @@ def _grant(row: sqlite3.Row) -> Grant:
         revoked_at=row["revoked_at"],
         revoked_by=row["revoked_by"],
         last_used_at=row["last_used_at"],
+        version=row["version"],
     )
 
 
@@ -538,10 +557,19 @@ class Store:
     # grants
 
     async def create_grant(self, owner_id: int, name: str) -> Grant:
+        """A new draft grant. Raises `LimitReached` when the owner already holds
+        `MAX_OPEN_GRANTS` grants that are not revoked, counted in the same transaction."""
+
         def work(conn: sqlite3.Connection) -> Grant:
             now = self.now()
             with self._tx(conn, "create grant"):
                 self._require_user(conn, owner_id)
+                held = conn.execute(
+                    "SELECT COUNT(*) FROM grants WHERE owner_id = ? AND revoked_at IS NULL",
+                    (owner_id,),
+                ).fetchone()[0]
+                if held >= MAX_OPEN_GRANTS:
+                    raise LimitReached(f"at most {MAX_OPEN_GRANTS} grants that are not revoked")
                 cursor = conn.execute(
                     "INSERT INTO grants (owner_id, name, created_at, updated_at)"
                     " VALUES (?, ?, ?, ?)",
@@ -583,41 +611,75 @@ class Store:
         )
 
     async def set_grant_entries(
-        self, grant_id: int, entries: Sequence[GrantEntry], labels: Mapping[str, str]
-    ) -> None:
-        def work(conn: sqlite3.Connection) -> None:
+        self,
+        grant_id: int,
+        entries: Sequence[GrantEntry],
+        labels: Mapping[str, str],
+        *,
+        version: int | None = None,
+    ) -> int:
+        """Replace the grant's entries and labels; returns its new version. With `version`,
+        raises `GrantChanged` unless the grant is still at that version. Raises `LimitReached`
+        past `MAX_ENTRIES` entries."""
+        if len(entries) > MAX_ENTRIES:
+            raise LimitReached(f"at most {MAX_ENTRIES} entries")
+
+        def work(conn: sqlite3.Connection) -> int:
             now = self.now()
             with self._tx(conn, "set grant entries"):
-                self._require_open(conn, grant_id)
+                self._require_open(conn, grant_id, version)
                 conn.execute(
-                    "UPDATE grants SET entries = ?, labels = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE grants SET entries = ?, labels = ?, updated_at = ?,"
+                    " version = version + 1 WHERE id = ?",
                     (_join(entries), _labels(labels), now, grant_id),
                 )
+                return self._version(conn, grant_id)
 
-        await self._run(work)
+        return await self._run(work)
 
-    async def issue_token(self, grant_id: int, token_hash: bytes, *, expires_at: int) -> None:
-        """Set the grant's token (a new one replaces the old) and its expiry."""
+    async def issue_token(
+        self,
+        grant_id: int,
+        token_hash: bytes,
+        *,
+        expires_at: int,
+        version: int | None = None,
+    ) -> int:
+        """Set the grant's token (a new one replaces the old) and its expiry; returns the
+        grant's new version. With `version`, raises `GrantChanged` unless the grant is still at
+        that version, so a replayed request cannot rotate the token a second time."""
 
-        def work(conn: sqlite3.Connection) -> None:
+        def work(conn: sqlite3.Connection) -> int:
             now = self.now()
             with self._tx(conn, "issue token"):
-                self._require_open(conn, grant_id)
+                self._require_open(conn, grant_id, version)
                 conn.execute(
                     "UPDATE grants SET token_hash = ?, expires_at = ?, updated_at = ?,"
-                    " issued_at = COALESCE(issued_at, ?) WHERE id = ?",
+                    " issued_at = COALESCE(issued_at, ?), version = version + 1 WHERE id = ?",
                     (token_hash, expires_at, now, now, grant_id),
                 )
+                return self._version(conn, grant_id)
 
-        await self._run(work)
+        return await self._run(work)
 
     @staticmethod
-    def _require_open(conn: sqlite3.Connection, grant_id: int) -> None:
-        row = conn.execute("SELECT revoked_at FROM grants WHERE id = ?", (grant_id,)).fetchone()
+    def _version(conn: sqlite3.Connection, grant_id: int) -> int:
+        version: int = conn.execute(
+            "SELECT version FROM grants WHERE id = ?", (grant_id,)
+        ).fetchone()[0]
+        return version
+
+    @staticmethod
+    def _require_open(conn: sqlite3.Connection, grant_id: int, version: int | None = None) -> None:
+        row = conn.execute(
+            "SELECT revoked_at, version FROM grants WHERE id = ?", (grant_id,)
+        ).fetchone()
         if row is None:
             raise StoreError("no such grant")
         if row["revoked_at"] is not None:
             raise StoreError("the grant is revoked")
+        if version is not None and row["version"] != version:
+            raise GrantChanged("the grant changed meanwhile")
 
     async def revoke_grant(self, grant_id: int, *, by: int | None) -> bool:
         def work(conn: sqlite3.Connection) -> bool:
@@ -627,7 +689,8 @@ class Store:
                 return (
                     conn.execute(
                         "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
-                        " updated_at = ? WHERE id = ? AND revoked_at IS NULL",
+                        " updated_at = ?, version = version + 1"
+                        " WHERE id = ? AND revoked_at IS NULL",
                         (now, by, now, grant_id),
                     ).rowcount
                     == 1

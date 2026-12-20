@@ -65,6 +65,10 @@ def test_bad_grant_names_are_refused_without_quoting_them(name: str) -> None:
     assert name.strip() == "" or name not in str(refused.value)
 
 
+async def nothing(kind: GrantKind, item_id: int) -> Rights | None:
+    return None
+
+
 def edit(**fields: str) -> EntryEdit:
     return EntryEdit({key.replace("_", ":"): value for key, value in fields.items()})
 
@@ -101,7 +105,7 @@ async def test_only_entries_gaining_rights_are_checked() -> None:
 
     old = parse_grant("book:1=r,book:2=ru,book:3=r")
     new = parse_grant("book:1=ru,book:2=,book:3=r")
-    assert await check_entries_within(old, new, resolve) == []
+    assert await check_entries_within(old, new, resolve, nothing) == []
     assert asked == [("book", 1)]
 
 
@@ -110,9 +114,35 @@ async def test_rights_beyond_or_items_outside_are_named_by_kind_and_id() -> None
         return frozenset({"r"}) if item_id == 1 else None
 
     problems = await check_entries_within(
-        parse_grant("book:1=r,page:2="), parse_grant("book:1=rud,page:2=r"), resolve
+        parse_grant("book:1=r,page:2="), parse_grant("book:1=rud,page:2=r"), resolve, nothing
     )
     assert problems == [
         "book:1: you may not allow ud there; you may grant at most r.",
         "page:2: no such item, or outside what you may grant.",
+    ]
+
+
+async def test_removed_entries_are_checked_on_what_the_grant_then_gives() -> None:
+    picker: dict[int, Rights] = {42: frozenset({"r"}), 43: frozenset({"r", "c", "u"})}
+    after: dict[int, Rights] = {42: frozenset({"r", "c", "u"}), 43: frozenset({"r", "c", "u"})}
+
+    async def grantable(kind: GrantKind, item_id: int) -> Rights | None:
+        return picker.get(item_id)
+
+    async def granted(kind: GrantKind, item_id: int) -> Rights | None:
+        return after.get(item_id)
+
+    old = parse_grant("book:1=rcu,page:42=,page:43=,page:44=")
+    problems = await check_entries_within(old, parse_grant("book:1=rcu"), grantable, granted)
+    assert problems == [
+        "page:42: removing it would allow cu there through the entry holding it; you may grant "
+        "at most r: keep it, or narrow that entry first.",
+    ]
+    del picker[42]
+    problems = await check_entries_within(
+        old, parse_grant("book:1=rcu,page:43=,page:44="), grantable, granted
+    )
+    assert problems == [
+        "page:42: removing it would open the item to the entry holding it, outside what you "
+        "may grant; keep it."
     ]

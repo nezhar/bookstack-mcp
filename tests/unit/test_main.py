@@ -17,6 +17,7 @@ from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.migrations import MIGRATIONS
 from bookstack_mcp.accounts.store import Store, StoreError
 from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient, RetryPolicy
@@ -1194,8 +1195,8 @@ def test_check_reports_an_existing_store(
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
     assert (
-        f"Accounts store: {db} (schema 1, 0 users, no admin: run bookstack-mcp admin create)"
-        in capsys.readouterr().err
+        f"Accounts store: {db} (schema {len(MIGRATIONS)}, 0 users, no admin: run bookstack-mcp"
+        " admin create)" in capsys.readouterr().err
     )
 
 
@@ -1212,7 +1213,10 @@ def test_check_leaves_an_old_schema_alone(
     monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
     use_handler(monkeypatch, ok_handler)
     assert run_main(["check"]) == 0
-    assert "schema 0; this version migrates to 1 at startup" in capsys.readouterr().err
+    assert (
+        f"schema 0; this version migrates to {len(MIGRATIONS)} at startup"
+        in capsys.readouterr().err
+    )
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0

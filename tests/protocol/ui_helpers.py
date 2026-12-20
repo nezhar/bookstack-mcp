@@ -44,6 +44,8 @@ class UiClient:
     http: httpx2.AsyncClient
     store: Store
     db_path: Path
+    app: Ui
+    """The UI's own state, for tests that change its limits."""
 
     async def login(self, username: str, password: str) -> httpx2.Response:
         page = await self.http.get("/admin/login")
@@ -83,14 +85,13 @@ async def ui(
         auth=build_auth(settings, jwks_client=jwks_client, store=store),
     )
     scope = Scope.from_settings(settings, bookstack_client)
-    add_ui_routes(
-        mcp, Ui(settings, store, bookstack_client, scope, LoginThrottle(), make_templates())
-    )
+    state = Ui(settings, store, bookstack_client, scope, LoginThrottle(), make_templates())
+    add_ui_routes(mcp, state)
     app = mcp.http_app(path=MCP_PATH, **http_options(settings))
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url=PUBLIC_URL, follow_redirects=False
     ) as http:
-        yield UiClient(http, store, db_path)
+        yield UiClient(http, store, db_path, state)
 
 
 async def make_user(

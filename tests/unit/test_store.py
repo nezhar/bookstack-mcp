@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 
 from bookstack_mcp.accounts.migrations import MIGRATIONS
-from bookstack_mcp.accounts.store import Store, StoreError
+from bookstack_mcp.accounts.store import (
+    MAX_ENTRIES,
+    MAX_OPEN_GRANTS,
+    GrantChanged,
+    LimitReached,
+    Store,
+    StoreError,
+)
 from bookstack_mcp.config import parse_grant
 
 
@@ -440,3 +447,65 @@ async def test_touch_grant_sets_last_used_only(store: Store, clock: Clock) -> No
     await store.touch_grant(grant.id)  # a revoked grant keeps its last use
     revoked = await store.grant(grant.id)
     assert revoked is not None and revoked.last_used_at == after.last_used_at
+
+
+async def test_every_grant_change_raises_its_version_and_a_use_does_not(store: Store) -> None:
+    user = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(user.id, "g")
+    assert grant.version == 1
+    assert await store.set_grant_entries(grant.id, parse_grant("book:1=r"), {}, version=1) == 2
+    assert await store.issue_token(grant.id, b"x" * 32, expires_at=store.now() + 60) == 3
+    await store.touch_grant(grant.id)
+    await store.revoke_grant(grant.id, by=user.id)
+    revoked = await store.grant(grant.id)
+    assert revoked is not None and revoked.version == 4
+
+
+async def test_a_stale_version_changes_nothing(store: Store) -> None:
+    user = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(user.id, "g")
+    await store.set_grant_entries(grant.id, parse_grant("book:1=r"), {}, version=1)
+    with pytest.raises(GrantChanged):
+        await store.set_grant_entries(grant.id, parse_grant("book:2=r"), {}, version=1)
+    with pytest.raises(GrantChanged):
+        await store.issue_token(grant.id, b"x" * 32, expires_at=store.now() + 60, version=1)
+    kept = await store.grant(grant.id)
+    assert kept is not None and [str(e) for e in kept.entries] == ["book:1=r"]
+    assert kept.issued_at is None
+
+
+async def test_the_store_holds_the_grant_limits(store: Store) -> None:
+    user = await store.create_user("bob", "h", role="user", must_change_password=False)
+    for n in range(MAX_OPEN_GRANTS):
+        await store.create_grant(user.id, f"g{n}")
+    with pytest.raises(LimitReached):
+        await store.create_grant(user.id, "one more")
+    too_many = parse_grant(",".join(f"page:{n}=r" for n in range(1, MAX_ENTRIES + 2)))
+    with pytest.raises(LimitReached):
+        await store.set_grant_entries(1, too_many, {})
+    await store.revoke_grant(1, by=user.id)
+    assert (await store.create_grant(user.id, "now")).name == "now"
+
+
+async def test_migration_2_gives_old_grants_a_version(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    for statement in MIGRATIONS[0].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+    conn.execute("PRAGMA user_version = 1")
+    conn.execute(
+        "INSERT INTO users (username, password_hash, role, created_at) VALUES ('b', 'h', 'user', 0)"
+    )
+    conn.execute(
+        "INSERT INTO grants (owner_id, name, created_at, updated_at) VALUES (1, 'g', 0, 0)"
+    )
+    conn.commit()
+    conn.close()
+    os.chmod(path, 0o600)
+    store = await Store.open(path)
+    try:
+        grant = await store.grant(1)
+        assert grant is not None and grant.version == 1
+    finally:
+        await store.close()

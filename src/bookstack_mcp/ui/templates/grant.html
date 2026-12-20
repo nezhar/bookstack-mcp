@@ -29,6 +29,7 @@
 <p>Rights: r read, c create inside, u update, d delete; c, u and d include r. An item with no right ticked is hidden, with whatever inside it has no entry of its own.</p>
 <form method="post" action="/admin/grants/{{ grant.id }}/entries">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="version" value="{{ grant.version }}">
 <table>
 <thead>
 <tr><th scope="col">Item</th><th scope="col">Name when added</th><th scope="col">r</th><th scope="col">c</th><th scope="col">u</th><th scope="col">d</th><th scope="col">Remove</th></tr>
@@ -54,6 +55,7 @@
 <h3>Add by id</h3>
 <form method="post" action="/admin/grants/{{ grant.id }}/add" class="stack">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="version" value="{{ grant.version }}">
 <label for="kind">Kind</label>
 <select id="kind" name="kind">
 {% for value, label in kinds %}
@@ -68,6 +70,7 @@
 <h2>Token</h2>
 <form method="post" action="/admin/grants/{{ grant.id }}/{% if state == 'draft' %}issue{% else %}rotate{% endif %}" class="stack">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="version" value="{{ grant.version }}">
 <label for="days">Lifetime</label>
 <select id="days" name="days">
 {% for days in lifetimes %}

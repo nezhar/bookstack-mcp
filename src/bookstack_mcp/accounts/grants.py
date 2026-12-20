@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from bookstack_mcp.accounts.store import ActiveGrant, Store, User
+from bookstack_mcp.accounts.store import MAX_ENTRIES, MAX_OPEN_GRANTS, ActiveGrant, Store, User
 from bookstack_mcp.config import (
     RIGHT_ORDER,
     GrantEntry,
@@ -34,10 +34,6 @@ __all__ = [
     "picker_scope",
 ]
 
-MAX_ENTRIES = 100
-"""The most entries a grant (or an allowance) may hold."""
-MAX_OPEN_GRANTS = 50
-"""The most grants a user may hold that are not revoked."""
 TOKEN_LIFETIMES_DAYS = (7, 30, 90, 365)
 DEFAULT_LIFETIME_DAYS = 90
 NAME_MAX = 100
@@ -109,27 +105,54 @@ class EntryEdit:
 
 
 async def check_entries_within(
-    old: Sequence[GrantEntry], new: Sequence[GrantEntry], resolve: Resolve
+    old: Sequence[GrantEntry],
+    new: Sequence[GrantEntry],
+    grantable: Resolve,
+    granted: Resolve,
 ) -> list[str]:
-    """Why `new` may not replace `old`: for each entry gaining a right, the rights beyond what
-    `resolve` says may be granted on its item. Entries that gain nothing (kept, narrowed, or
-    emptied into a carve-out) are not checked, as they widen nothing. Each problem names the
-    entry by `kind:id` only, never the item's name."""
+    """Why `new` may not replace `old`, given what may be granted (`grantable`: the picker
+    scope's rights on an item) and what `new` gives (`granted`: an item's rights under the
+    new entries, within the env grant; `None` when they leave it out or hide it).
+
+    - An entry gaining a right: its rights must lie within `grantable`.
+    - A removed entry: its item falls back to its chapter's, book's or shelves' entry, so a
+      removed carve-out (or a narrower entry) can open it up; the item's rights under `new`
+      must lie within `grantable` too.
+
+    Entries kept, narrowed or emptied into a carve-out widen nothing and are not checked.
+    Each problem names the entry by `kind:id` only, never the item's name."""
     before = {(e.kind, e.id): e.rights for e in old}
+    after = {(e.kind, e.id) for e in new}
     problems: list[str] = []
     for entry in new:
-        gained = entry.rights - before.get((entry.kind, entry.id), frozenset())
-        if not gained:
+        if not entry.rights - before.get((entry.kind, entry.id), frozenset()):
             continue
         key = entry_key(entry.kind, entry.id)
-        allowed = await resolve(entry.kind, entry.id)
+        allowed = await grantable(entry.kind, entry.id)
         if allowed is None:
             problems.append(f"{key}: no such item, or outside what you may grant.")
-            continue
-        beyond = entry.rights - allowed
-        if beyond:
+        elif extra := entry.rights - allowed:
             problems.append(
-                f"{key}: you may not allow {format_rights(beyond)} there; "
-                f"you may grant at most {format_rights(allowed) or 'nothing'}."
+                f"{key}: you may not allow {format_rights(extra)} there; "
+                f"you may grant at most {format_rights(allowed)}."
+            )
+    for entry in old:
+        if (entry.kind, entry.id) in after:
+            continue
+        rights = await granted(entry.kind, entry.id)
+        if not rights:
+            continue
+        key = entry_key(entry.kind, entry.id)
+        allowed = await grantable(entry.kind, entry.id)
+        if allowed is None:
+            problems.append(
+                f"{key}: removing it would open the item to the entry holding it, outside "
+                "what you may grant; keep it."
+            )
+        elif extra := rights - allowed:
+            problems.append(
+                f"{key}: removing it would allow {format_rights(extra)} there through the "
+                f"entry holding it; you may grant at most {format_rights(allowed)}: keep it, "
+                "or narrow that entry first."
             )
     return problems
