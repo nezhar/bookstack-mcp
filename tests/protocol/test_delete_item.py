@@ -686,3 +686,24 @@ async def test_bookstack_errors_are_mapped(make_server: MakeServer, library: Fak
     assert error.startswith(
         "BookStack error (HTTP 403): You do not have permission to perform this action. Hint:"
     )
+
+
+async def test_shelf_dry_run_leaves_out_books_the_grant_hides(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add(
+        "GET",
+        "/api/shelves/7",
+        _shelf(7, [4, 5])
+        | {
+            "books": [
+                {"id": 4, "name": "Book 4", "slug": "book-4"},
+                {"id": 5, "name": SECRET, "slug": "payroll"},
+            ]
+        },
+    )
+    server = _server(make_server, grant="shelf:7=rcud,book:5=")
+    for args in ({}, {"dry_run": False, "confirm": True}):
+        out = await _ok(server, kind="shelf", id=7, **args)
+        assert (out["books"], [i["id"] for i in out["items"]]) == (1, [4])
+        assert SECRET not in json.dumps(out)

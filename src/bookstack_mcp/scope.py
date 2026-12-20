@@ -395,6 +395,10 @@ class Scope:
         held = [self._shelves[shelf] for shelf, books in shelf_books.items() if book in books]
         return frozenset().union(*held) if held else None
 
+    def book_entry(self, book_id: int) -> Rights | None:
+        """The rights of book `book_id`'s own book entry; `None` without one."""
+        return self._books.get(book_id)
+
     async def can_read(self, book_id: object) -> bool:
         """Whether the grant allows reading book `book_id` (always, without a grant)."""
         rights = await self.book_rights(book_id)

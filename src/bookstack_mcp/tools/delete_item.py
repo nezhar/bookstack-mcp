@@ -84,7 +84,8 @@ class DeleteOutcome(BaseModel):
     )
     books: int | None = Field(
         default=None,
-        description="Shelves: how many books are on the shelf. They stay; only the shelf goes.",
+        description="Shelves: how many books are on the shelf (under a grant, those it shows). "
+        "They stay; only the shelf goes.",
     )
     items: list[ListedItem] = Field(
         default_factory=list,
@@ -238,10 +239,15 @@ async def _shelf(deps: Deps, shelf_id: int, fresh: bool) -> DeleteOutcome:
     deps.scope.require_shelf(shelf_id)  # outside the scope, the shelf looks missing
     deps.scope.require_shelf(shelf_id, need="d")
     shelf = await deps.client.get_json(SHELVES_READ.path(shelf_id))
-    books = [
-        _listed("book", b)
-        for b in _rows(shelf.get("books") if isinstance(shelf, Mapping) else None)
-    ]
+    rows = _rows(shelf.get("books") if isinstance(shelf, Mapping) else None)
+    if deps.scope.active:
+        # Every book on this shelf gets at least the shelf's rights, which hold r, unless its
+        # own book entry decides: one hiding it (`book:5=`) keeps it out of the answer, its
+        # name and its count. No other shelf needs reading for that.
+        rows = [
+            b for b in rows if (entry := deps.scope.book_entry(b["id"])) is None or "r" in entry
+        ]
+    books = [_listed("book", b) for b in rows]
     notes = [SHELF_ONLY]
     if shelf_id in deps.scope.shelf_ids:
         notes.append(SCOPE_SHELF)
