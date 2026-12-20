@@ -659,26 +659,36 @@ class Scope:
     ) -> None:
         """Pass when every chapter and page in `contents` (dicts with `type`, `id`, `book_id`,
         `chapter_id`) that a page or chapter entry decides for allows `d`. Items without such an
-        entry follow the container's own rights, which the caller checked; items the grant
-        cannot read are not judged: BookStack deletes them too, which the dry run says."""
+        entry follow the container's own rights, which the caller checked. An item the grant
+        hides (an entry with empty rights, its own or its chapter's) blocks the delete too, and
+        the refusal names neither it nor its id; a visible one is named, and checked first."""
         if not self._active or not self.has_item_entries:
             return
+        hidden = False
         for row in contents:
             row_kind = row.get("type", "page")
             if row_kind not in ("page", "chapter"):
                 continue
             entry = self._item_entry(row_kind, row)
-            if entry is None:
+            if entry is None or "d" in entry[2]:
                 continue
             rights = entry[2]
-            if "r" in rights and "d" not in rights:
-                raise ScopeError(
-                    f"{kind.capitalize()} {item_id} cannot be deleted: {row_kind} {row.get('id')} "
-                    f"inside it has a grant entry without d ({entry[0]}:{entry[1]}="
-                    f"{format_rights(rights)}). Nothing was deleted; delete the other items one "
-                    "by one, or ask the server's operator for d there (an entry such as "
-                    f"{self._suggest(entry[0], entry[1], rights | {'d'})})."
-                )
+            if "r" not in rights:
+                hidden = True
+                continue
+            raise ScopeError(
+                f"{kind.capitalize()} {item_id} cannot be deleted: {row_kind} {row.get('id')} "
+                f"inside it has a grant entry without d ({entry[0]}:{entry[1]}="
+                f"{format_rights(rights)}). Nothing was deleted; delete the other items one "
+                "by one, or ask the server's operator for d there (an entry such as "
+                f"{self._suggest(entry[0], entry[1], rights | {'d'})})."
+            )
+        if hidden:
+            raise ScopeError(
+                f"{kind.capitalize()} {item_id} cannot be deleted: it holds an item the grant "
+                "hides, which BookStack would delete with it. Nothing was deleted; delete the "
+                "other items one by one, or ask the server's operator to change the grant."
+            )
 
     async def page(
         self, page_id: int, *, need: Right = "r", fresh: bool = False

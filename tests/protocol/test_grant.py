@@ -342,3 +342,53 @@ async def test_chapter_delete_refused_when_a_page_inside_lacks_delete(
         assert outcome.is_error
         assert "Chapter 7 cannot be deleted: page 43 inside" in outcome.content[0].text  # type: ignore[union-attr]
     assert writes(fake_bookstack) == []
+
+
+async def test_container_delete_refused_when_it_holds_an_item_the_grant_hides(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add(
+        "GET",
+        "/api/books/12",
+        {
+            "id": 12,
+            "name": "Manual",
+            "slug": "manual",
+            "contents": [
+                {"type": "page", "id": 41, "name": "Loose"},
+                {"type": "page", "id": 42, "name": "Secret plans"},
+            ],
+        },
+    )
+    fake_bookstack.add(
+        "GET",
+        "/api/chapters/7",
+        {
+            "id": 7,
+            "name": "Ch",
+            "slug": "ch",
+            "book_id": 12,
+            "book_slug": "manual",
+            "pages": [{"id": 43, "name": "Secret notes"}],
+        },
+    )
+    fake_bookstack.add("DELETE", "/api/books/12", None, status=204)
+    fake_bookstack.add("DELETE", "/api/chapters/7", None, status=204)
+    server = make_server(
+        tools=[delete_item], toolsets=STRUCTURE, grant="book:12=rcud,page:42=,page:43="
+    )
+    async with Client(server) as mcp:
+        for kind, item_id, hidden in (("book", 12, 42), ("chapter", 7, 43)):
+            for extra in ({}, {"dry_run": False, "confirm": True}):
+                outcome = await mcp.call_tool(
+                    "delete_item", {"kind": kind, "id": item_id, **extra}, raise_on_error=False
+                )
+                assert outcome.is_error
+                text = outcome.content[0].text  # type: ignore[union-attr]
+                assert text.startswith(
+                    f"{kind.capitalize()} {item_id} cannot be deleted: it holds an item the "
+                    "grant hides"
+                )
+                assert "Secret" not in text
+                assert str(hidden) not in text
+    assert writes(fake_bookstack) == []

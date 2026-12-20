@@ -120,8 +120,9 @@ async def delete_item(
     call with both dry_run=false AND confirm=true (booleans); any other combination deletes
     nothing. No earlier dry run is required, so run one first, show the user what goes and let
     them decide. Deleting a book or chapter deletes everything in it, also items the API user
-    cannot see. Someone allowed to manage settings and permissions can restore a deleted item
-    from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
+    cannot see; under a grant, one holding an item whose grant entry lacks delete, or an item
+    the grant hides, is refused. Someone allowed to manage settings and permissions can restore
+    a deleted item from BookStack's recycle bin (Settings, Maintenance, Recycle Bin).
     """
     item_id = id
     delete = confirm and not dry_run

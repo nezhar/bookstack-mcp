@@ -250,8 +250,9 @@ possible; `delete_item` is the pattern.
 - Deleting a book or chapter also deletes what is inside: after the `need="d"` check on it,
   call `await deps.scope.require_contents_deletable(kind, item_id, contents)` with its
   chapters and pages (`type`, `id`, `book_id`, `chapter_id`), in the dry run too. It refuses
-  when a visible item inside has its own (or its chapter's) entry without `d`; items the
-  grant hides are not judged, and the dry run says BookStack deletes them too.
+  when an item inside has its own (or its chapter's) entry without `d`, naming a visible
+  one; an item the grant hides (empty rights) blocks the delete too, and the refusal names
+  neither it nor its id. The dry run says BookStack deletes items the API user cannot see too.
 - Say in the result how to undo it: deleted pages, chapters, books and shelves go to
   BookStack's recycle bin.
 
