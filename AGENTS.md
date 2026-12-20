@@ -214,8 +214,8 @@ async def rename_page(
     and out again while BookStack makes it is caught: `export` checks the page and chapter ids
     in a chapter's or book's HTML export, and refuses its other formats while a grant is set.
     While chapter or page entries exist it also refuses a chapter or book export holding an
-    item the grant hides (BookStack exports what the API user sees); the refusal names that
-    item's id.
+    item the grant hides (BookStack exports what the API user sees); the refusal names neither
+    that item nor its id.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns

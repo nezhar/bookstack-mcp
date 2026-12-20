@@ -626,7 +626,7 @@ async def _check_scope(
         # Read a moment ago, so hidden from the API user, or deleted, since.
         raise _changed("page", item_id)
     if kind != "page" and deps.scope.has_item_entries:
-        await _check_readable(deps, kind, pages)
+        await _check_readable(deps, kind, item_id, pages)
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
     # The thread gets a copy of the context, and with it the request id of the log lines.
     await asyncio.to_thread(_check_pages, pages)
@@ -636,23 +636,30 @@ async def _check_scope(
     return checked
 
 
-async def _check_readable(deps: Deps, kind: ExportKind, pages: list[Mapping[str, Any]]) -> None:
+async def _check_readable(
+    deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]]
+) -> None:
     """Refuse a chapter or book export holding a page or chapter the grant hides: a page or
     chapter entry without `r`, or a chapter entry hiding the pages in it. BookStack exports what
     the API user may see, so the export would show what the grant keeps from the caller.
     A book's chapters are checked by `_check_images`, on the listing the export is checked
     against afterwards."""
-    await _refuse_hidden(deps, kind, [("page", page) for page in pages])
+    await _refuse_hidden(deps, kind, item_id, [("page", page) for page in pages])
 
 
 async def _refuse_hidden(
-    deps: Deps, kind: ExportKind, items: list[tuple[Literal["page", "chapter"], Mapping[str, Any]]]
+    deps: Deps,
+    kind: ExportKind,
+    item_id: int,
+    items: list[tuple[Literal["page", "chapter"], Mapping[str, Any]]],
 ) -> None:
+    """Refuse, saying nothing of which item is hidden: not its name, not its id."""
     for name, item in items:
         if not await deps.scope.item_readable(name, item):
             raise ToolError(
-                f"Export refused: this {kind} holds {name} {item.get('id')}, which the "
-                "server's grant hides. Export the pages you may read one by one instead."
+                f"{kind.capitalize()} {item_id} cannot be exported: it holds an item the "
+                "server's grant hides. Nothing was exported. Export the pages you may read "
+                "one by one instead."
             )
 
 
@@ -858,7 +865,7 @@ async def _check_images(
         items, listing = await _read_listed(deps, name, filters, _too_many(IMAGE_ADVICE))
         if name == "chapter" and kind == "book" and deps.scope.has_item_entries:
             # The very rows `checked` holds, so a chapter moved in meanwhile is not trusted.
-            await _refuse_hidden(deps, kind, [("chapter", item) for item in items])
+            await _refuse_hidden(deps, kind, item_id, [("chapter", item) for item in items])
         sources += [(f"{name} {item.get('id')}", item.get("description_html")) for item in items]
         checked.append(listing)
 

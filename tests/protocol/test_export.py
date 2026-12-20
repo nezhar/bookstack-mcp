@@ -1477,7 +1477,11 @@ async def test_export_holding_a_page_or_chapter_the_grant_hides_is_refused(
     scope = grant_scope(bookstack_client, ("book", 3, "r"), *entries)
     server = make_server(tools=[export], scope=scope, **FILES)
     message = await error(server, kind=kind, id=item_id, format="html")
-    assert message.startswith(f"Export refused: this {kind} holds {hidden}, which")
+    assert message.startswith(
+        f"{kind.capitalize()} {item_id} cannot be exported: it holds an item the "
+        "server's grant hides"
+    )
+    assert hidden.split()[1] not in message.replace(f"{kind.capitalize()} {item_id}", "")
     assert "one by one" in message
     assert exports(hiding) == []
 
