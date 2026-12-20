@@ -12,9 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
-import struct
 import uuid
-import zlib
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -30,7 +28,7 @@ from bookstack_mcp.config import Settings
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.export import export
 
-from .conftest import BookStackInstance, Credentials, _expect, api
+from .conftest import BookStackInstance, Credentials, _expect, api, png
 
 pytestmark = pytest.mark.integration
 
@@ -499,20 +497,6 @@ async def test_markup_libxml2_drops_in_a_page_saved_elsewhere_is_refused(
         message = await error(mcp, kind="page", id=host["id"], format="html")
     assert message.startswith(f"Export refused: page {host['id']} may contain a page include")
     assert SECRET not in message
-
-
-def png() -> bytes:
-    """A valid PNG of one pixel."""
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
-
-    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    pixels = zlib.compress(b"\x00\xff\x00\x00")
-    return (
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
-    )
 
 
 def upload(admin: httpx2.Client, page_id: int) -> dict[str, Any]:

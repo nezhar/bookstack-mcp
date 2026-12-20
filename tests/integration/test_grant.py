@@ -10,11 +10,8 @@ and page list rows carry `chapter_id`, and a book's contents nest a chapter's pa
 
 from __future__ import annotations
 
-import struct
-import time
 import uuid
-import zlib
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -30,7 +27,7 @@ from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 
-from .conftest import BookStackInstance, _expect, api
+from .conftest import BookStackInstance, _expect, api, png
 
 pytestmark = pytest.mark.integration
 
@@ -42,9 +39,7 @@ TOOLSETS = "core,structure,files"
 
 
 @asynccontextmanager
-async def _mcp(
-    bookstack: BookStackInstance, grant: str, *, clock: Callable[[], float] = time.monotonic
-) -> AsyncIterator[Client[Any]]:
+async def _mcp(bookstack: BookStackInstance, grant: str) -> AsyncIterator[Client[Any]]:
     """A server with every tool, the core, structure and files toolsets, and `grant`."""
     creds = bookstack.admin
     async with BookStackClient(bookstack.base_url, creds.token_id, creds.token_secret) as client:
@@ -61,7 +56,7 @@ async def _mcp(
             client,
             await client.system(),
             tools=discover_tools(),
-            scope=Scope.from_settings(settings, client, clock=clock),
+            scope=Scope.from_settings(settings, client),
         )
         async with Client(server) as mcp_client:
             yield mcp_client
@@ -94,20 +89,6 @@ def scoped_search(admin: httpx2.Client) -> bool:
 
 def ids(rows: list[dict[str, Any]]) -> set[tuple[str, int]]:
     return {(str(r["type"]), int(r["id"])) for r in rows}
-
-
-def png() -> bytes:
-    """A valid one-pixel PNG."""
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
-
-    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    pixels = zlib.compress(b"\x00\xff\x00\x00")
-    return (
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
-    )
 
 
 class Maker:
@@ -449,9 +430,14 @@ async def test_book_delete_refused_for_a_page_entry_without_d(
     async with _mcp(bookstack, f"book:{book}=rcud,page:{kept}=r") as mcp:
         assert "delete_item" in {t.name for t in await mcp.list_tools()}
         dry_run = await error(mcp, "delete_item", kind="book", id=book)
+        real = await error(mcp, "delete_item", kind="book", id=book, dry_run=False, confirm=True)
         page = await error(mcp, "delete_item", kind="page", id=kept)
 
     assert dry_run.startswith(
+        f"Book {book} cannot be deleted: page {kept} inside it has a grant entry without d "
+        f"(page:{kept}=r). Nothing was deleted"
+    )
+    assert real.startswith(
         f"Book {book} cannot be deleted: page {kept} inside it has a grant entry without d "
         f"(page:{kept}=r). Nothing was deleted"
     )
@@ -478,7 +464,9 @@ async def test_create_book_on_a_shelf_with_c(
             created = await call(mcp, "create_book", name=name, shelf_id=shelf)
             listed = await call(mcp, "browse", shelf_id=shelf)
     finally:
-        found = get(admin_client, "/books", **{"filter[name]": name})["data"]
+        # Never fails, so an error above is not masked: a book left over is only clutter.
+        response = api(admin_client, "GET", "/books", params={"filter[name]": name})
+        found = response.json().get("data", []) if response.status_code == 200 else []
         make.books += [int(b["id"]) for b in found]
 
     assert unplaced.startswith("Give shelf_id")
