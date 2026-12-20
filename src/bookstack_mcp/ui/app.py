@@ -10,6 +10,7 @@ bearer tokens only, never the cookie.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import jinja2
@@ -42,11 +43,18 @@ class Ui:
 def make_templates() -> jinja2.Environment:
     """The templates: everything escaped (names from BookStack and users are untrusted), and
     an undefined name is an error rather than empty text."""
-    return jinja2.Environment(
+    env = jinja2.Environment(
         loader=jinja2.PackageLoader("bookstack_mcp.ui", "templates"),
         autoescape=True,
         undefined=jinja2.StrictUndefined,
     )
+    env.filters["utc"] = _utc
+    return env
+
+
+def _utc(timestamp: int) -> str:
+    """A store time (Unix seconds) as `2026-12-20 14:05 UTC`."""
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
@@ -54,12 +62,12 @@ def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
     through `security.guarded`, the others through `security.run`. Only for the HTTP transport
     with the accounts store. The catch-all for unknown `/admin` paths comes last, so register
     new routes in here, before it."""
-    from bookstack_mcp.ui import auth_views
+    from bookstack_mcp.ui import auth_views, grant_views
     from bookstack_mcp.ui.security import not_found
 
     if ui.settings.transport != "http" or ui.settings.db_path is None:
         raise ValueError("the web UI needs the HTTP transport and BOOKSTACK_MCP_DB_PATH")
-    for path, methods, endpoint in auth_views.routes(ui):
+    for path, methods, endpoint in [*auth_views.routes(ui), *grant_views.routes(ui)]:
         mcp.custom_route(path, methods=methods, include_in_schema=False)(endpoint)
     mcp.custom_route(f"{UI_PREFIX}/{{rest:path}}", methods=_ANY_METHOD, include_in_schema=False)(
         not_found(ui)

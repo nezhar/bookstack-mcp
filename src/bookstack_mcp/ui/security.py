@@ -2,7 +2,7 @@
 limits, and the wrappers every view runs through (`run`, `guarded`).
 
 Never log a password, cookie, CSRF token, session id or form value: a UI log line carries
-`action`, `user_id`, `outcome` and `status` only."""
+`action`, `user_id`, `grant_id`, `outcome` and `status` only."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ __all__ = [
     "error_page",
     "guarded",
     "not_found",
+    "note_grant",
     "outcome",
     "parse_id",
     "read_form",
@@ -231,6 +232,11 @@ def outcome(request: Request, value: Outcome, user_id: int | None = None) -> Non
         request.state.ui_user_id = user_id
 
 
+def note_grant(request: Request, grant_id: int) -> None:
+    """Name the grant the request's log line is about."""
+    request.state.ui_grant_id = grant_id
+
+
 async def run(
     ui: Ui,
     request: Request,
@@ -262,6 +268,9 @@ async def run(
     user_id = getattr(request.state, "ui_user_id", None)
     if user_id is not None:
         extra["user_id"] = user_id
+    grant_id = getattr(request.state, "ui_grant_id", None)
+    if grant_id is not None:
+        extra["grant_id"] = grant_id
     logger.info("ui request", extra=extra)
     return response
 

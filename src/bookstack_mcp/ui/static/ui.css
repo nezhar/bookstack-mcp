@@ -68,3 +68,8 @@ code { font-family: ui-monospace, monospace; }
 
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 0.375rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+
+h2 { margin-top: 2rem; }
+select { padding: 0.375rem 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+input.token { width: 100%; font-family: ui-monospace, monospace; }
+button.danger { border-color: var(--error-fg); background: var(--error-fg); }

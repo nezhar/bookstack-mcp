@@ -184,9 +184,6 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
             return await _change_password(ui, request, signed)
         return await _password_form(ui, signed)
 
-    async def grants(request: Request, signed: Signed) -> Response:
-        return render(ui, "grants.html", signed=signed, title="My grants")
-
     async def home(request: Request) -> Response:
         async def work() -> Response:
             return redirect(HOME_PATH)
@@ -204,7 +201,6 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
         (LOGIN_PATH, ["POST"], login),
         (LOGOUT_PATH, ["POST"], guarded(ui, logout, action="logout")),
         (PASSWORD_PATH, ["GET", "POST"], guarded(ui, password, action="password")),
-        (HOME_PATH, ["GET"], guarded(ui, grants, action="grants")),
         ("/admin", ["GET"], home),
         ("/admin/", ["GET"], home),
         ("/admin/static/ui.css", ["GET"], stylesheet),
