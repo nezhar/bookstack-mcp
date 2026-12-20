@@ -605,6 +605,7 @@ def test_unnamed_dotenv_that_is_a_directory_is_ignored(tmp_path: Path) -> None:
 
 FIELD_NAMES = {
     "SCOPE": "book:1=read",
+    "GRANT": "book:1=r",
     "read_only": "true",
     "VERIFY_TLS": "false",
     "LOG_LEVEL": "DEBUG",
@@ -624,6 +625,7 @@ def lines(values: dict[str, str]) -> str:
 def assert_defaults(settings: Settings) -> None:
     assert settings.url == "https://docs.example.com"
     assert (settings.scope, settings.read_only, settings.verify_tls) == (None, False, True)
+    assert settings.grant is None
     assert (settings.log_level, settings.host, settings.port) == ("INFO", "127.0.0.1", 8000)
 
 

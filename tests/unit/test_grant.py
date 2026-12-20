@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import httpx2
@@ -9,7 +11,15 @@ import pytest
 from pydantic import ValidationError
 
 from bookstack_mcp.client import BookStackClient, BookStackNotFound, RetryPolicy
-from bookstack_mcp.config import LADDER, GrantEntry, format_rights, parse_scope
+from bookstack_mcp.config import (
+    LADDER,
+    ConfigError,
+    GrantEntry,
+    Settings,
+    format_rights,
+    parse_grant,
+    parse_scope,
+)
 from bookstack_mcp.scope import Scope, ScopeError
 
 
@@ -57,6 +67,170 @@ def test_parse_scope_gives_grant_entries() -> None:
         grant("book", 12, "rcu"),
         grant("book", 14, "rcud"),
     )
+
+
+def test_parse_grant_reads_every_kind() -> None:
+    assert parse_grant("shelf:3=rcud, book:12=r,chapter:7=ucr,page:42=") == (
+        grant("shelf", 3, "rcud"),
+        grant("book", 12, "r"),
+        grant("chapter", 7, "rcu"),
+        grant("page", 42, ""),
+    )
+
+
+def test_parse_grant_ignores_case_spaces_and_empty_items() -> None:
+    assert parse_grant(" Shelf : 3 = RD , ,book:012=u, PAGE:4 = ") == (
+        grant("shelf", 3, "rd"),
+        grant("book", 12, "ru"),
+        grant("page", 4, ""),
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("", "must list at least one entry"),
+        (" , ", "must list at least one entry"),
+        ("book:12", "entry 1 is not of the form"),
+        ("book:12=read", "entry 1 may only use the letters r, c, u and d"),
+        ("book:x=r", "entry 1 is not of the form"),
+        ("book:12=rx", "entry 1 may only use the letters r, c, u and d"),
+        ("book:12=rr", "entry 1 names a right twice"),
+        ("folder:1=r", "entry 1 must start with shelf, book, chapter or page"),
+        ("book:0=r", "entry 1 needs an id that is a whole number from 1 up"),
+        ("book:" + "9" * 19 + "=r", "entry 1 needs an id"),
+        ("page:4=rc", "entry 1: c is not allowed on a page"),
+        ("book:1=r,book:01=u", "entries 1 and 2 name the same book"),
+        ("page:1=r,book:1=u", None),
+    ],
+)
+def test_parse_grant_refuses(raw: str, message: str | None) -> None:
+    if message is None:
+        assert len(parse_grant(raw)) == 2
+        return
+    with pytest.raises(ValueError, match=message):
+        parse_grant(raw)
+
+
+def test_parse_grant_lists_every_problem_without_values() -> None:
+    with pytest.raises(ValueError) as info:
+        parse_grant("book:4242=r,nope,page:4243=rc")
+    assert str(info.value) == (
+        "entry 2 is not of the form <shelf|book|chapter|page>:<id>=<rights>, rights from r, c, "
+        "u, d (empty hides it); entry 3: c is not allowed on a page, as nothing is created inside "
+        "one"
+    )
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in list(os.environ):
+        if name.upper().startswith("BOOKSTACK_"):
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOOKSTACK_URL", "https://docs.example.com")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_ID", "id")
+    monkeypatch.setenv("BOOKSTACK_TOKEN_SECRET", "secret")
+
+
+def refused() -> str:
+    with pytest.raises(ConfigError) as info:
+        Settings.load()
+    return str(info.value)
+
+
+@pytest.mark.usefixtures("env")
+def test_grant_setting_is_unset_by_default() -> None:
+    settings = Settings.load()
+    assert (settings.grant, settings.access_entries) == (None, None)
+
+
+@pytest.mark.usefixtures("env")
+def test_grant_setting_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "book:12=r,page:42=")
+    settings = Settings.load()
+    assert settings.grant == (grant("book", 12, "r"), grant("page", 42, ""))
+    assert settings.access_entries == settings.grant
+
+
+@pytest.mark.usefixtures("env")
+def test_invalid_grant_stops_startup_without_its_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "book:4242=r,page:4243=rc")
+    message = refused()
+    assert message == (
+        "invalid configuration: BOOKSTACK_MCP_GRANT: entry 2: c is not allowed on a page, as "
+        "nothing is created inside one"
+    )
+    assert "4243" not in message
+
+
+@pytest.mark.usefixtures("env")
+def test_grant_and_scope_together_stop_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "book:1=r")
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=read")
+    assert refused() == (
+        "invalid configuration: set BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE, not both: "
+        "BOOKSTACK_MCP_SCOPE is a shorthand for shelf and book entries of BOOKSTACK_MCP_GRANT"
+    )
+
+
+BLANK_GRANT_REFUSED = (
+    "invalid configuration: BOOKSTACK_MCP_GRANT: must list at least one entry of the form "
+    "<shelf|book|chapter|page>:<id>=<rights>, rights from r, c, u, d (empty hides it); for no "
+    "limit (everything the API token's user can reach), unset the variable instead of leaving "
+    "it empty"
+)
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize("blank", ["", " ", "\t"])
+def test_blank_grant_stops_startup(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    # As `BOOKSTACK_MCP_GRANT=${VAR}` in a Compose file gives it with VAR unset.
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", blank)
+    assert refused() == BLANK_GRANT_REFUSED
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize("line", ["BOOKSTACK_MCP_GRANT=", "bookstack_mcp_grant= "])
+def test_blank_grant_in_the_env_file_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, line: str
+) -> None:
+    (tmp_path / "grant.env").write_text(f"{line}\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "grant.env")
+    assert refused() == BLANK_GRANT_REFUSED
+
+
+@pytest.mark.usefixtures("env")
+def test_blank_grant_and_scope_name_both(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "")
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "")
+    message = refused()
+    assert "BOOKSTACK_MCP_GRANT: must list" in message
+    assert "BOOKSTACK_MCP_SCOPE: must list" in message
+
+
+@pytest.mark.usefixtures("env")
+def test_grant_from_the_named_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "grant.env").write_text("BOOKSTACK_MCP_GRANT=chapter:7=ru\n", encoding="utf-8")
+    monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "grant.env")
+    assert Settings.load().grant == (grant("chapter", 7, "ru"),)
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize("line", ["BOOKSTACK_MCP_GRANT=", "BOOKSTACK_MCP_GRANT=book:1=r"])
+def test_grant_in_an_unnamed_env_file_stops_startup_unread(tmp_path: Path, line: str) -> None:
+    (tmp_path / ".env").write_text(f"{line}\n", encoding="utf-8")
+    assert refused().startswith(
+        f"invalid configuration: {tmp_path / '.env'} sets BOOKSTACK_MCP_GRANT, which the "
+        "environment leaves unset, but was not read"
+    )
+
+
+@pytest.mark.usefixtures("env")
+def test_access_entries_prefers_the_set_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_SCOPE", "book:1=write")
+    settings = Settings.load()
+    assert [str(e) for e in settings.access_entries or ()] == ["book:1=rcu"]
 
 
 BASE_URL = "https://docs.example.com"

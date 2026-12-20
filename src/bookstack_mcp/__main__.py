@@ -66,8 +66,9 @@ _NO_RETRY = RetryPolicy(max_attempts=1)
 """The startup probe retries on its own schedule, not the client's."""
 
 ALLOW_DELETE_IGNORED = (
-    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
-    "are allowed only where a scope entry is delete, such as book:12=delete"
+    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect with a grant (BOOKSTACK_MCP_GRANT or "
+    "BOOKSTACK_MCP_SCOPE); deletes are allowed only where an entry allows them, such as "
+    "book:12=rcud in BOOKSTACK_MCP_GRANT or book:12=delete in BOOKSTACK_MCP_SCOPE"
 )
 """The warning, at startup and in `check`, when both settings are given."""
 _RETRYABLE = (BookStackUnavailable, BookStackServerError, BookStackRateLimited)
@@ -308,7 +309,7 @@ def usable_system(settings: Settings, system: SystemInfo) -> tuple[SystemInfo, s
 async def startup_scope(
     settings: Settings, client: BookStackClient, *, deadline: float | None = None
 ) -> Scope:
-    """The configured scope, with its shelves read once if BookStack answers in time.
+    """The configured grant, with its shelves read once if BookStack answers in time.
 
     `deadline` is an event-loop time, by default `SYSTEM_DEADLINE_S` from now; `serve` passes
     the one the version probe had, so the two together wait at most `SYSTEM_DEADLINE_S`. A
@@ -323,7 +324,7 @@ async def startup_scope(
                 await scope.refresh()
         except TimeoutError:
             logger.warning(
-                "the shelves in BOOKSTACK_MCP_SCOPE could not be read within the "
+                f"the shelves in {settings.access_variable} could not be read within the "
                 f"{SYSTEM_DEADLINE_S:g} s startup limit; they cover no books until a later "
                 "check reads them"
             )
@@ -411,10 +412,10 @@ async def check(settings: Settings) -> int:
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
     if scope.active:
-        out(f"Scope: {', '.join(scope.describe())}")
+        out(f"Grant: {', '.join(scope.describe())}")
     for shelf_id, status in shelves.items():
         books = "could not be read" if status.books is None else f"{status.books} book(s)"
-        out(f"Scope shelf {shelf_id}: {books}")
+        out(f"Grant shelf {shelf_id}: {books}")
     out(f"Tools ({len(tools)}): {', '.join(tools) or 'none'}")
     if warning is not None:
         out(f"Warning: {warning}")
@@ -422,7 +423,7 @@ async def check(settings: Settings) -> int:
         out(f"Warning: {ALLOW_DELETE_IGNORED}.")
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
-        out(f"Check failed: shelf {status.shelf_id} in BOOKSTACK_MCP_SCOPE: {status.error}")
+        out(f"Check failed: shelf {status.shelf_id} in {settings.access_variable}: {status.error}")
     return 1 if failed else 0
 
 

@@ -52,6 +52,17 @@ async def test_read_page_carved_out_looks_missing(
     assert not other.is_error
 
 
+async def test_grant_setting_hides_a_carved_out_page(
+    make_server: MakeServer, grant_library: FakeBookStack
+) -> None:
+    async with Client(make_server(tools=[read_page], grant="book:12=r,page:42=")) as mcp:
+        hidden = await mcp.call_tool("read_page", {"page_id": 42}, raise_on_error=False)
+        other = await mcp.call_tool("read_page", {"page_id": 43}, raise_on_error=False)
+    assert hidden.is_error
+    assert "Page not found." in hidden.content[0].text  # type: ignore[union-attr]
+    assert not other.is_error
+
+
 async def test_edit_page_refused_on_a_read_only_page(
     make_server: MakeServer, grant_library: FakeBookStack, bookstack_client: BookStackClient
 ) -> None:

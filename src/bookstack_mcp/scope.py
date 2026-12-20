@@ -211,9 +211,9 @@ class Scope:
 
     @classmethod
     def from_settings(cls, settings: Settings, client: BookStackClient, **kwargs: Any) -> Scope:
-        """The scope `settings` configure (`scope`, `read_only` and `allow_delete`)."""
+        """The grant `settings` configure (`access_entries`, `read_only` and `allow_delete`)."""
         return cls(
-            settings.scope,
+            settings.access_entries,
             client,
             read_only=settings.read_only,
             allow_delete=settings.allow_delete,
@@ -224,7 +224,8 @@ class Scope:
 
     @property
     def active(self) -> bool:
-        """Whether `BOOKSTACK_MCP_SCOPE` is set. Without it nothing is limited."""
+        """Whether `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE` is set. Without either nothing
+        is limited."""
         return self._active
 
     @property

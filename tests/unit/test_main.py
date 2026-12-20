@@ -438,8 +438,8 @@ def test_check_reports_the_scope(
     use_handler(monkeypatch, scoped_handler())
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
-    assert "Scope: shelf:3=r, book:12=r" in err
-    assert "Scope shelf 3: 2 book(s)" in err
+    assert "Grant: shelf:3=r, book:12=r" in err
+    assert "Grant shelf 3: 2 book(s)" in err
     tools = next(line for line in err.splitlines() if line.startswith("Tools ("))
     assert "list_tags" not in tools
     assert "edit_page" not in tools
@@ -453,8 +453,19 @@ def test_check_fails_for_a_shelf_it_cannot_read(
     use_handler(monkeypatch, scoped_handler(shelf_status=404))
     assert run_main(["check"]) == 1
     err = capsys.readouterr().err
-    assert "Scope shelf 3: could not be read" in err
+    assert "Grant shelf 3: could not be read" in err
     assert "Check failed: shelf 3 in BOOKSTACK_MCP_SCOPE: HTTP 404: Shelf not found." in err
+
+
+def test_check_reports_the_grant_setting(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "shelf:3=r,book:12=rcu,page:42=")
+    use_handler(monkeypatch, scoped_handler(shelf_status=404))
+    assert run_main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert "Grant: shelf:3=r, book:12=rcu, page:42=" in err
+    assert "Check failed: shelf 3 in BOOKSTACK_MCP_GRANT: HTTP 404: Shelf not found." in err
 
 
 def test_check_without_scope_prints_no_scope(
@@ -462,7 +473,8 @@ def test_check_without_scope_prints_no_scope(
 ) -> None:
     use_handler(monkeypatch, scoped_handler())
     assert run_main(["check"]) == 0
-    assert "Scope" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "Scope" not in err and "Grant" not in err
 
 
 async def test_serve_logs_the_scope_as_ids_and_modes_only(
@@ -503,8 +515,9 @@ async def test_serve_logs_no_scope_when_unset(
 
 
 ALLOW_DELETE_IGNORED = (
-    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
-    "are allowed only where a scope entry is delete, such as book:12=delete"
+    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect with a grant (BOOKSTACK_MCP_GRANT or "
+    "BOOKSTACK_MCP_SCOPE); deletes are allowed only where an entry allows them, such as "
+    "book:12=rcud in BOOKSTACK_MCP_GRANT or book:12=delete in BOOKSTACK_MCP_SCOPE"
 )
 
 
