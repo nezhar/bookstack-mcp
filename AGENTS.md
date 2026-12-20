@@ -114,6 +114,10 @@ async def rename_page(
     BookStack reports its version only after startup.
   - `instance_wide=True` for a tool working on the whole instance in a way the grant cannot
     narrow to its items (such as `list_tags`); it is hidden while a grant is set.
+  - `hidden_by_shorthand=True` for a tool the `BOOKSTACK_MCP_SCOPE` shorthand must not
+    enable although its modes hold the right (`create_book`: `c` on a shelf); it is hidden
+    while the grant comes from that variable (`Scope.variable`), and the tool refuses such a
+    call itself too.
   - `output=Model` for a tool that returns a FastMCP `ToolResult` to add content blocks
     (such as a file as an embedded resource): `Model` is its structured content, and its
     schema is advertised as the tool's output schema.
@@ -124,7 +128,8 @@ async def rename_page(
   `BOOKSTACK_MCP_ALLOW_DELETE=true` without a grant), minus `instance_wide` tools while a
   grant is set and the `write` tools that are not `destructive` when no grant entry holds `c`
   or `u` (`Scope.grants_write`; `book:5=rd` lists `delete_item` alone), minus
-  tools the BookStack version cannot serve.
+  `hidden_by_shorthand` tools under `BOOKSTACK_MCP_SCOPE`, minus tools the BookStack version
+  cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
@@ -180,8 +185,10 @@ async def rename_page(
     so nothing is checked, when book and chapter stay the same. `to_via` applies to the
     destination: pass `to_via="chapter"` when a chapter named it, so that it looks missing
     outside the grant. Creating content needs `c` only. `c` on a shelf lets `create_book`
-    append its new book to that shelf; under a grant `create_book` needs a `shelf_id`
-    (`update_item` on a shelf still needs `u`).
+    append its new book to that shelf; under `BOOKSTACK_MCP_GRANT` `create_book` needs a
+    `shelf_id` (`update_item` on a shelf still needs `u`). Under `BOOKSTACK_MCP_SCOPE` it stays
+    hidden (`hidden_by_shorthand`) and refuses a call: that variable never allowed creating
+    books, and the `c` in its shelf modes is there for the shelf's books.
   - Lists: drop rows the grant hides and page what is left yourself. Take
     `await deps.scope.book_rights_map()` once per call, then keep a row when
     `deps.scope.row_readable(kind, row, books)` (a search hit:

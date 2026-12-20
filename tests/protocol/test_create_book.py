@@ -7,14 +7,17 @@ import json
 from typing import Any
 
 import httpx2
+import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import GrantEntry
 from bookstack_mcp.scope import Scope
+from bookstack_mcp.tools import Deps
 from bookstack_mcp.tools.create_book import create_book
 
-from .conftest import BASE_URL, FakeBookStack, MakeServer
+from .conftest import BASE_URL, FakeBookStack, MakeServer, make_settings, system_info
 
 STRUCTURE = "structure"
 
@@ -177,6 +180,37 @@ async def test_create_book_listed_under_a_grant(
     assert (
         await _names(make_server(tools=[create_book], toolsets=STRUCTURE, scope=only_read)) == set()
     )
+
+
+async def test_create_book_listed_under_a_grant_entry_with_c(make_server: MakeServer) -> None:
+    server = make_server(tools=[create_book], toolsets=STRUCTURE, grant="shelf:3=rc")
+    assert await _names(server) == {"create_book"}
+
+
+async def test_create_book_hidden_under_the_scope_shorthand(make_server: MakeServer) -> None:
+    # BOOKSTACK_MCP_SCOPE never allowed creating books; its write and delete modes hold c on
+    # a shelf only so that books on the shelf can have pages created.
+    for mode in ("write", "delete"):
+        server = make_server(tools=[create_book], toolsets=STRUCTURE, scope=f"shelf:3={mode}")
+        assert await _names(server) == set(), mode
+
+
+async def test_create_book_refuses_under_the_scope_shorthand(
+    fake_bookstack: FakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    # Defence in depth: the tool is hidden under the shorthand, and refuses if called anyway.
+    settings = make_settings(scope="shelf:3=write")
+    deps = Deps(
+        settings=settings,
+        client=bookstack_client,
+        system=system_info(),
+        scope=Scope.from_settings(settings, bookstack_client),
+    )
+    with pytest.raises(ToolError) as refused:
+        await create_book.fn(name="Handbook", shelf_id=3, deps=deps)
+    assert "BOOKSTACK_MCP_GRANT" in str(refused.value)
+    assert "Nothing was written" in str(refused.value)
+    assert fake_bookstack.requests == []
 
 
 async def test_create_book_needs_a_shelf_under_a_grant(

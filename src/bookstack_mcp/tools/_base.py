@@ -330,6 +330,7 @@ class ToolSpec:
     needs: frozenset[str]
     title: str | None
     instance_wide: bool = False
+    hidden_by_shorthand: bool = False
     output: type[BaseModel] | None = None
 
     @property
@@ -374,6 +375,7 @@ def tool(
     open_world: bool = False,
     needs: Iterable[str] = (),
     instance_wide: bool = False,
+    hidden_by_shorthand: bool = False,
     output: type[BaseModel] | None = None,
     name: str | None = None,
     title: str | None = None,
@@ -391,6 +393,10 @@ def tool(
     - `instance_wide`: the tool works on the whole instance in a way the grant cannot narrow
       to its items (such as listing every tag in use); it is hidden while a grant is set
       (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`).
+    - `hidden_by_shorthand`: the tool is hidden while the grant comes from
+      `BOOKSTACK_MCP_SCOPE`, whose modes allow more on it than that variable used to (such as
+      `create_book`, which `c` in a shelf's `write` mode would enable); it needs
+      `BOOKSTACK_MCP_GRANT`. The tool refuses such a call itself too.
     - `output`: for a tool that returns a FastMCP `ToolResult` (to add content blocks such as
       a file), the model of its structured content, advertised as the output schema.
     """
@@ -415,6 +421,7 @@ def tool(
             needs=needed,
             title=title,
             instance_wide=instance_wide,
+            hidden_by_shorthand=hidden_by_shorthand,
             output=output,
         )
 

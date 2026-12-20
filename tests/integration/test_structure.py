@@ -523,11 +523,7 @@ async def test_scope_refuses_writes_it_does_not_allow(
     async with _mcp(bookstack, scope=scoped.scope) as mcp:
         listed = {t.name for t in await mcp.list_tools()}
         create_book = await error(mcp, "create_book", name=name)
-        book_outside = await error(mcp, "create_book", name=name, shelf_id=scoped.outside_shelf)
         refused = {
-            "book on read shelf": await error(
-                mcp, "create_book", name=name, shelf_id=scoped.read_shelf
-            ),
             "chapter in read book": await error(
                 mcp, "create_chapter", book_id=scoped.read_book, name="x"
             ),
@@ -580,13 +576,14 @@ async def test_scope_refuses_writes_it_does_not_allow(
             ),
         }
 
-    # create_book is listed while an entry allows c or u, and needs a shelf with c.
-    assert {"create_book", "create_chapter", "update_item"} <= listed
-    assert create_book.startswith("Give shelf_id")
-    assert book_outside.startswith("BookStack error (HTTP 404): Shelf not found.")
+    # Under the BOOKSTACK_MCP_SCOPE shorthand create_book stays hidden: creating books on a
+    # shelf needs a BOOKSTACK_MCP_GRANT entry with c on it.
+    assert "create_book" not in listed
+    assert {"create_chapter", "update_item"} <= listed
+    assert "create_book" in create_book
     found = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
     assert found["data"] == []
-    creating = {"book on read shelf", "chapter in read book", "move to read"}
+    creating = {"chapter in read book", "move to read"}
     for what, message in refused.items():
         if what in creating:
             assert " does not allow create on this server" in message, what

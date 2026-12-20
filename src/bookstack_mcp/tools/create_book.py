@@ -44,7 +44,7 @@ def template_note(item: Mapping[str, Any], template_id: int | None, what: str) -
     ]
 
 
-@tool(Toolset.STRUCTURE, write=True)
+@tool(Toolset.STRUCTURE, write=True, hidden_by_shorthand=True)
 async def create_book(
     name: Annotated[
         str,
@@ -82,6 +82,13 @@ async def create_book(
     grant it is required, and the grant must allow creating on the shelf. If the book is
     created but cannot be put on the shelf, the result says so and the book stays.
     """
+    if deps.scope.active and deps.scope.variable == "BOOKSTACK_MCP_SCOPE":
+        # Hidden under the shorthand (`hidden_by_shorthand`); refuse should it be called.
+        raise ToolError(
+            "Books cannot be created while this server's grant comes from BOOKSTACK_MCP_SCOPE. "
+            "Nothing was written; ask the server's operator for a BOOKSTACK_MCP_GRANT entry with "
+            "c on a shelf (such as shelf:3=rc) to create books on it."
+        )
     if deps.scope.active and shelf_id is None:
         raise ToolError(
             "Give shelf_id: this server's grant lets books be created only on a shelf it "
