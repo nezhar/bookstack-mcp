@@ -95,18 +95,18 @@ async def _sign_in(ui: Ui, request: Request) -> Response:
     except PasswordProblem:
         canonical = None  # counts as unknown
     key = canonical or name
-    if ui.throttle.blocked(key, address):
+    # Counted before the first await, so attempts running at once cannot all pass the limit.
+    if not ui.throttle.reserve(key, address):
         outcome(request, "throttled")
         return await _login_form(ui, message=SIGN_IN_FAILED)
     user = await ui.store.user_by_name(canonical) if canonical else None
     usable = user is not None and not user.disabled
     ok = await verify_password(user.password_hash if user and usable else None, password)
     if not ok or user is None:
-        ui.throttle.failed(key, address)
         outcome(request, "failed", user.id if user else None)
         await ui.store.audit(None, "login_failed", f"user:{user.id}" if user else "")
         return await _login_form(ui, message=SIGN_IN_FAILED)
-    ui.throttle.succeeded(key)
+    ui.throttle.release(key, address)
     outcome(request, "ok", user.id)
     if needs_rehash(user.password_hash):
         await ui.store.set_password(
@@ -140,13 +140,13 @@ async def _change_password(ui: Ui, request: Request, signed: Signed) -> Response
     form = signed.form
     current, new, again = form.get("current", ""), form.get("new", ""), form.get("again", "")
     address = _address(request)
-    if ui.throttle.blocked(user.username, address):
+    if not ui.throttle.reserve(user.username, address):
         outcome(request, "throttled")
         return await _password_form(ui, signed, message="Too many failed attempts. Try later.")
     if not await verify_password(user.password_hash, current):
-        ui.throttle.failed(user.username, address)
         outcome(request, "failed")
         return await _password_form(ui, signed, message="The current password is wrong.")
+    ui.throttle.release(user.username, address)
     if new != again:
         return await _password_form(ui, signed, message="The new passwords do not match.")
     try:

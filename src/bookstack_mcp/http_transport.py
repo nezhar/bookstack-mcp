@@ -43,6 +43,7 @@ from fastmcp import FastMCP
 from fastmcp.server.auth import AccessToken, AuthProvider, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -51,6 +52,7 @@ from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.logs import printable
+from bookstack_mcp.ui.security import UiHeaders
 
 __all__ = [
     "DRAIN_TIMEOUT_S",
@@ -215,6 +217,7 @@ class HttpOptions(TypedDict):
     host_origin_protection: bool
     allowed_hosts: list[str]
     allowed_origins: list[str]
+    middleware: list[Middleware]
 
 
 def http_options(settings: Settings) -> HttpOptions:
@@ -222,7 +225,8 @@ def http_options(settings: Settings) -> HttpOptions:
 
     Allowed in `Host`: the public URL's host, `BOOKSTACK_MCP_ALLOWED_HOSTS`, and (FastMCP's
     own) `localhost`, `127.0.0.1`, `::1` and the address the request came in on. Allowed in
-    `Origin`: the public URL, and the request's own origin.
+    `Origin`: the public URL, and the request's own origin. With the accounts store, the web
+    UI's `UiHeaders` middleware.
     """
     _, public_url = _http_settings(settings)
     public_host = urlsplit(public_url).hostname or ""
@@ -231,6 +235,8 @@ def http_options(settings: Settings) -> HttpOptions:
         "host_origin_protection": True,
         "allowed_hosts": list(dict.fromkeys((public_host, *settings.allowed_hosts))),
         "allowed_origins": [public_url],
+        # The web UI's headers on every /admin response, also those no view makes.
+        "middleware": [Middleware(UiHeaders)] if settings.db_path is not None else [],
     }
 
 

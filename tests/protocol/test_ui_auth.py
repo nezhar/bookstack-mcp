@@ -3,13 +3,16 @@ change, on the real HTTP app."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sqlite3
 from typing import Any
 
 import httpx2
+import pytest
 
 from bookstack_mcp.http_transport import MCP_PATH
+from bookstack_mcp.ui import auth_views
 
 from .conftest import StoreClock
 from .http_helpers import (  # noqa: F401 - fixtures by name
@@ -22,13 +25,15 @@ from .http_helpers import (  # noqa: F401 - fixtures by name
     make_token,
     realm_key,
 )
-from .ui_helpers import PUBLIC_URL, UiClient, make_user, ui  # noqa: F401 - fixtures by name
+from .ui_helpers import ORIGIN, UiClient, make_user, ui  # noqa: F401 - fixtures by name
 
 PASSWORD = "a long password!"  # noqa: S105 - a test value
 STRICT_HEADERS = {
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    # Not `no-referrer`: under it Chromium and Firefox send `Origin: null` on same-origin form
+    # posts, which the Origin check refuses, so no one could sign in.
+    "referrer-policy": "same-origin",
 }
 
 
@@ -75,7 +80,7 @@ async def test_every_ui_response_has_the_strict_headers(ui: UiClient) -> None:
         await ui.login("bob", PASSWORD),
         await ui.http.get("/admin/grants"),
         await ui.http.post(
-            "/admin/logout", data={"csrf": "x" * 70_000}, headers={"Origin": PUBLIC_URL}
+            "/admin/logout", data={"csrf": "x" * 70_000}, headers={"Origin": ORIGIN}
         ),
     ]
     assert [r.status_code for r in responses] == [303, 303, 303, 404, 404, 403, 200, 303, 200, 400]
@@ -171,7 +176,7 @@ async def test_login_needs_the_login_cookie_and_an_origin(ui: UiClient) -> None:
     no_pair = await ui.http.post(
         "/admin/login",
         data={"username": "bob", "password": PASSWORD, "login": "x"},
-        headers={"Origin": PUBLIC_URL},
+        headers={"Origin": ORIGIN},
     )
     assert no_pair.status_code == 403
     await ui.http.get("/admin/login")
@@ -183,7 +188,7 @@ async def test_login_needs_the_login_cookie_and_an_origin(ui: UiClient) -> None:
     wrong_field = await ui.http.post(
         "/admin/login",
         data={"username": "bob", "password": PASSWORD, "login": login[:-1] + "A"},
-        headers={"Origin": PUBLIC_URL},
+        headers={"Origin": ORIGIN},
     )
     assert wrong_field.status_code == 403
 
@@ -203,10 +208,10 @@ async def test_a_foreign_origin_is_refused(ui: UiClient) -> None:
 async def test_posts_without_the_csrf_token_are_refused(ui: UiClient) -> None:
     await make_user(ui.store, "bob", PASSWORD)
     await ui.login("bob", PASSWORD)
-    response = await ui.http.post("/admin/logout", data={}, headers={"Origin": PUBLIC_URL})
+    response = await ui.http.post("/admin/logout", data={}, headers={"Origin": ORIGIN})
     assert response.status_code == 403
     wrong = await ui.http.post(
-        "/admin/logout", data={"csrf": "not the token"}, headers={"Origin": PUBLIC_URL}
+        "/admin/logout", data={"csrf": "not the token"}, headers={"Origin": ORIGIN}
     )
     assert wrong.status_code == 403
     assert (await ui.http.get("/admin/grants")).status_code == 200  # still signed in
@@ -358,3 +363,123 @@ async def test_the_navigation_shows_admin_links_to_admins_only(ui: UiClient) -> 
     ui.http.cookies.clear()
     await ui.login("alice", PASSWORD)
     assert "/admin/users" in (await ui.http.get("/admin/grants")).text
+
+
+async def test_the_referrer_policy_keeps_the_browsers_origin(ui: UiClient) -> None:
+    page = await ui.http.get("/admin/login")
+    assert page.headers["referrer-policy"] == "same-origin"
+    assert 'name="referrer"' not in page.text  # no meta tag overriding the header
+
+
+async def test_a_browsers_sign_in_post_is_accepted(ui: UiClient) -> None:
+    """The headers a browser sends for the sign-in form under `Referrer-Policy: same-origin`."""
+    await make_user(ui.store, "bob", PASSWORD)
+    page = await ui.http.get("/admin/login")
+    login = page.cookies["bsmcp_login"]
+    ui.http.cookies.clear()
+    response = await ui.http.post(
+        "/admin/login",
+        content=f"login={login}&username=bob&password=a+long+password%21".encode(),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": ORIGIN,
+            "Referer": f"{ORIGIN}/admin/login",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-User": "?1",
+            "Cookie": f"bsmcp_login={login}",
+        },
+    )
+    assert response.status_code == 303 and response.headers["location"] == "/admin/grants"
+
+
+async def test_origin_null_is_refused(ui: UiClient) -> None:
+    """What browsers send under `Referrer-Policy: no-referrer`: the UI refuses it."""
+    await make_user(ui.store, "bob", PASSWORD)
+    await ui.http.get("/admin/login")
+    response = await ui.http.post(
+        "/admin/login",
+        data={"username": "bob", "password": PASSWORD, "login": ui.http.cookies["bsmcp_login"]},
+        headers={"Origin": "null"},
+    )
+    assert response.status_code == 403
+
+
+class CountingVerify:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.real = auth_views.verify_password
+
+    async def __call__(self, hashed: str | None, password: str) -> bool:
+        self.calls += 1
+        await asyncio.sleep(0.01)  # every attempt is in flight before any finishes
+        return await self.real(hashed, password)
+
+
+async def test_concurrent_sign_ins_cannot_pass_the_throttle(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await make_user(ui.store, "bob", PASSWORD)
+    counting = CountingVerify()
+    monkeypatch.setattr(auth_views, "verify_password", counting)
+    await ui.http.get("/admin/login")
+    login = ui.http.cookies["bsmcp_login"]
+
+    async def attempt() -> httpx2.Response:
+        return await ui.http.post(
+            "/admin/login",
+            data={"username": "bob", "password": "not the password", "login": login},
+            headers={"Origin": ORIGIN},
+            cookies={"bsmcp_login": login},
+        )
+
+    responses = await asyncio.gather(*(attempt() for _ in range(12)))
+    assert all("Sign-in failed." in r.text for r in responses)
+    assert counting.calls == 5
+
+
+async def test_concurrent_password_guesses_cannot_pass_the_throttle(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await make_user(ui.store, "bob", PASSWORD)
+    await ui.login("bob", PASSWORD)
+    csrf = ui.csrf(await ui.http.get("/admin/password"))
+    counting = CountingVerify()
+    monkeypatch.setattr(auth_views, "verify_password", counting)
+
+    async def attempt() -> httpx2.Response:
+        return await ui.http.post(
+            "/admin/password",
+            data={"csrf": csrf, "current": "wrong password!", "new": "x" * 12, "again": "x" * 12},
+            headers={"Origin": ORIGIN},
+        )
+
+    responses = await asyncio.gather(*(attempt() for _ in range(12)))
+    assert all(r.status_code == 200 for r in responses)
+    assert counting.calls == 5
+
+
+async def test_a_successful_sign_in_gives_back_its_attempt(ui: UiClient) -> None:
+    await make_user(ui.store, "bob", PASSWORD)
+    for _ in range(25):  # more than the address limit, all successful
+        response = await ui.login("bob", PASSWORD)
+        assert response.status_code == 303
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/admin"),
+        ("DELETE", "/admin"),
+        ("POST", "/admin/"),
+        ("HEAD", "/admin/no-such-page"),
+        ("PROPFIND", "/admin/login"),
+        ("PUT", "/admin/static/ui.css"),
+        ("GET", "/admin/logout"),
+    ],
+)
+async def test_odd_methods_get_the_strict_headers(ui: UiClient, method: str, path: str) -> None:
+    response = await ui.http.request(method, path)
+    assert response.status_code in (404, 405)
+    assert_strict_headers(response)

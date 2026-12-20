@@ -19,7 +19,7 @@ from fastmcp import FastMCP
 from bookstack_mcp.accounts.store import Store
 from bookstack_mcp.accounts.throttle import LoginThrottle
 from bookstack_mcp.client import BookStackClient
-from bookstack_mcp.config import Settings
+from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.scope import Scope
 
 __all__ = ["UI_PREFIX", "Ui", "add_ui_routes", "make_templates"]
@@ -63,10 +63,16 @@ def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
     with the accounts store. The catch-all for unknown `/admin` paths comes last, so register
     new routes in here, before it."""
     from bookstack_mcp.ui import auth_views, grant_views
-    from bookstack_mcp.ui.security import not_found
+    from bookstack_mcp.ui.security import not_found, public_origin
 
     if ui.settings.transport != "http" or ui.settings.db_path is None:
         raise ValueError("the web UI needs the HTTP transport and BOOKSTACK_MCP_DB_PATH")
+    if public_origin(ui.settings) is None:
+        # `config` refuses such a URL already; without an origin every form post would be 403.
+        raise ConfigError(
+            "BOOKSTACK_MCP_PUBLIC_URL must be the server's base URL (scheme, host and port) "
+            "for the web UI"
+        )
     for path, methods, endpoint in [*auth_views.routes(ui), *grant_views.routes(ui)]:
         mcp.custom_route(path, methods=methods, include_in_schema=False)(endpoint)
     mcp.custom_route(f"{UI_PREFIX}/{{rest:path}}", methods=_ANY_METHOD, include_in_schema=False)(

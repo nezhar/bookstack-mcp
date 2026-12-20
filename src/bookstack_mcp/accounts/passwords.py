@@ -9,11 +9,14 @@ import functools
 import re
 import secrets
 import unicodedata
+import weakref
+from collections.abc import Callable
 
 import argon2
 import argon2.exceptions
 
 __all__ = [
+    "MAX_ARGON2_AT_ONCE",
     "MAX_PASSWORD",
     "MIN_PASSWORD",
     "PasswordProblem",
@@ -31,6 +34,24 @@ USERNAME = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
 MIN_PASSWORD, MAX_PASSWORD = 12, 256
 _ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 """Letters and digits without look-alikes (0 O o, 1 l I)."""
+
+
+MAX_ARGON2_AT_ONCE = 4
+"""Hashes and verifications running at once (64 MiB each); more wait their turn, so a flood of
+sign-ins cannot take all memory or every worker thread."""
+_SLOTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def _argon2[T](fn: Callable[..., T], *args: str) -> T:
+    """Run `fn` on a worker thread, at most `MAX_ARGON2_AT_ONCE` at a time per event loop."""
+    loop = asyncio.get_running_loop()
+    slots = _SLOTS.get(loop)
+    if slots is None:
+        slots = _SLOTS[loop] = asyncio.Semaphore(MAX_ARGON2_AT_ONCE)
+    async with slots:
+        return await asyncio.to_thread(fn, *args)
 
 
 @functools.cache
@@ -70,15 +91,15 @@ def check_password_policy(password: str, *, username: str) -> None:
 
 
 async def hash_password(password: str) -> str:
-    return await asyncio.to_thread(_HASHER.hash, normalize_password(password))
+    return await _argon2(_HASHER.hash, normalize_password(password))
 
 
 async def verify_password(hashed: str | None, password: str) -> bool:
     """Whether `password` matches `hashed`. `None` (no such user) is checked against a dummy
     hash, so the time taken does not tell which user names exist."""
-    target = await asyncio.to_thread(_dummy) if hashed is None else hashed
+    target = await _argon2(_dummy) if hashed is None else hashed
     try:
-        matched = await asyncio.to_thread(_HASHER.verify, target, normalize_password(password))
+        matched = await _argon2(_HASHER.verify, target, normalize_password(password))
     except (argon2.exceptions.VerificationError, argon2.exceptions.InvalidHashError):
         return False
     return matched and hashed is not None

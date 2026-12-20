@@ -15,7 +15,7 @@ from bookstack_mcp.config import parse_grant
 
 from .conftest import FakeBookStack, IssueGrant, StoreClock
 from .http_helpers import jwks_client, jwks_requests, realm_key  # noqa: F401 - fixtures by name
-from .ui_helpers import PUBLIC_URL, UiClient, make_user, ui  # noqa: F401 - fixtures by name
+from .ui_helpers import ORIGIN, UiClient, make_user, ui  # noqa: F401 - fixtures by name
 
 PASSWORD = "a long password!"  # noqa: S105 - a test value
 TOKEN = re.compile(r"bsmcp_gt_[A-Za-z0-9_-]{43}")
@@ -543,7 +543,7 @@ async def test_editing_needs_the_csrf_token(ui: UiClient, fake_bookstack: FakeBo
     response = await ui.http.post(
         f"/admin/grants/{grant_id}/add",
         data={"kind": "book", "id": "1"},
-        headers={"Origin": PUBLIC_URL},
+        headers={"Origin": ORIGIN},
     )
     assert response.status_code == 403
     assert await entries(ui, grant_id) == []

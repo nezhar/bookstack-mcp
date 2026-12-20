@@ -2,24 +2,45 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
 
-__all__ = ["LoginThrottle"]
+__all__ = ["LoginThrottle", "address_key"]
 
 _KEY_MAX = 256
 """Characters of a user name kept as its key: a longer name is no user's anyway."""
 
 
+def address_key(address: str) -> str:
+    """The key a client address counts under: an IPv4 address (also one mapped into IPv6) as
+    itself, an IPv6 address by its /64, which one host or network usually holds whole; anything
+    else as given, cut to `_KEY_MAX` characters."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address[:_KEY_MAX]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
 class _Failures:
-    """Failure times per key within the window; at most `max_keys` keys, the least recently
-    failed dropped first."""
+    """Failure times per key within the window; at most `max_keys` keys. Past that the least
+    recently failed key that is not over its limit goes first, so keys made up in bulk cannot
+    push out one that is blocked; only when every key is over its limit does the oldest go."""
 
     def __init__(self, limit: int, max_keys: int) -> None:
         self.limit = limit
         self.max_keys = max_keys
         self.times: OrderedDict[str, deque[float]] = OrderedDict()
+
+    @staticmethod
+    def _live(times: deque[float], since: float) -> int:
+        return sum(1 for at in times if at > since)
 
     def count(self, key: str, since: float) -> int:
         times = self.times.get(key)
@@ -32,17 +53,36 @@ class _Failures:
             return 0
         return len(times)
 
-    def add(self, key: str, now: float) -> None:
+    def add(self, key: str, now: float, since: float) -> None:
         times = self.times.pop(key, None) or deque(maxlen=self.limit)
         times.append(now)
         self.times[key] = times
         while len(self.times) > self.max_keys:
-            self.times.popitem(last=False)
+            victim = next(
+                (
+                    k
+                    for k, kept in self.times.items()
+                    if k != key and self._live(kept, since) < self.limit
+                ),
+                next(iter(self.times)),
+            )
+            del self.times[victim]
+
+    def take_back(self, key: str) -> None:
+        times = self.times.get(key)
+        if times:
+            times.pop()
+            if not times:
+                del self.times[key]
 
 
 class LoginThrottle:
     """In-memory sign-in limits: `per_name` failures per user name and `per_address` per client
-    address within `window_s`; at most `max_keys` keys of each, oldest dropped."""
+    address (IPv6 by /64) within `window_s`; at most `max_keys` keys of each.
+
+    Callers `reserve` an attempt before checking a password, which counts it as a failure at
+    once, so attempts running at the same time cannot all pass a check made before any of them
+    failed; a successful one is given back with `release`."""
 
     def __init__(
         self,
@@ -66,13 +106,28 @@ class LoginThrottle:
         since = self._clock() - self._window_s
         return (
             self._names.count(self._name(name), since) >= self._names.limit
-            or self._addresses.count(address, since) >= self._addresses.limit
+            or self._addresses.count(address_key(address), since) >= self._addresses.limit
         )
 
     def failed(self, name: str, address: str) -> None:
         now = self._clock()
-        self._names.add(self._name(name), now)
-        self._addresses.add(address, now)
+        since = now - self._window_s
+        self._names.add(self._name(name), now, since)
+        self._addresses.add(address_key(address), now, since)
+
+    def reserve(self, name: str, address: str) -> bool:
+        """Whether an attempt may be checked; if so it counts as a failure from now on (no
+        await between the check and the count)."""
+        if self.blocked(name, address):
+            return False
+        self.failed(name, address)
+        return True
+
+    def release(self, name: str, address: str) -> None:
+        """A reserved attempt succeeded: clear the name's failures and give the address back
+        the attempt."""
+        self.succeeded(name)
+        self._addresses.take_back(address_key(address))
 
     def succeeded(self, name: str) -> None:
         """Clear the name's failures; the address keeps its own."""

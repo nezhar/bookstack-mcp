@@ -7,6 +7,7 @@ import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
@@ -23,7 +24,19 @@ from bookstack_mcp.ui.app import Ui, add_ui_routes, make_templates
 from .conftest import system_info
 from .http_helpers import PUBLIC_URL, http_settings
 
-__all__ = ["PUBLIC_URL", "UiClient", "make_user", "ui"]
+__all__ = ["ORIGIN", "PUBLIC_URL", "UiClient", "browser_origin", "make_user", "ui"]
+
+
+def browser_origin(url: str) -> str:
+    """The `Origin` a browser sends for a page under `url`: scheme, host, and the port only
+    when it is not the scheme's default (RFC 6454 serialization)."""
+    parts = urlsplit(url)
+    default = {"https": 443, "http": 80}[parts.scheme]
+    port = "" if parts.port in (None, default) else f":{parts.port}"
+    return f"{parts.scheme}://{parts.hostname}{port}"
+
+
+ORIGIN = browser_origin(PUBLIC_URL)
 
 
 @dataclass
@@ -38,7 +51,7 @@ class UiClient:
         return await self.http.post(
             "/admin/login",
             data={"username": username, "password": password, "login": login or ""},
-            headers={"Origin": PUBLIC_URL},
+            headers={"Origin": ORIGIN},
         )
 
     def csrf(self, page: httpx2.Response) -> str:
@@ -49,7 +62,7 @@ class UiClient:
     async def post(self, path: str, data: dict[str, str], *, from_page: str) -> httpx2.Response:
         page = await self.http.get(from_page)
         return await self.http.post(
-            path, data={"csrf": self.csrf(page), **data}, headers={"Origin": PUBLIC_URL}
+            path, data={"csrf": self.csrf(page), **data}, headers={"Origin": ORIGIN}
         )
 
 

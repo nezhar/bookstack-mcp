@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlsplit
 
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -34,6 +35,7 @@ __all__ = [
     "PASSWORD_PATH",
     "SECURITY_HEADERS",
     "Signed",
+    "UiHeaders",
     "check_origin",
     "clear_cookie",
     "error_page",
@@ -42,6 +44,7 @@ __all__ = [
     "note_grant",
     "outcome",
     "parse_id",
+    "public_origin",
     "read_form",
     "redirect",
     "render",
@@ -66,7 +69,9 @@ SECURITY_HEADERS: Mapping[str, str] = {
     ),
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    # Not `no-referrer`: under it Chromium and Firefox send `Origin: null` on same-origin form
+    # posts, which `check_origin` must refuse. `same-origin` sends nothing to other sites.
+    "Referrer-Policy": "same-origin",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
 }
@@ -147,14 +152,17 @@ def _origin(url: str) -> str | None:
     return f"{scheme}://{host}:{port}"
 
 
+def public_origin(settings: Settings) -> str | None:
+    """The origin a browser sends for pages under the public URL; `None` if it has none."""
+    return None if settings.public_url is None else _origin(settings.public_url)
+
+
 def check_origin(request: Request, settings: Settings) -> bool:
     """Whether the request carries an `Origin` header naming the public URL's origin. Every UI
     POST needs one: FastMCP's guard lets a request without `Origin` through."""
     origin = request.headers.get("origin")
-    if not origin or settings.public_url is None:
-        return False
-    mine = _origin(settings.public_url)
-    return mine is not None and _origin(origin) == mine
+    mine = public_origin(settings)
+    return bool(origin) and mine is not None and _origin(origin or "") == mine
 
 
 async def read_form(request: Request) -> dict[str, str]:
@@ -328,3 +336,31 @@ def not_found(ui: Ui) -> Endpoint:
         return await run(ui, request, "not_found", work)
 
     return endpoint
+
+
+class UiHeaders:
+    """ASGI middleware: every response under `/admin` gets `SECURITY_HEADERS`, and
+    `Cache-Control: no-store` unless it set its own, including those no view makes (Starlette's
+    405 for a method a route does not take). It runs inside FastMCP's Host and Origin guard,
+    whose own 421 and 403 answers carry no page."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if path != _PREFIX and not path.startswith(f"{_PREFIX}/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS.items():
+                    if name not in headers:
+                        headers[name] = value
+                if "cache-control" not in headers:
+                    headers["Cache-Control"] = NO_STORE
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)

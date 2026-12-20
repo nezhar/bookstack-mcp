@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
+
 import pytest
 
 from bookstack_mcp.accounts.passwords import (
@@ -70,3 +74,42 @@ def test_dummy_hash_is_computed_lazily() -> None:
     passwords._dummy.cache_clear()
     assert passwords._dummy.cache_info().currsize == 0
     assert passwords._dummy().startswith("$argon2id$")
+
+
+class SlowHasher:
+    """Stands in for argon2: counts how many hashes or verifications run at once."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running = 0
+        self.most = 0
+
+    def _work(self) -> None:
+        with self.lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+        time.sleep(0.02)
+        with self.lock:
+            self.running -= 1
+
+    def verify(self, hashed: str, password: str) -> bool:
+        self._work()
+        return False
+
+    def hash(self, password: str) -> str:
+        self._work()
+        return "$argon2id$fake"
+
+
+async def test_argon2_work_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bookstack_mcp.accounts import passwords
+
+    slow = SlowHasher()
+    monkeypatch.setattr(passwords, "_HASHER", slow)
+    monkeypatch.setattr(passwords, "_dummy", lambda: "$argon2id$dummy")
+    await asyncio.gather(
+        *(verify_password("$argon2id$x", "guess") for _ in range(12)),
+        *(verify_password(None, "guess") for _ in range(6)),
+        *(hash_password("a long password!") for _ in range(6)),
+    )
+    assert slow.most == passwords.MAX_ARGON2_AT_ONCE == 4

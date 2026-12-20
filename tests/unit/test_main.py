@@ -878,6 +878,38 @@ def test_http_transport_refuses_to_start_without_issuer_and_public_url(
     assert served == []
 
 
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "https://mcp.example.com/mcp",
+        "https://mcp.example.com?tenant=1",
+        "https://mcp.example.com#top",
+        "https://admin@mcp.example.com",
+    ],
+)
+def test_the_web_ui_refuses_a_public_url_that_is_no_plain_origin(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    public_url: str,
+) -> None:
+    """Browsers send the origin alone; a public URL with more would refuse every UI form."""
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", public_url)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    served: list[str] = []
+    monkeypatch.setattr(cli, "serve", lambda _settings: served.append("serve"))
+
+    assert run_main([]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BOOKSTACK_MCP_PUBLIC_URL" in captured.err
+    assert served == []
+
+
 async def test_serve_over_http_with_oauth_and_health(
     env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
