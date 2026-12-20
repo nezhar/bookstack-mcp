@@ -24,9 +24,9 @@ PREVIEW_MAX_CHARS = 300
 SCOPED_PAGE_SIZE = 100
 """BookStack's largest search page, used to read results for filtering by the scope."""
 SCOPED_MAX_REQUESTS = 5
-"""Most search requests one call sends to fill a page while the scope drops results."""
+"""Most search requests one call sends to fill a page while the grant drops results."""
 SCOPED_MAX_HITS = SCOPED_PAGE_SIZE * SCOPED_MAX_REQUESTS
-"""How many of BookStack's results one call checks against the scope, at most."""
+"""How many of BookStack's results one call checks against the grant, at most."""
 
 _TAG = re.compile(r"<[^>]*>")
 _SPACE = re.compile(r"\s+")
@@ -243,13 +243,13 @@ async def _scoped_search(
     """Search `path` (everything, or one book or chapter) with a grant set: results outside it
     are left out.
 
-    `page` and `count` page the results inside the scope. They are found by reading
+    `page` and `count` page the results inside the grant. They are found by reading
     BookStack's results from the start, 100 at a time, until the requested page is full and
     one more result shows there is more, or BookStack has no more, or after
-    `SCOPED_MAX_REQUESTS` requests. `total` counts the results inside the scope found so
+    `SCOPED_MAX_REQUESTS` requests. `total` counts the results inside the grant found so
     far: exact when BookStack had no more results, a lower bound otherwise. When the
     requests ran out first, a note says so. It never gives BookStack's total, which counts
-    results outside the scope: comparing it across queries would tell what those contain.
+    results outside the grant: comparing it across queries would tell what those contain.
     """
     books = await deps.scope.book_rights_map()
     wanted = page * count

@@ -79,7 +79,7 @@ async def list_comments(
             text = anchor_text(page, scoped=scoped)
         resolved = resolve(text, ref)
         if scoped and resolved.status == "outdated":
-            # The anchor may point at a page included from outside the scope. Telling changed
+            # The anchor may point at a page included from outside the grant. Telling changed
             # from gone would confirm that its element's id is on the page now, and how close
             # a guessed text is would show as outdated or resolved.
             return Resolved("missing")

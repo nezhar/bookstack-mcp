@@ -269,7 +269,7 @@ def _visible_contents(
 
 
 async def browse_book(deps: Deps, book_id: int) -> BrowseResult:
-    """The book level of `browse`: the book's tags, chapters and pages, after the scope check."""
+    """The book level of `browse`: the book's tags, chapters and pages, after the grant check."""
     await deps.scope.require(book_id)
     book = await deps.client.get_json(BOOKS_READ.path(book_id))
     slug = str(book.get("slug", ""))

@@ -1,7 +1,7 @@
 """The attachment tools: `list_attachments`, `read_attachment` and `add_attachment`.
 
 An attachment belongs to a page (`uploaded_to`) and is either a link (`external`) or an
-uploaded file. The scope of an attachment is the scope of its page's book.
+uploaded file. The grant decides for an attachment as for its page.
 """
 
 from __future__ import annotations
@@ -185,7 +185,7 @@ async def read_attachment(
     row: Mapping[str, Any] | None = None
     if deps.scope.active:
         # Check the page's book before the content is read, so an attachment outside the
-        # scope gets the answer of a missing one whatever reading it would have done.
+        # grant gets the answer of a missing one whatever reading it would have done.
         row = await _list_row(deps, attachment_id)
         await _require_page(deps, row)
     try:
@@ -269,7 +269,7 @@ async def _list_row(deps: Deps, attachment_id: int) -> Mapping[str, Any]:
 
 
 async def _require_page(deps: Deps, attachment: Mapping[str, Any]) -> None:
-    """Pass when the scope may read the attachment's page; else it looks missing."""
+    """Pass when the grant may read the attachment's page; else it looks missing."""
     page_id = _field(attachment, "uploaded_to")
     if page_id is None:
         raise not_found("attachment")

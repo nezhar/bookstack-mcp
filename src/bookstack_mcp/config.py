@@ -11,7 +11,7 @@ never `.env` in the working directory on its own: an MCP client may start the se
 project whose `.env` would otherwise turn off TLS checks, allow deletes or widen the scope.
 Without the variable, a `.env` there that sets a setting the environment leaves unset stops
 startup instead (only its names are looked at): the server read such a file on its own before,
-and dropping a scope or read-only mode kept in it without a word would widen what the server
+and dropping a grant or read-only mode kept in it without a word would widen what the server
 may do. `BOOKSTACK_MCP_ENV_FILE` naming the null device (`os.devnull`) reads no file and skips
 that check.
 """

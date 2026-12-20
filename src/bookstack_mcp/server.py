@@ -1,4 +1,4 @@
-"""The FastMCP app: tool registration, toolsets, read-only mode, scope and version gating.
+"""The FastMCP app: tool registration, toolsets, read-only mode, grant and version gating.
 
 `build_server` registers every `ToolSpec` (from `bookstack_mcp.tools`, or the ones passed in)
 through `register_tool`, and the resources and prompts (`bookstack_mcp.resources`,

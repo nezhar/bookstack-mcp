@@ -60,7 +60,7 @@ ResourceFn = Callable[..., Awaitable[str]]
 def resource_call(name: str, fn: ResourceFn) -> ResourceFn:
     """Wrap a resource function like `tools.tool_call` wraps a tool.
 
-    BookStack, editing, chunk and scope errors become a `ResourceError` with the message a
+    BookStack, editing, chunk and grant errors become a `ResourceError` with the message a
     tool gets for them. One log line per read: `resource`, `request_id`, `duration_ms`,
     `outcome` and, over HTTP, the token's `sub` and `azp`. The URI's values are never logged.
     """
@@ -184,7 +184,7 @@ class InstanceInfo(BaseModel):
 async def instance(deps: Deps = CurrentDeps()) -> str:
     """Facts about the BookStack instance and this server's configuration, as JSON: BookStack's
     version, app_name and base_url, the enabled toolsets, the read_only and allow_delete flags,
-    the scope's entries (ids and modes, or null) and this server's version."""
+    the grant's entries (ids and rights, or null) and this server's version."""
     settings = deps.settings
     info = InstanceInfo(
         version=deps.system.version,

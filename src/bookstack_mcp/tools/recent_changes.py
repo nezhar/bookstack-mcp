@@ -135,7 +135,7 @@ async def recent_changes(
 async def _scoped_pages(
     deps: Deps, filters: dict[str, ParamValue], count: int, offset: int
 ) -> tuple[ListPage, list[str]]:
-    """The pages matching `filters` in books inside the scope, newest first, paged here,
+    """The pages matching `filters` in books inside the grant, newest first, paged here,
     and a note when there were too many changes to check them all."""
     books = await deps.scope.book_rights_map()
     if not deps.scope.has_item_entries and not any("r" in r for r in books.values()):

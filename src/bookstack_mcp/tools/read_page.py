@@ -308,7 +308,7 @@ class MarkdownView:
 async def markdown_view(deps: Deps, page_id: int, name: str, source: PageSource) -> MarkdownView:
     """The page's own markdown, or BookStack's markdown export of its stored HTML.
 
-    Neither resolves page includes: they stay as written, so no page outside the scope can
+    Neither resolves page includes: they stay as written, so no page outside the grant can
     be pulled in. An HTML page gives its stored HTML instead without the "Export content"
     permission, or when the export is larger than `MAX_EXPORT_BYTES`.
     """

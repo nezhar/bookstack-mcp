@@ -16,21 +16,21 @@ and all shelves before a page or chapter moves (`require_move_item`). A book's r
 
 1. A book entry decides for its book, whatever shelves the book is on.
 2. Otherwise the book gets the union of the rights of the shelf entries it is on.
-3. Otherwise the book is outside the scope.
+3. Otherwise the book is outside the grant.
 
 `BOOKSTACK_MCP_READ_ONLY=true` turns every entry into `r`. A chapter or page entry (rights as on
 a book) decides for that item and, for a chapter, the pages in it; the most specific entry
 decides: a page's own entry, else its chapter's, else its book's rights as above. A page or
-chapter without an entry belongs to the scope of its book. A shelf is in the scope only when it
+chapter without an entry gets the rights of its book. A shelf is in the grant only when it
 is listed itself; deleting the shelf needs its own entry to have `d`.
 
-Without a scope, deletes are allowed only with `BOOKSTACK_MCP_ALLOW_DELETE=true` and never in
+Without a grant, deletes are allowed only with `BOOKSTACK_MCP_ALLOW_DELETE=true` and never in
 read-only mode; with one, `BOOKSTACK_MCP_ALLOW_DELETE` changes nothing.
 
 A shelf that cannot be read covers no books (fail closed) until a later read succeeds; after a
 failure the shelves are read again on the first check after `SHELF_RETRY_S`.
 
-Tools reach the scope as `Deps.scope`; see "Writing a tool" in AGENTS.md. Without a scope
+Tools reach the grant as `Deps.scope`; see "Writing a tool" in AGENTS.md. Without a grant
 (`active` is false) every check passes without a request.
 """
 
@@ -109,7 +109,7 @@ raise `NotFoundException` (`lang/en/errors.php` plus the period
 
 
 class ScopeError(Exception):
-    """A create, update or delete the scope does not allow. The message says why, and that
+    """A create, update or delete the grant does not allow. The message says why, and that
     nothing was written or deleted."""
 
 
@@ -132,8 +132,8 @@ class ScanResult:
     """The rows `Scope.scan_list` kept, and whether it read the list to its end.
 
     When it did not, tell the caller with a note: only the first `read` rows were checked,
-    and rows in the scope after those are missing. Never give BookStack's total for the
-    list: it counts rows outside the scope, and comparing it across requests would count
+    and rows in the grant after those are missing. Never give BookStack's total for the
+    list: it counts rows outside the grant, and comparing it across requests would count
     those.
     """
 
@@ -266,12 +266,12 @@ class Scope:
 
     @property
     def grants_write(self) -> bool:
-        """Whether any entry allows creating or updating (always true without a scope)."""
+        """Whether any entry allows creating or updating (always true without a grant)."""
         return not self._active or any(e.rights & {"c", "u"} for e in self._entries)
 
     @property
     def grants_delete(self) -> bool:
-        """Whether any entry allows deleting; without a scope, whether
+        """Whether any entry allows deleting; without a grant, whether
         `BOOKSTACK_MCP_ALLOW_DELETE=true` allows it outside read-only mode."""
         if not self._active:
             return "d" in self._unscoped
@@ -279,7 +279,7 @@ class Scope:
 
     @property
     def shelf_ids(self) -> frozenset[int]:
-        """The shelves listed in the scope."""
+        """The shelves listed in the grant."""
         return frozenset(self._shelves)
 
     def describe(self) -> list[str]:
@@ -321,7 +321,7 @@ class Scope:
 
         `shelf` is the shelf as `GET /api/shelves/{id}` returned it after the change, or `None`
         when it could not be read: then the shelf covers no books until the shelves are read
-        again, `SHELF_RETRY_S` later. A shelf that is not a scope entry is ignored.
+        again, `SHELF_RETRY_S` later. A shelf that is not a grant entry is ignored.
         """
         if shelf_id not in self._shelves:
             return
@@ -339,7 +339,7 @@ class Scope:
         """Forget the books of shelf entry `shelf_id` after this server deleted the shelf: it
         covers no books from now on. Should someone restore the shelf from the recycle bin,
         the next regular read of the shelves (`SHELF_REFRESH_S`) finds its books again. A shelf
-        that is not a scope entry is ignored."""
+        that is not a grant entry is ignored."""
         if shelf_id not in self._shelves:
             return
         async with self._lock:

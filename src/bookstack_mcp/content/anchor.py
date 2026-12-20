@@ -148,7 +148,7 @@ _GROUPS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # Their first newline is dropped by the HTML parser.
 _SKIP_FIRST_NEWLINE = frozenset({"pre", "listing", "textarea"})
 
-# What a page's stored source must keep to, under a scope, for the page view to show it as
+# What a page's stored source must keep to, under a grant, for the page view to show it as
 # stored. BookStack renders a page by parsing it with libxml2, resolving its includes, running
 # its content filters (APP_CONTENT_FILTERING) and HTMLPurifier, and the browser parses the
 # result again. Content made of the elements below, nested as HTML allows, with no attribute
@@ -630,9 +630,9 @@ class PageText:
 def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
     """The text to anchor quotes in, and resolve anchors against, for a page from the API.
 
-    Without a scope: the rendered `html`, as the page view shows it.
+    Without a grant: the rendered `html`, as the page view shows it.
 
-    With a scope, the rendered `html` may hold pages outside the scope, which BookStack pulls
+    With a grant, the rendered `html` may hold pages outside the grant, which BookStack pulls
     in through page includes (`{{@id}}`) as the API user. A page whose stored source
     (`raw_html`, and `markdown` for a markdown page) cannot hold an include renders nothing but
     its own content, so its rendered `html` is used. Otherwise only the stored source is used,

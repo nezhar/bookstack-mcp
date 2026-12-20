@@ -134,11 +134,11 @@ async def delete_item(
     if kind == "page":
         lock = deps.page_locks(item_id)
     elif kind == "shelf":
-        # update_item refreshes the scope's shelf cache under this lock; deleting the shelf
+        # update_item refreshes `Scope`'s shelf cache under this lock; deleting the shelf
         # meanwhile must not leave the books it read cached.
         lock = deps.shelf_locks(item_id)
     async with lock:
-        # Before a real delete the scope reads again the shelf lists a delete grant comes from:
+        # Before a real delete `Scope` reads again the shelf lists a delete grant comes from:
         # cached ones can be minutes old.
         outcome = await _PREVIEW[kind](deps, item_id, delete)
         if not delete:
@@ -239,7 +239,7 @@ async def _book(deps: Deps, book_id: int, fresh: bool) -> DeleteOutcome:
 
 async def _shelf(deps: Deps, shelf_id: int, fresh: bool) -> DeleteOutcome:
     # A shelf entry decides by itself, without any shelf's book list: `fresh` changes nothing.
-    deps.scope.require_shelf(shelf_id)  # outside the scope, the shelf looks missing
+    deps.scope.require_shelf(shelf_id)  # outside the grant, the shelf looks missing
     deps.scope.require_shelf(shelf_id, need="d")
     shelf = await deps.client.get_json(SHELVES_READ.path(shelf_id))
     rows = _rows(shelf.get("books") if isinstance(shelf, Mapping) else None)

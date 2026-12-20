@@ -1,7 +1,7 @@
 """MCP prompts for common jobs: draft a page, review a page, summarize a book, find stale pages.
 
 A prompt renders as one user message: numbered steps naming the tools to use. It names only
-tools the server lists in its current configuration (toolsets, read-only mode, scope, BookStack
+tools the server lists in its current configuration (toolsets, read-only mode, grant, BookStack
 version). Where a step needs a hidden tool, the prompt says what to do instead, such as
 writing the draft into the answer when `create_page` is hidden.
 

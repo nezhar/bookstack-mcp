@@ -388,10 +388,9 @@ def tool(
       (read-only tools always are).
     - `open_world`: the tool reaches beyond BookStack, such as fetching a URL.
     - `needs`: `Features` field names the tool requires; on an older BookStack it is hidden.
-    - `instance_wide`: the tool works on the whole instance in a way the scope cannot narrow
-      to its books (such as listing every tag in use, or creating a book outside any scope
-      entry); it is hidden while a grant is set (`BOOKSTACK_MCP_GRANT`, or its shorthand
-      `BOOKSTACK_MCP_SCOPE`).
+    - `instance_wide`: the tool works on the whole instance in a way the grant cannot narrow
+      to its items (such as listing every tag in use); it is hidden while a grant is set
+      (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`).
     - `output`: for a tool that returns a FastMCP `ToolResult` (to add content blocks such as
       a file), the model of its structured content, advertised as the output schema.
     """

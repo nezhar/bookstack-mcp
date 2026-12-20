@@ -160,7 +160,7 @@ async def write_page(
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
-    1. `GET /pages/{id}`; refuse a page outside the scope or in a read-only book of it
+    1. `GET /pages/{id}`; refuse a page outside the grant or without `u` on it
        (`Deps.scope`), and a stale page when `expected_updated_at` is given.
     2. `select_source`, `compute`, then the shrink guard unless `allow_shrink`.
     3. With `dry_run`, return the sizes and the diff without writing.
@@ -177,7 +177,7 @@ async def write_page(
     conditional update); when the revision count shows one, the result says so.
 
     `move_to` is where `extra_body` moves the page, when it does (`update_page` under a
-    scope): the move must not widen what the scope allows on the page (`Move.check`).
+    grant): the move must not widen what the grant allows on the page (`Move.check`).
 
     `changelog_given=False` when `changelog` is the caller's default rather than a note the
     model gave: then no note says it was not sent to a BookStack before 26.09.

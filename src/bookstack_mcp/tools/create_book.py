@@ -142,7 +142,7 @@ def _not_placed(deps: Deps, book_id: int, shelf_id: int, why: str) -> str:
 
 
 async def _put_on_shelf(deps: Deps, shelf_id: int, book_id: int) -> str | None:
-    """Append `book_id` to the shelf's books and refresh the scope's view of the shelf.
+    """Append `book_id` to the shelf's books and refresh `Scope`'s cached books of the shelf.
     Returns a note when the book is not on the shelf afterwards, else `None`."""
     async with deps.shelf_locks(shelf_id):
         current = await deps.client.get_json(SHELVES_READ.path(shelf_id))
