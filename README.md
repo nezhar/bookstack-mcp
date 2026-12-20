@@ -173,6 +173,7 @@ Ids are in the BookStack API's answers (`GET /api/shelves`, `GET /api/books`, `G
 What a client of the server sees:
 
 - Nothing outside the grant: `search`, `browse` and `recent_changes` leave it out, and reading an item outside it by id fails exactly like reading a missing item.
+- A page or chapter granted by its own entry does not reveal a book or chapter around it that the grant hides: `search` leaves that parent out of the result, name and all, and gives a page its permanent link (`/link/<id>`) in place of a URL holding the book's slug; a chapter's link, which holds its book's slug, is left out (`browse`, `delete_item`, `export`, `update_item`), and `delete_item` leaves out the hidden book.
 - Editing a page needs `u` on it; creating one needs `c` on the book, or on the chapter when one is given; changing a book or chapter needs `u` on it, creating a chapter `c` on its book. A write lacking its right fails before anything is written, with an error naming the missing right and an entry that would give it.
 - Moving a page or chapter (also a page into another chapter of the same book) needs `u` on the item and `c` at the destination: the chapter, else the book.
 - Changing a shelf needs `u` on that shelf's own entry, and every book that leaves the shelf needs `u`. A book on a shelf entry gets that entry's rights, so every book that joins the shelf needs `u` and, unless a book entry decides for it, the shelf entry's rights already: a `rcu` book cannot join a `rcud` shelf. The server reads the shelf again right after the change.

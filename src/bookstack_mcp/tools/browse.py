@@ -20,6 +20,7 @@ from bookstack_mcp.client.endpoints import (
 )
 from bookstack_mcp.config import Rights, Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools._parents import chapter_url
 
 __all__ = [
     "BrowseItem",
@@ -299,7 +300,6 @@ async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
     chapter = await deps.client.get_json(CHAPTERS_READ.path(chapter_id))
     await deps.scope.require_item("chapter", chapter if isinstance(chapter, Mapping) else {})
     links = deps.links
-    book_slug = str(chapter.get("book_slug", ""))
     book_id = chapter.get("book_id")
     page_rows = _dicts(chapter.get("pages"))
     if deps.scope.active and deps.scope.has_item_entries:
@@ -316,7 +316,7 @@ async def _chapter(deps: Deps, chapter_id: int) -> BrowseResult:
         level="chapter",
         id=int(chapter["id"]),
         name=str(chapter.get("name", "")),
-        url=Links.prefer(chapter, links.chapter(book_slug, str(chapter.get("slug", "")))),
+        url=await chapter_url(deps, chapter),
         book_id=int(book_id) if book_id is not None else None,
         pages=pages,
         next="Call read_page with page_id for a page's content, or browse with book_id for "

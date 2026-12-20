@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx2
 import pytest
 from fastmcp import Client
@@ -392,3 +394,97 @@ async def test_container_delete_refused_when_it_holds_an_item_the_grant_hides(
                 assert "Secret" not in text
                 assert str(hidden) not in text
     assert writes(fake_bookstack) == []
+
+
+HIDDEN_BOOK = {"id": 12, "name": "Hidden book", "slug": "hidden-book"}
+HIDDEN_CHAPTER = {"id": 7, "name": "Hidden chapter", "slug": "hidden-chapter"}
+
+
+async def test_search_keeps_names_of_parents_the_grant_hides_out(
+    make_server: MakeServer, grant_library: FakeBookStack
+) -> None:
+    grant_library.add(
+        "GET",
+        "/api/search",
+        {
+            "data": [
+                hit(
+                    43,
+                    12,
+                    chapter_id=7,
+                    book=HIDDEN_BOOK,
+                    chapter=HIDDEN_CHAPTER,
+                    url="https://docs.example.com/books/hidden-book/page/hit-43",
+                ),
+                hit(
+                    8,
+                    12,
+                    kind="chapter",
+                    book=HIDDEN_BOOK,
+                    url="https://docs.example.com/books/hidden-book/chapter/hit-8",
+                ),
+            ],
+            "total": 2,
+        },
+    )
+    server = make_server(tools=[search], grant="page:43=r,chapter:8=r")
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("search", {"query": "x"})
+    out = result.structured_content
+    assert out is not None
+    page_hit, chapter_hit = out["results"]
+    assert (page_hit["id"], page_hit["book"], page_hit["chapter"]) == (43, None, None)
+    assert page_hit["url"] == "https://docs.example.com/link/43"
+    assert (chapter_hit["id"], chapter_hit["book"], chapter_hit["url"]) == (8, None, "")
+    assert "hidden" not in json.dumps(out).lower()
+
+    # A readable chapter inside a hidden book keeps its name.
+    server = make_server(tools=[search], grant="chapter:7=r")
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("search", {"query": "x"})
+    out = result.structured_content
+    assert out is not None
+    [page_hit] = out["results"]
+    assert page_hit["chapter"] == {"id": 7, "name": "Hidden chapter"}
+    assert page_hit["book"] is None
+
+
+async def test_browse_chapter_in_a_hidden_book_leaves_its_slug_out(
+    make_server: MakeServer, grant_library: FakeBookStack
+) -> None:
+    grant_library.add(
+        "GET",
+        "/api/chapters/7",
+        {**HIDDEN_CHAPTER, "book_id": 12, "book_slug": "hidden-book", "pages": []},
+    )
+    async with Client(make_server(tools=[browse], grant="chapter:7=r")) as mcp:
+        result = await mcp.call_tool("browse", {"chapter_id": 7})
+    out = result.structured_content
+    assert out is not None
+    assert out["url"] is None
+    assert "hidden-book" not in json.dumps(out)
+
+
+async def test_delete_item_leaves_the_name_of_a_hidden_book_out(
+    make_server: MakeServer, grant_library: FakeBookStack
+) -> None:
+    grant_library.add(
+        "GET",
+        "/api/books",
+        {"data": [{"id": 12, "name": "Hidden book"}], "total": 1},
+    )
+    grant_library.add(
+        "GET",
+        "/api/chapters/7",
+        {**HIDDEN_CHAPTER, "book_id": 12, "book_slug": "hidden-book", "pages": []},
+    )
+    server = make_server(tools=[delete_item], toolsets=STRUCTURE, grant="page:42=rd,chapter:7=rd")
+    async with Client(server) as mcp:
+        page_out = await mcp.call_tool("delete_item", {"kind": "page", "id": 42})
+        chapter_out = await mcp.call_tool("delete_item", {"kind": "chapter", "id": 7})
+    for result in (page_out, chapter_out):
+        out = result.structured_content
+        assert out is not None
+        assert out["book"] is None
+        assert "hidden-book" not in json.dumps(out).lower()
+        assert "Hidden book" not in json.dumps(out)

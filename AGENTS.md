@@ -197,6 +197,10 @@ async def rename_page(
     false: a chapter or page entry can hide part of a book, or grant a page in a book the
     grant does not read. Where a missing id gives an empty list in BookStack, an id outside
     the grant does too.
+  - A page or chapter granted by its own entry may sit in a book or chapter the grant hides:
+    never return that parent's name or slug. A search hit's `book` and `chapter` are dropped
+    then, a page's URL becomes its permanent link; a chapter's link comes from
+    `tools._parents.chapter_url`, `None` when its book is hidden.
   - Never return rendered content while a grant is set: the `html` field of a page or a
     revision and the HTML, PDF and plain-text exports have page includes (`{{@id}}`,
     `{{@id#section}}`) resolved by BookStack as the API user, pages outside the grant included

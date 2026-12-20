@@ -20,6 +20,7 @@ from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._base import quote_error
+from bookstack_mcp.tools._parents import chapter_url
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
 from bookstack_mcp.tools.create_page import (
     NAME_LIMIT,
@@ -180,7 +181,7 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
                 "browse or search."
             )
     stored = await deps.client.put_json(CHAPTERS_UPDATE.path(chapter_id), body)
-    url = deps.links.chapter(str(stored.get("book_slug", "")), str(stored.get("slug", "")))
+    url = await chapter_url(deps, stored) or ""
     return _result("chapter", chapter_id, url, body, stored, [])
 
 

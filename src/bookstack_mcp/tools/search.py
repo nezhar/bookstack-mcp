@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Mapping
 from typing import Annotated, Any
 
 from fastmcp.exceptions import ToolError
@@ -16,7 +17,7 @@ from bookstack_mcp.client.endpoints import (
     SEARCH_BOOK,
     SEARCH_CHAPTER,
 )
-from bookstack_mcp.config import Toolset
+from bookstack_mcp.config import Rights, Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 
 PREVIEW_MAX_CHARS = 300
@@ -87,9 +88,26 @@ def _parent(value: Any) -> SearchParent | None:
     return None
 
 
-def _result(item: dict[str, Any], deps: Deps) -> SearchResult:
+def _result(
+    item: dict[str, Any], deps: Deps, books: Mapping[int, Rights] | None = None
+) -> SearchResult:
+    """One hit as a result. With `books` (`book_rights_map()`, under a grant), a book or
+    chapter the hit lives in but the grant hides is left out, name and all, and so is a URL
+    holding the hidden book's slug: a page gets its permanent link, a chapter no URL."""
     kind = str(item.get("type") or "")
     fallback = deps.links.page(item["id"]) if kind == "page" else ""
+    book = _parent(item.get("book"))
+    chapter = _parent(item.get("chapter"))
+    url = deps.links.prefer(item, fallback)
+    if books is not None and kind in ("page", "chapter"):
+        book_id = book.id if book else item.get("book_id")
+        if not deps.scope.row_readable("book", {"id": book_id}, books):
+            book = None
+            url = fallback
+        if chapter is not None and not deps.scope.row_readable(
+            "chapter", {"id": chapter.id, "book_id": book_id}, books
+        ):
+            chapter = None
     tags = [
         SearchTag(name=str(t.get("name") or ""), value=str(t.get("value") or ""))
         for t in item.get("tags") or []
@@ -99,9 +117,9 @@ def _result(item: dict[str, Any], deps: Deps) -> SearchResult:
         type=kind,
         id=item["id"],
         name=str(item.get("name") or ""),
-        url=deps.links.prefer(item, fallback),
-        book=_parent(item.get("book")),
-        chapter=_parent(item.get("chapter")),
+        url=url,
+        book=book,
+        chapter=chapter,
         tags=tags,
         preview=preview_text(item.get("preview_html")),
     )
@@ -200,7 +218,7 @@ async def search(
         # A guard only: BookStack searches a book's pages and chapters, a chapter's pages.
         books = await deps.scope.book_rights_map()
         items = [item for item in items if deps.scope.search_hit_in_scope(item, books)]
-    results = [_result(item, deps) for item in items]
+    results = [_result(item, deps, books if deps.scope.active else None) for item in items]
     return SearchResults(
         total=total,
         page=page,
@@ -253,7 +271,7 @@ async def _scoped_search(
             break
     else:
         capped = True
-    results = [_result(item, deps) for item in kept[wanted - count : wanted]]
+    results = [_result(item, deps, books) for item in kept[wanted - count : wanted]]
     notes: list[str] = []
     if capped:
         within = ""

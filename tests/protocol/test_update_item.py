@@ -639,3 +639,14 @@ async def test_scope_a_chapter_moves_when_it_could_be_deleted_already_or_no_long
     server = _server(make_server, scope=MOVE_SCOPE)
     assert (await _ok(server, kind="chapter", id=31, book_id=target))["book_id"] == target
     assert _paths(fake_bookstack, "PUT") == ["/api/chapters/31"]
+
+
+async def test_chapter_url_leaves_the_slug_of_a_book_the_grant_hides_out(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/chapters/8", _chapter(book_slug="hidden-book"))
+    fake_bookstack.add("PUT", "/api/chapters/8", _chapter(book_slug="hidden-book", name="New"))
+    server = make_server(tools=[update_item], toolsets=STRUCTURE, grant="chapter:8=ru")
+    out = await _ok(server, kind="chapter", id=8, name="New")
+    assert out["url"] == ""
+    assert "hidden-book" not in json.dumps(out)

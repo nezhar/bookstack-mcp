@@ -6,6 +6,7 @@ BookStack is faked here; what BookStack returns is proven in tests/integration/t
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -1520,3 +1521,14 @@ async def test_chapters_of_a_book_are_listed_once_before_and_once_after_the_expo
     await call(server, kind="book", id=3, format="html")
     listed = [r for r in hiding.requests if r.url.path == "/api/chapters" and r.method == "GET"]
     assert len(listed) == 2
+
+
+async def test_chapter_export_leaves_the_slug_of_a_book_the_grant_hides_out(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    server = make_server(tools=[export], grant="chapter:5=r", **FILES)
+    result = await call(server, kind="chapter", id=5, format="html")
+    assert not result.is_error, result.content
+    out = result.structured_content
+    assert out["url"] == ""
+    assert "manual" not in json.dumps(out)

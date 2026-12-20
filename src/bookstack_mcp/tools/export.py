@@ -93,6 +93,7 @@ from bookstack_mcp.content.images import find_images
 from bookstack_mcp.content.includes import may_hold_include
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._base import EXPORT_KEPT_SECONDS, EXPORTS_KEPT
+from bookstack_mcp.tools._parents import chapter_url
 from bookstack_mcp.tools.read_page import MAX_CHARS_LIMIT
 
 ExportKind = Literal["page", "chapter", "book"]
@@ -339,10 +340,8 @@ async def _read_item(deps: Deps, kind: ExportKind, item_id: int) -> _Item:
     if kind == "chapter":
         chapter = await deps.scope.chapter(item_id)
         slug = _text(chapter, "slug")
-        url = links.chapter(_text(chapter, "book_slug"), slug)
-        return _Item(
-            _text(chapter, "name"), slug, Links.prefer(chapter, url), _text(chapter, "updated_at")
-        )
+        url = await chapter_url(deps, chapter) or ""
+        return _Item(_text(chapter, "name"), slug, url, _text(chapter, "updated_at"))
     await deps.scope.require(item_id)
     book = await deps.client.get_json(BOOKS_READ.path(item_id))
     slug = _text(book, "slug")

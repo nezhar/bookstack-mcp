@@ -20,6 +20,7 @@ from bookstack_mcp.client.endpoints import (
 )
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
+from bookstack_mcp.tools._parents import chapter_url
 
 ItemKind = Literal["page", "chapter", "book", "shelf"]
 
@@ -69,7 +70,9 @@ class DeleteOutcome(BaseModel):
         description="Whether the item was sent to the recycle bin; false when nothing was deleted."
     )
     book: ListedItem | None = Field(
-        default=None, description="Pages and chapters: the book they are in; null otherwise."
+        default=None,
+        description="Pages and chapters: the book they are in; null otherwise, and when the "
+        "server's grant hides the book.",
     )
     chapter_id: int | None = Field(
         default=None,
@@ -192,7 +195,7 @@ async def _chapter(deps: Deps, chapter_id: int, fresh: bool) -> DeleteOutcome:
         kind="chapter",
         id=chapter_id,
         name=_name(chapter),
-        url=deps.links.chapter(_slug(chapter, "book_slug"), _slug(chapter)),
+        url=await chapter_url(deps, chapter) or "",
         deleted=False,
         book=await _book_of(deps, chapter),
         pages=len(pages),
@@ -272,9 +275,12 @@ _PREVIEW: Mapping[ItemKind, Callable[[Deps, int, bool], Awaitable[DeleteOutcome]
 
 
 async def _book_of(deps: Deps, item: Mapping[str, Any]) -> ListedItem | None:
-    """The book a page or chapter is in, with its name from the book list."""
+    """The book a page or chapter is in, with its name from the book list; `None` when the
+    grant hides the book."""
     book_id = _id(item.get("book_id"))
-    if book_id is None:
+    if book_id is None or not await deps.scope.can_read(book_id):
+        # A page or chapter granted by its own entry does not tell the name of a book the
+        # grant hides.
         return None
     found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
     name = _name(found.data[0]) if found.data else ""
