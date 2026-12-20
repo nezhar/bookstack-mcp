@@ -322,6 +322,12 @@ async def test_chapter_delete_refused_when_a_page_inside_lacks_delete(
         result = await mcp.call_tool(
             "delete_item", {"kind": "chapter", "id": 7}, raise_on_error=False
         )
-    assert result.is_error
-    assert "Chapter 7 cannot be deleted: page 43 inside" in result.content[0].text  # type: ignore[union-attr]
+        real = await mcp.call_tool(
+            "delete_item",
+            {"kind": "chapter", "id": 7, "dry_run": False, "confirm": True},
+            raise_on_error=False,
+        )
+    for outcome in (result, real):
+        assert outcome.is_error
+        assert "Chapter 7 cannot be deleted: page 43 inside" in outcome.content[0].text  # type: ignore[union-attr]
     assert writes(fake_bookstack) == []

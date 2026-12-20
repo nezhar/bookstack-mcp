@@ -315,6 +315,15 @@ async def test_a_chapter_entry_without_delete_blocks_its_book() -> None:
         await scope.require_contents_deletable("book", 12, [page(43, 12, 7)])
 
 
+async def test_a_hidden_chapter_does_not_hide_a_page_entry_without_delete() -> None:
+    scope = make_scope([grant("book", 12, "rcud"), grant("chapter", 7, ""), grant("page", 43, "r")])
+    rows = [{"type": "chapter", "id": 7, "book_id": 12}, page(43, 12, 7)]
+    with pytest.raises(ScopeError, match="Book 12 cannot be deleted: page 43 inside") as info:
+        await scope.require_contents_deletable("book", 12, rows)
+    assert "delete the other items one by one" in str(info.value)
+    assert "page:43=rd" in str(info.value)
+
+
 async def test_a_page_entry_with_delete_in_a_chapter_without_it_passes() -> None:
     scope = make_scope(
         [grant("book", 12, "rcud"), grant("chapter", 7, "rcu"), grant("page", 43, "rud")]

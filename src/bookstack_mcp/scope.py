@@ -631,8 +631,9 @@ class Scope:
                 raise ScopeError(
                     f"{kind.capitalize()} {item_id} cannot be deleted: {row_kind} {row.get('id')} "
                     f"inside it has a grant entry without d ({entry[0]}:{entry[1]}="
-                    f"{format_rights(rights)}). Nothing was deleted; delete or move the other "
-                    "items one by one, or ask the server's operator for d there."
+                    f"{format_rights(rights)}). Nothing was deleted; delete the other items one "
+                    "by one, or ask the server's operator for d there (an entry such as "
+                    f"{entry[0]}:{entry[1]}={format_rights(rights | {'d'})})."
                 )
 
     async def page(
