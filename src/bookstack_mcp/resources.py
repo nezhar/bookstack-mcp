@@ -188,9 +188,10 @@ class InstanceInfo(BaseModel):
         "delete anything."
     )
     scope: list[str] | None = Field(
-        description="The grant's entries (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE; over a "
-        "grant token, that grant's, capped by its issuer's allowance and by the server) as "
-        "kind:id=rights, read-only mode applied; null without a grant."
+        description="The grant's own entries (BOOKSTACK_MCP_GRANT or BOOKSTACK_MCP_SCOPE; over a "
+        "grant token, that grant's) as kind:id=rights, read-only mode applied; null without "
+        "a grant. Over a grant token the issuer's allowance and the server may allow less, "
+        "so the effective rights can be narrower."
     )
     server_version: str = Field(description="This MCP server's version.")
 
