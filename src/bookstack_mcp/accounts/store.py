@@ -290,7 +290,9 @@ class Inspection:
 
 
 def inspect_store(path: Path) -> Inspection:
-    """Look at the store file read-only, for `check`: it is not created, migrated or written.
+    """Look at the store file read-only, for `check`: it is not created, migrated or written,
+    and no `-wal` or `-shm` file appears. It opens the file `immutable`, so it ignores the
+    write-ahead log: while the server runs, it may show data from before the last checkpoint.
     Raises `StoreError` for an unusable file or one newer than this code."""
     try:
         if not path.parent.is_dir():
@@ -303,7 +305,7 @@ def inspect_store(path: Path) -> Inspection:
             side = path.with_name(path.name + suffix)
             if os.path.lexists(side):
                 _check_file(side, f"store's {suffix} file")
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
     except OSError:
         raise StoreError(
             "the store file cannot be opened; check the path and its permissions"

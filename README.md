@@ -279,7 +279,7 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 
 Besides Keycloak, the HTTP server can issue its own bearer tokens, grant tokens, to people it has accounts for. Each token carries a grant of its own, a list of shelf, book, chapter and page entries as in [Limiting the server with a grant](#limiting-the-server-with-a-grant), that can only be narrower than what the server allows. The accounts, allowances, grants and the audit log live in one SQLite file, and people manage them in a small web UI at `{BOOKSTACK_MCP_PUBLIC_URL}/admin`. Everything stays off until `BOOKSTACK_MCP_DB_PATH` is set; over stdio it does nothing.
 
-1. **Turn it on.** Set `BOOKSTACK_MCP_DB_PATH` to the absolute path of the store file, on a local filesystem (not a network share) in a directory that exists. The server creates the file, readable by its user only (mode 0600), and refuses one that others may read. `bookstack-mcp check` reports the file without creating, migrating or writing it.
+1. **Turn it on.** Set `BOOKSTACK_MCP_DB_PATH` to the absolute path of the store file, on a local filesystem (not a network share) in a directory that exists. The server creates the file, readable by its user only (mode 0600), and refuses one that others may read. `bookstack-mcp check` reports the file without creating, migrating or writing it, and leaves no side files; it reads the main file only, so while the server runs it may show data from before the last checkpoint.
 2. **Create the first admin** on the host, with the same settings:
 
    ```sh

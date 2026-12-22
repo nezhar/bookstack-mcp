@@ -639,3 +639,18 @@ async def test_revoking_anothers_grant_needs_an_enabled_admin(store: Store) -> N
     assert await store.revoke_grant(grant.id, by=root)
     own = await store.create_grant(bob.id, "own")
     assert await store.revoke_grant(own.id, by=bob.id)  # an owner revokes their own
+
+
+async def test_inspect_store_leaves_the_directory_unchanged(tmp_path: Path) -> None:
+    from bookstack_mcp.accounts.store import inspect_store
+
+    path = tmp_path / "store.sqlite3"
+    store = await Store.open(path)
+    await store.create_user("bob", "h", role="user", must_change_password=False)
+    await store.close()
+    for side in tmp_path.glob("store.sqlite3-*"):
+        side.unlink()
+    before = sorted(p.name for p in tmp_path.iterdir())
+    found = inspect_store(path)
+    assert found.state == "current" and found.users == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
