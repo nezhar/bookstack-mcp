@@ -669,9 +669,10 @@ class Store:
 
     # grants
 
-    async def create_grant(self, owner_id: int, name: str) -> Grant:
+    async def create_grant(self, owner_id: int, name: str, *, audited: bool = False) -> Grant:
         """A new draft grant. Raises `LimitReached` when the owner already holds
-        `MAX_OPEN_GRANTS` grants that are not revoked, counted in the same transaction."""
+        `MAX_OPEN_GRANTS` grants that are not revoked, counted in the same transaction. With
+        `audited`, the `grant_created` audit row is written in that transaction too."""
 
         def work(conn: sqlite3.Connection) -> Grant:
             now = self.now()
@@ -688,6 +689,9 @@ class Store:
                     " VALUES (?, ?, ?, ?)",
                     (owner_id, name, now, now),
                 )
+                if audited:
+                    target = f"grant:{cursor.lastrowid}"
+                    self._audit_in(conn, now, owner_id, "grant_created", target)
                 row = conn.execute("SELECT * FROM grants WHERE id = ?", (cursor.lastrowid,))
                 return _grant(row.fetchone())
 
@@ -730,10 +734,12 @@ class Store:
         labels: Mapping[str, str],
         *,
         version: int | None = None,
+        audited_by: int | None = None,
     ) -> int:
         """Replace the grant's entries and labels; returns its new version. With `version`,
         raises `GrantChanged` unless the grant is still at that version. Raises `LimitReached`
-        past `MAX_ENTRIES` entries."""
+        past `MAX_ENTRIES` entries. With `audited_by` (a user id), the `grant_updated` audit
+        row, with the entries, is written in the same transaction."""
         if len(entries) > MAX_ENTRIES:
             raise LimitReached(f"at most {MAX_ENTRIES} entries")
 
@@ -746,6 +752,15 @@ class Store:
                     " version = version + 1 WHERE id = ?",
                     (_join(entries), _labels(labels), now, grant_id),
                 )
+                if audited_by is not None:
+                    self._audit_in(
+                        conn,
+                        now,
+                        audited_by,
+                        "grant_updated",
+                        f"grant:{grant_id}",
+                        _join(entries),
+                    )
                 return self._version(conn, grant_id)
 
         return await self._run(work)
@@ -757,10 +772,14 @@ class Store:
         *,
         expires_at: int,
         version: int | None = None,
+        audited_by: int | None = None,
+        rotated: bool = False,
     ) -> int:
         """Set the grant's token (a new one replaces the old) and its expiry; returns the
         grant's new version. With `version`, raises `GrantChanged` unless the grant is still at
-        that version, so a replayed request cannot rotate the token a second time."""
+        that version, so a replayed request cannot rotate the token a second time. With
+        `audited_by` (a user id), the `grant_issued` (`grant_rotated` when `rotated`) audit row,
+        with the grant's entries, is written in the same transaction."""
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
@@ -771,6 +790,18 @@ class Store:
                     " issued_at = COALESCE(issued_at, ?), version = version + 1 WHERE id = ?",
                     (token_hash, expires_at, now, now, grant_id),
                 )
+                if audited_by is not None:
+                    entries = conn.execute(
+                        "SELECT entries FROM grants WHERE id = ?", (grant_id,)
+                    ).fetchone()[0]
+                    self._audit_in(
+                        conn,
+                        now,
+                        audited_by,
+                        "grant_rotated" if rotated else "grant_issued",
+                        f"grant:{grant_id}",
+                        entries,
+                    )
                 return self._version(conn, grant_id)
 
         return await self._run(work)
@@ -794,7 +825,10 @@ class Store:
         if version is not None and row["version"] != version:
             raise GrantChanged("the grant changed meanwhile")
 
-    async def revoke_grant(self, grant_id: int, *, by: int | None) -> bool:
+    async def revoke_grant(self, grant_id: int, *, by: int | None, audited: bool = False) -> bool:
+        """Revoke the grant; false when it was revoked already. With `audited` (and a `by`),
+        the `grant_revoked` audit row is written in the same transaction when it revokes."""
+
         def work(conn: sqlite3.Connection) -> bool:
             now = self.now()
             with self._tx(conn, "revoke grant"):
@@ -805,7 +839,7 @@ class Store:
                     self._require_admin(conn, by)  # another's grant: admins only
                 else:
                     self._require_user(conn, by)
-                return (
+                revoked = (
                     conn.execute(
                         "UPDATE grants SET revoked_at = ?, revoked_by = ?, token_hash = NULL,"
                         " updated_at = ?, version = version + 1"
@@ -814,6 +848,9 @@ class Store:
                     ).rowcount
                     == 1
                 )
+                if revoked and audited:
+                    self._audit_in(conn, now, by, "grant_revoked", f"grant:{grant_id}")
+                return revoked
 
         return await self._run(work)
 

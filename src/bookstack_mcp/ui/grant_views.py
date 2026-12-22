@@ -45,7 +45,6 @@ from bookstack_mcp.ui.entries import (
     UNREADABLE,
     back_query,
     browse_level,
-    detail,
     entry_problems,
     entry_rows,
     form_kind,
@@ -178,7 +177,7 @@ async def _create(ui: Ui, request: Request, signed: Signed) -> Response:
     except ValueError as problem:
         return await _list(ui, signed, message=str(problem), name=typed[:NAME_MAX])
     try:  # the store counts the open grants in the same transaction
-        grant = await ui.store.create_grant(signed.user.id, name)
+        grant = await ui.store.create_grant(signed.user.id, name, audited=True)
     except LimitReached:
         return await _list(
             ui,
@@ -187,7 +186,6 @@ async def _create(ui: Ui, request: Request, signed: Signed) -> Response:
             "revoke one you no longer use first.",
         )
     note_grant(request, grant.id)
-    await ui.store.audit(signed.user.id, "grant_created", f"grant:{grant.id}")
     return redirect(_grant_path(grant.id))
 
 
@@ -210,14 +208,15 @@ async def _set_entries(
     back: str = "",
 ) -> Response:
     try:
-        await ui.store.set_grant_entries(grant.id, entries, labels, version=grant.version)
+        await ui.store.set_grant_entries(
+            grant.id, entries, labels, version=grant.version, audited_by=signed.user.id
+        )
     except GrantChanged:
         return await _reload(ui, signed, grant, CHANGED)
     except LimitReached:
         return await _reload(ui, signed, grant, _FULL)
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
-    await ui.store.audit(signed.user.id, "grant_updated", f"grant:{grant.id}", detail(entries))
     return redirect(_grant_path(grant.id) + back)
 
 
@@ -313,14 +312,17 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
     expires_at = now + int(days_text) * 86400
     try:
         await ui.store.issue_token(
-            grant.id, token_hash(token), expires_at=expires_at, version=grant.version
+            grant.id,
+            token_hash(token),
+            expires_at=expires_at,
+            version=grant.version,
+            audited_by=signed.user.id,
+            rotated=rotate,
         )
     except GrantChanged:
         return await _reload(ui, signed, grant, TOKEN_STALE)
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
-    action = "grant_rotated" if rotate else "grant_issued"
-    await ui.store.audit(signed.user.id, action, f"grant:{grant.id}", detail(grant.entries))
     public = (ui.settings.public_url or "").rstrip("/")
     # 200 with the token in the body, never a redirect: shown this once (`run` sends
     # `Cache-Control: no-store`), never stored nor logged.
@@ -339,8 +341,7 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
 
 async def _revoke(ui: Ui, request: Request, signed: Signed) -> Response:
     grant = await _grant(ui, request, signed, admin_too=True)
-    if await ui.store.revoke_grant(grant.id, by=signed.user.id):
-        await ui.store.audit(signed.user.id, "grant_revoked", f"grant:{grant.id}")
+    await ui.store.revoke_grant(grant.id, by=signed.user.id, audited=True)
     if grant.owner_id != signed.user.id:
         return redirect(ALL_GRANTS_PATH)  # an admin's; the editor would be 404 for them
     return redirect(_grant_path(grant.id))

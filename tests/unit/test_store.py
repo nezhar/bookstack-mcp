@@ -654,3 +654,45 @@ async def test_inspect_store_leaves_the_directory_unchanged(tmp_path: Path) -> N
     found = inspect_store(path)
     assert found.state == "current" and found.users == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+async def test_grant_changes_write_their_audit_row_in_the_same_transaction(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bob = await store.create_user("bob", "h", role="user", must_change_password=False)
+    grant = await store.create_grant(bob.id, "g", audited=True)
+    entries = parse_grant("book:1=r")
+    await store.set_grant_entries(grant.id, entries, {}, audited_by=bob.id)
+    await store.issue_token(grant.id, b"t" * 32, expires_at=1_900_000_000, audited_by=bob.id)
+    await store.issue_token(
+        grant.id, b"u" * 32, expires_at=1_900_000_000, audited_by=bob.id, rotated=True
+    )
+    assert await store.revoke_grant(grant.id, by=bob.id, audited=True)
+    assert not await store.revoke_grant(grant.id, by=bob.id, audited=True)
+    rows = await store.audit_rows(offset=0, count=20)
+    assert [(r.action, r.target, r.detail) for r in reversed(rows)][-5:] == [
+        ("grant_created", f"grant:{grant.id}", ""),
+        ("grant_updated", f"grant:{grant.id}", "book:1=r"),
+        ("grant_issued", f"grant:{grant.id}", "book:1=r"),
+        ("grant_rotated", f"grant:{grant.id}", "book:1=r"),
+        ("grant_revoked", f"grant:{grant.id}", ""),
+    ]
+
+    def failing(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("audit insert failed")
+
+    carol = await store.create_user("carol", "h", role="user", must_change_password=False)
+    open_grant = await store.create_grant(carol.id, "h")
+    await store.set_grant_entries(open_grant.id, entries, {})
+    before = await store.grant(open_grant.id)
+    monkeypatch.setattr(Store, "_audit_in", staticmethod(failing))
+    with pytest.raises(sqlite3.OperationalError):
+        await store.create_grant(carol.id, "i", audited=True)
+    with pytest.raises(sqlite3.OperationalError):
+        await store.set_grant_entries(open_grant.id, (), {}, audited_by=carol.id)
+    with pytest.raises(sqlite3.OperationalError):
+        await store.issue_token(open_grant.id, b"v" * 32, expires_at=1, audited_by=carol.id)
+    with pytest.raises(sqlite3.OperationalError):
+        await store.revoke_grant(open_grant.id, by=carol.id, audited=True)
+    assert await store.grant(open_grant.id) == before
+    assert len(await store.grants_of(carol.id)) == 1
