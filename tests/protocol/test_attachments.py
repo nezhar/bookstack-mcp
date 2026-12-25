@@ -611,7 +611,7 @@ async def test_add_attachment_to_a_read_book_is_refused_before_the_upload(
 ) -> None:
     srv = server(make_server, scope=SCOPE)
     message = await error(srv, "add_attachment", page_id=10, name="A", link="https://example.com")
-    assert message.startswith("Book 1 is read-only for this server")
+    assert message.startswith("Book 1 does not allow update on this server")
     assert sent(library, "POST") == []
 
 

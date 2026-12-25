@@ -20,11 +20,9 @@ import pytest
 from fastmcp import Client
 from fastmcp.utilities.http import find_available_port
 from fastmcp.utilities.tests import ASGIServer, asgi_server
-from joserfc import jwt
 from joserfc.jwk import RSAKey
 
-from bookstack_mcp.client import BookStackClient, RetryPolicy
-from bookstack_mcp.config import Settings
+from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.http_transport import (
     MCP_PATH,
     Health,
@@ -42,120 +40,29 @@ from .conftest import (
     BASE_URL,
     FakeBookStack,
     MakeServer,
-    RegistryCheck,
-    make_settings,
     system_info,
 )
-
-PUBLIC_URL = "https://mcp.example.com"
-ISSUER = "https://keycloak.example.com/realms/team"
-JWKS_URL = f"{ISSUER}/protocol/openid-connect/certs"
-METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
-KID = "realm-key"
-
-INITIALIZE = {
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-        "protocolVersion": "2025-06-18",
-        "capabilities": {},
-        "clientInfo": {"name": "test", "version": "1"},
-    },
-}
-MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
-TAGS = {"data": [{"name": "Status", "values": 1, "usages": 1}], "total": 1}
-SYSTEM = {
-    "version": "v26.09.2",
-    "instance_id": "abc",
-    "app_name": "BookStack",
-    "app_logo": None,
-    "base_url": BASE_URL,
-}
-
-
-@pytest.fixture(scope="module")
-def realm_key() -> RSAKey:
-    return RSAKey.generate_key(2048, parameters={"kid": KID})
-
-
-@pytest.fixture(scope="module")
-def other_key() -> RSAKey:
-    """A key the realm does not publish, with the realm key's id."""
-    return RSAKey.generate_key(2048, parameters={"kid": KID})
-
-
-@pytest.fixture
-def jwks_requests() -> list[httpx2.Request]:
-    return []
-
-
-@pytest.fixture
-async def jwks_client(
-    realm_key: RSAKey, jwks_requests: list[httpx2.Request]
-) -> AsyncIterator[httpx2.AsyncClient]:
-    """Serves the realm's JWKS at its Keycloak URL, and nothing else."""
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        jwks_requests.append(request)
-        if str(request.url) != JWKS_URL:
-            return httpx2.Response(404)
-        return httpx2.Response(200, json={"keys": [realm_key.as_dict(private=False)]})
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
-        yield client
-
-
-MakeToken = Callable[..., str]
-
-
-@pytest.fixture
-def make_token(realm_key: RSAKey) -> MakeToken:
-    """`make_token(aud=..., exp=None, ...)`: a token as Keycloak issues them for this server,
-    with claims replaced (`None` drops one) and signed with `key` (the realm's by default)."""
-
-    def factory(*, key: RSAKey | None = None, kid: str = KID, **claims: Any) -> str:
-        now = int(time.time())
-        values: dict[str, Any] = {
-            "iss": ISSUER,
-            "aud": PUBLIC_URL,
-            "sub": "4f1c2a9e-user",
-            "azp": "desktop-client",
-            "scope": "openid profile email",
-            "typ": "Bearer",
-            "iat": now,
-            "exp": now + 300,
-        }
-        values.update(claims)
-        values = {name: value for name, value in values.items() if value is not None}
-        return jwt.encode({"alg": "RS256", "kid": kid}, values, key or realm_key)
-
-    return factory
-
-
-def http_settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {
-        "transport": "http",
-        "public_url": PUBLIC_URL,
-        "oauth_issuer": ISSUER,
-    }
-    values.update(overrides)
-    return make_settings(**values)
-
-
-@pytest.fixture
-async def health_client(registry_check: RegistryCheck) -> AsyncIterator[BookStackClient]:
-    """The health check's own client on the fake BookStack: one attempt per check, as
-    `bookstack-mcp` makes it."""
-    async with BookStackClient(
-        BASE_URL,
-        "id",
-        "secret",
-        transport=httpx2.MockTransport(registry_check),
-        retry=RetryPolicy(max_attempts=1),
-    ) as client:
-        yield client
-
+from .http_helpers import (  # noqa: F401 - fixtures by name
+    INITIALIZE,
+    ISSUER,
+    JWKS_URL,
+    KID,
+    MCP_HEADERS,
+    METADATA_PATH,
+    PUBLIC_URL,
+    SYSTEM,
+    TAGS,
+    MakeToken,
+    bearer,
+    health_client,
+    http_settings,
+    initialize,
+    jwks_client,
+    jwks_requests,
+    make_token,
+    other_key,
+    realm_key,
+)
 
 ServeHttp = Callable[..., Any]
 
@@ -188,15 +95,6 @@ def serve_http(
 async def server(serve_http: ServeHttp) -> AsyncIterator[ASGIServer]:
     async with serve_http() as running:
         yield running
-
-
-async def initialize(server: ASGIServer, **headers: str) -> httpx2.Response:
-    async with server.http_client() as http:
-        return await http.post(MCP_PATH, json=INITIALIZE, headers=MCP_HEADERS | headers)
-
-
-def bearer(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
 
 
 # -- tokens ----------------------------------------------------------------------------
@@ -504,7 +402,7 @@ async def test_a_refused_call_still_names_who_made_it(
         )
 
     assert result.is_error
-    assert "read-only for this server" in str(result.content[0].text)  # type: ignore[union-attr]
+    assert "does not allow update on this server" in str(result.content[0].text)  # type: ignore[union-attr]
     assert [r.method for r in fake_bookstack.requests] == ["GET"]
     [call] = [line for line in json_logs() if line["msg"] == "tool call"]
     assert (call["tool"], call["outcome"]) == ("update_page", "ScopeError")

@@ -56,16 +56,17 @@ class ChangeContext(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class Move:
-    """Where a write moves a page under a scope: `book`, named by the caller itself or, with
-    `via`, by an item in it (the chapter the page moves into)."""
+    """Where a write moves a page under a grant: book `book`, into `chapter` (as read) when
+    given; `via` names the item the destination was named by (the chapter)."""
 
     book: Any
+    chapter: Mapping[str, Any] | None = None
     via: ItemKind | None = None
 
     async def check(self, deps: Deps, page_id: int, page: Mapping[str, Any]) -> None:
-        """`Scope.require_move` for moving `page` (as read) to this book."""
-        await deps.scope.require_move(
-            "page", page_id, page.get("book_id"), self.book, to_via=self.via
+        """`Scope.require_move_item` for moving `page` (as read) here."""
+        await deps.scope.require_move_item(
+            "page", page, to_book=self.book, to_chapter=self.chapter, to_via=self.via
         )
 
 
@@ -159,7 +160,7 @@ async def write_page(
 ) -> PageWriteResult:
     """Read the page, apply `compute`, guard, write the source field and verify.
 
-    1. `GET /pages/{id}`; refuse a page outside the scope or in a read-only book of it
+    1. `GET /pages/{id}`; refuse a page outside the grant or without `u` on it
        (`Deps.scope`), and a stale page when `expected_updated_at` is given.
     2. `select_source`, `compute`, then the shrink guard unless `allow_shrink`.
     3. With `dry_run`, return the sizes and the diff without writing.
@@ -176,7 +177,7 @@ async def write_page(
     conditional update); when the revision count shows one, the result says so.
 
     `move_to` is where `extra_body` moves the page, when it does (`update_page` under a
-    scope): the move must not widen what the scope allows on the page (`Move.check`).
+    grant): the move must not widen what the grant allows on the page (`Move.check`).
 
     `changelog_given=False` when `changelog` is the caller's default rather than a note the
     model gave: then no note says it was not sent to a BookStack before 26.09.
@@ -188,7 +189,7 @@ async def write_page(
     """
     async with deps.page_locks(page_id):
         page = await deps.client.get_json(PAGES_READ.path(page_id))
-        await deps.scope.require(page.get("book_id"), write=True, via="page")
+        await deps.scope.require_item("page", page, need="u")
         if move_to is not None:
             await move_to.check(deps, page_id, page)
         try:

@@ -307,11 +307,11 @@ async def test_scope_refuses_deletes_it_does_not_grant(
         read_shelf = await error(mcp, kind="shelf", id=library.read_shelf, **DELETE)
 
     assert write_page.startswith(
-        f"Book {library.write_book} allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants "
-        "write, not delete. Nothing was deleted"
+        f"Book {library.write_book} does not allow delete on this server: its grant "
+        "gives rcu, not d. Nothing was deleted"
     )
-    assert write_book.startswith(f"Book {library.write_book} allows no deletes on this server")
-    assert read_shelf.startswith(f"Shelf {library.read_shelf} allows no deletes on this server")
+    assert write_book.startswith(f"Book {library.write_book} does not allow delete on this server")
+    assert read_shelf.startswith(f"Shelf {library.read_shelf} does not allow delete on this server")
     assert status(admin_client, f"/pages/{library.write_page}") == 200
     assert status(admin_client, f"/books/{library.write_book}") == 200
     assert status(admin_client, f"/shelves/{library.read_shelf}") == 200

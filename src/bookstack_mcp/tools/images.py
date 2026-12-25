@@ -1,9 +1,9 @@
 """The image gallery tools: `list_images`, `read_image`, `upload_image` and `update_image`.
 
-A gallery image belongs to a page (`uploaded_to`), and its scope is the scope of that page's
-book. BookStack lists and reads only `gallery` and `drawio` images whose page the API user can
+A gallery image belongs to a page (`uploaded_to`), and the grant decides for it as for that
+page. BookStack lists and reads only `gallery` and `drawio` images whose page the API user can
 see (`Image::scopeVisible`); an image of no page (`uploaded_to` 0) or of a page out of sight
-looks missing, and so does one whose page is outside the scope.
+looks missing, and so does one whose page is outside the grant.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from bookstack_mcp.client.endpoints import (
     PAGES_READ,
 )
 from bookstack_mcp.client.http import ParamValue
-from bookstack_mcp.config import Toolset
+from bookstack_mcp.config import Right, Rights, Toolset
 from bookstack_mcp.fetch.guarded import (
     IMAGE_TYPES,
     ImageType,
@@ -50,8 +50,8 @@ MAX_BYTES_LIMIT = 10_000_000
 MAX_NAME_CHARS = 180
 """BookStack's longest image name."""
 BOOKS_READ_ONE_BY_ONE = SCAN_MAX_REQUESTS
-"""Most books in the scope whose pages `list_images` reads book by book. A book of up to 500
-pages takes one request, so a scope of such books costs no more than one read of the
+"""Most books in the grant whose pages `list_images` reads book by book. A book of up to 500
+pages takes one request, so a grant of such books costs no more than one read of the
 instance's page list; a larger book takes up to `SCAN_MAX_REQUESTS`, so the pages of 10 large
 books take up to 100 requests, and the images up to 10 more."""
 
@@ -161,29 +161,29 @@ async def list_images(
 
 
 async def _page_readable(deps: Deps, page_id: int) -> bool:
-    """Whether the scope may read page `page_id`; true without a scope, false when missing."""
+    """Whether the grant may read page `page_id`; true without a grant, false when missing."""
     if not deps.scope.active:
         return True
     try:
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         return False
-    return await deps.scope.can_read(_book_id(page))
+    return await deps.scope.item_readable("page", page if isinstance(page, Mapping) else {})
 
 
 async def _scoped_images(
     deps: Deps, filters: Mapping[str, ParamValue], count: int, offset: int
 ) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """The images matching `filters` on pages inside the scope, newest first, paged here; their
+    """The images matching `filters` on pages inside the grant, newest first, paged here; their
     number; and notes on what a bound left unchecked.
 
-    BookStack cannot filter images by book, so this reads the pages in the scope's books, then
-    the images, and keeps those on such a page.
+    BookStack cannot filter images by book, so this reads the pages the grant may read, then
+    the images, and keeps those on such a page. Without chapter or page entries the pages are
+    read book by book (or from the instance's page list for many books); with them, the
+    instance's page list is scanned, since a page can be granted on its own in another book.
     """
-    readable = await deps.scope.readable_books()
-    if not readable:
-        return [], 0, []
-    page_ids, notes = await _scoped_pages(deps, readable)
+    books = await deps.scope.book_rights_map()
+    page_ids, notes = await _scoped_pages(deps, books)
     if not page_ids:
         return [], 0, notes
     images = await deps.scope.scan_list(
@@ -195,24 +195,27 @@ async def _scoped_images(
     if not images.complete:
         notes.append(
             f"BookStack lists more than {images.read} images; only the {images.read} newest "
-            "were checked against BOOKSTACK_MCP_SCOPE, so older images in the scope are not "
+            "were checked against the server's grant, so older images in the grant are not "
             "listed, and the total counts only those found. Use page_id or name_contains."
         )
     return images.rows[offset : offset + count], len(images.rows), notes
 
 
-async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int], list[str]]:
-    """The ids of the pages in the books `readable`, and notes on what a bound left unchecked.
+async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[int], list[str]]:
+    """The ids of the pages the grant may read, and notes on what a bound left unchecked.
 
-    Up to `BOOKS_READ_ONE_BY_ONE` books are read one at a time (`filter[book_id]`), so pages
-    outside the scope take no part in the bound, each book bounded on its own, at up to
-    `SCAN_MAX_REQUESTS` requests; for more, the instance's page list is read and filtered,
-    at up to `SCAN_MAX_REQUESTS` requests in all. Each list is read newest first, so a bound
-    leaves out the oldest pages.
+    Without chapter or page entries, up to `BOOKS_READ_ONE_BY_ONE` books are read one at a
+    time (`filter[book_id]`), so pages outside the grant take no part in the bound, each book
+    bounded on its own, at up to `SCAN_MAX_REQUESTS` requests; for more, the instance's page
+    list is read and filtered, at up to `SCAN_MAX_REQUESTS` requests in all. Each list is
+    read newest first, so a bound leaves out the oldest pages.
     """
     page_ids: set[int] = set()
     notes: list[str] = []
-    if len(readable) <= BOOKS_READ_ONE_BY_ONE:
+    readable = frozenset(book for book, held in books.items() if "r" in held)
+    if not deps.scope.has_item_entries and not readable:
+        return page_ids, notes
+    if not deps.scope.has_item_entries and len(readable) <= BOOKS_READ_ONE_BY_ONE:
         for book_id in sorted(readable):
             pages = await deps.scope.scan_list(
                 PAGES_LIST.path(),
@@ -229,14 +232,16 @@ async def _scoped_pages(deps: Deps, readable: frozenset[int]) -> tuple[set[int],
                 )
         return page_ids, notes
     pages = await deps.scope.scan_list(
-        PAGES_LIST.path(), keep=lambda row: _book_id(row) in readable, sort="-id"
+        PAGES_LIST.path(),
+        keep=lambda row: deps.scope.row_readable("page", row, books),
+        sort="-id",
     )
     page_ids = {i for row in pages.rows if (i := _id(row.get("id"))) is not None}
     if not pages.complete:
         notes.append(
             f"BookStack lists more than {pages.read} pages; only images on the {pages.read} "
-            "newest were checked against BOOKSTACK_MCP_SCOPE, so images on older pages in the "
-            "scope are not listed, and the total counts only those found. Use page_id for one "
+            "newest were checked against the server's grant, so images on older pages in the "
+            "grant are not listed, and the total counts only those found. Use page_id for one "
             "page."
         )
     return page_ids, notes
@@ -316,7 +321,7 @@ async def read_image(
     """
     listed: Mapping[str, Any] | None = None
     if deps.scope.active:
-        # Check the page's book before the image is read, so an image outside the scope gets
+        # Check the page's book before the image is read, so an image outside the grant gets
         # the answer of a missing one whatever reading it would have done.
         listed = await _listed(deps, id)
         await _require_page(deps, listed)
@@ -421,11 +426,11 @@ async def upload_image(
     inline = _inline_source(source, deps.settings.max_upload_bytes)
     if inline is not None:
         _check_type(type, inline.kind)
-    await deps.scope.page(page_id, write=True)
+    await deps.scope.page(page_id, need="u")
     image = inline or await _fetch(deps, source)
     if inline is None and deps.scope.active:
-        # A fetch may take up to half a minute: the page may have left the scope meanwhile.
-        await deps.scope.page(page_id, write=True)
+        # A fetch may take up to half a minute: the page may have left the grant meanwhile.
+        await deps.scope.page(page_id, need="u")
     _check_type(type, image.kind)
     name = name or image.filename or f"image.{image.kind.extensions[0]}"
     filename = upload_filename(name, image.kind, deps.links.base_url)
@@ -506,7 +511,7 @@ async def update_image(
     inline = _inline_source(source, limit) if source is not None else None
     stored = await _listed(deps, id)
     if deps.scope.active:
-        await _require_page(deps, stored, write=True)
+        await _require_page(deps, stored, need="u")
     form: dict[str, ParamValue] = {}
     files: dict[str, tuple[str, bytes, str]] = {}
     if name is not None:
@@ -515,9 +520,9 @@ async def update_image(
         image = inline or await _fetch(deps, source)
         if inline is None and deps.scope.active:
             # A fetch may take up to half a minute: the image or its page may have left the
-            # scope meanwhile.
+            # grant meanwhile.
             stored = await _listed(deps, id)
-            await _require_page(deps, stored, write=True)
+            await _require_page(deps, stored, need="u")
         extension = _stored_extension(stored, id, image.kind)
         files["image"] = (f"image.{extension}", image.data, image.kind.mime_type)
     updated = await deps.client.post_multipart(
@@ -649,9 +654,9 @@ async def _listed(deps: Deps, image_id: int) -> Mapping[str, Any]:
     return found.data[0]
 
 
-async def _require_page(deps: Deps, image: Mapping[str, Any], *, write: bool = False) -> None:
-    """Pass when the scope may read (with `write`, change) the image's page; outside the scope
-    the image looks missing."""
+async def _require_page(deps: Deps, image: Mapping[str, Any], *, need: Right = "r") -> None:
+    """Pass when the grant allows `need` on the image's page; outside the grant the image
+    looks missing."""
     page_id = _id(image.get("uploaded_to"))
     if page_id is None or page_id < 1:
         raise not_found("image")
@@ -659,7 +664,12 @@ async def _require_page(deps: Deps, image: Mapping[str, Any], *, write: bool = F
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("image") from None
-    await deps.scope.require(_book_id(page), write=write, via="image")
+    await deps.scope.require_item(
+        "page",
+        page if isinstance(page, Mapping) else {},
+        need=need,
+        via="image",
+    )
 
 
 def _summary(image: Mapping[str, Any], notes: list[str] | None = None) -> ImageSummary:

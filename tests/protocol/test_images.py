@@ -575,6 +575,7 @@ async def test_list_images_reads_the_instance_pages_newest_first_for_many_books(
     assert SECRET not in str(result.content)
     [note] = result.structured_content["notes"]
     assert note.startswith("BookStack lists more than 5000 pages; only images on the 5000 newest")
+    assert "against the server's grant, so images on older pages in the grant are not" in note
     assert set(page_lists(gallery)) == {(None, "-id")}
 
 
@@ -603,6 +604,7 @@ async def test_list_images_says_when_the_images_were_too_many_to_check(
     assert result.structured_content["total"] == 5000
     [note] = result.structured_content["notes"]
     assert note.startswith("BookStack lists more than 5000 images; only the 5000 newest were")
+    assert "against the server's grant, so older images in the grant are not listed" in note
 
 
 async def test_read_image_outside_fails_like_a_missing_one(
@@ -641,7 +643,7 @@ async def test_upload_to_a_read_book_is_refused_before_the_upload(
 ) -> None:
     srv = server(make_server, scope=SCOPE)
     message = await error(srv, "upload_image", page_id=10, source=b64(PNG))
-    assert message.startswith("Book 1 is read-only for this server")
+    assert message.startswith("Book 1 does not allow update on this server")
     assert sent(gallery, "POST") == []
 
 
@@ -655,7 +657,7 @@ async def test_upload_outside_fails_like_a_missing_page_without_fetching(
     read_only = await error(srv, "upload_image", page_id=10, source=URL)
     outside = await error(srv, "upload_image", page_id=90, source=URL)
     missing = await error(srv, "upload_image", page_id=99, source=URL)
-    assert read_only.startswith("Book 1 is read-only for this server")
+    assert read_only.startswith("Book 1 does not allow update on this server")
     assert outside == missing
     assert outside.startswith("BookStack error (HTTP 404): Page not found.")
     assert fetches.urls == []
@@ -666,7 +668,7 @@ async def test_upload_outside_fails_like_a_missing_page_without_fetching(
     ("book_id", "expected"),
     [
         (9, "BookStack error (HTTP 404): Page not found."),
-        (1, "Book 1 is read-only for this server"),
+        (1, "Book 1 does not allow update on this server"),
     ],
     ids=["page-out-of-the-scope", "page-into-a-read-book"],
 )
@@ -686,7 +688,7 @@ async def test_update_image_on_a_read_book_or_outside_is_refused_before_writing(
     srv = server(make_server, scope=SCOPE)
     read_only = await error(srv, "update_image", id=11, name="New")
     outside = await error(srv, "update_image", id=91, name="New")
-    assert read_only.startswith("Book 1 is read-only for this server")
+    assert read_only.startswith("Book 1 does not allow update on this server")
     assert outside == await error(srv, "update_image", id=5, name="New")
     assert outside.startswith(MISSING_IMAGE)
     assert SECRET not in outside
@@ -703,7 +705,7 @@ async def test_update_image_from_a_url_on_a_read_book_or_outside_is_refused_with
     srv = server(make_server, scope=SCOPE)
     read_only = await error(srv, "update_image", id=11, source=URL)
     outside = await error(srv, "update_image", id=91, source=URL)
-    assert read_only.startswith("Book 1 is read-only for this server")
+    assert read_only.startswith("Book 1 does not allow update on this server")
     assert outside == await error(srv, "update_image", id=5, source=URL)
     assert outside.startswith(MISSING_IMAGE)
     assert SECRET not in outside
@@ -727,7 +729,7 @@ async def test_update_image_from_a_url_replaces_the_file(
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
-        (lambda g: g.move_page(20, 1), "Book 1 is read-only for this server"),
+        (lambda g: g.move_page(20, 1), "Book 1 does not allow update on this server"),
         (lambda g: g.images[21].update(uploaded_to=90), MISSING_IMAGE),
     ],
     ids=["page-into-a-read-book", "image-onto-a-page-outside"],

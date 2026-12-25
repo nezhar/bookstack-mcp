@@ -17,6 +17,9 @@ from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
 
 from bookstack_mcp import __main__ as cli
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.migrations import MIGRATIONS
+from bookstack_mcp.accounts.store import Store, StoreError
+from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient, RetryPolicy
 from bookstack_mcp.config import Settings, parse_scope
 from bookstack_mcp.http_transport import HEALTH_TTL_S, Health
@@ -438,8 +441,8 @@ def test_check_reports_the_scope(
     use_handler(monkeypatch, scoped_handler())
     assert run_main(["check"]) == 0
     err = capsys.readouterr().err
-    assert "Scope: shelf:3=read, book:12=read" in err
-    assert "Scope shelf 3: 2 book(s)" in err
+    assert "Grant: shelf:3=r, book:12=r" in err
+    assert "Grant shelf 3: 2 book(s)" in err
     tools = next(line for line in err.splitlines() if line.startswith("Tools ("))
     assert "list_tags" not in tools
     assert "edit_page" not in tools
@@ -453,8 +456,19 @@ def test_check_fails_for_a_shelf_it_cannot_read(
     use_handler(monkeypatch, scoped_handler(shelf_status=404))
     assert run_main(["check"]) == 1
     err = capsys.readouterr().err
-    assert "Scope shelf 3: could not be read" in err
+    assert "Grant shelf 3: could not be read" in err
     assert "Check failed: shelf 3 in BOOKSTACK_MCP_SCOPE: HTTP 404: Shelf not found." in err
+
+
+def test_check_reports_the_grant_setting(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_GRANT", "shelf:3=r,book:12=rcu,page:42=")
+    use_handler(monkeypatch, scoped_handler(shelf_status=404))
+    assert run_main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert "Grant: shelf:3=r, book:12=rcu, page:42=" in err
+    assert "Check failed: shelf 3 in BOOKSTACK_MCP_GRANT: HTTP 404: Shelf not found." in err
 
 
 def test_check_without_scope_prints_no_scope(
@@ -462,7 +476,8 @@ def test_check_without_scope_prints_no_scope(
 ) -> None:
     use_handler(monkeypatch, scoped_handler())
     assert run_main(["check"]) == 0
-    assert "Scope" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "Scope" not in err and "Grant" not in err
 
 
 async def test_serve_logs_the_scope_as_ids_and_modes_only(
@@ -479,7 +494,7 @@ async def test_serve_logs_the_scope_as_ids_and_modes_only(
     await cli.serve(scoped)
 
     [start] = [r for r in caplog.records if r.getMessage() == "starting the MCP server over stdio"]
-    assert start.scope == ["shelf:3=write", "book:12=read"]  # type: ignore[attr-defined]
+    assert start.scope == ["shelf:3=rcu", "book:12=r"]  # type: ignore[attr-defined]
     shelf_reads = [r for r in caplog.records if getattr(r, "shelf_id", None) == 3]
     assert [r.count for r in shelf_reads] == [2]  # type: ignore[attr-defined]
     logged = " ".join(str(r.__dict__) for r in caplog.records)
@@ -503,8 +518,9 @@ async def test_serve_logs_no_scope_when_unset(
 
 
 ALLOW_DELETE_IGNORED = (
-    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect while BOOKSTACK_MCP_SCOPE is set; deletes "
-    "are allowed only where a scope entry is delete, such as book:12=delete"
+    "BOOKSTACK_MCP_ALLOW_DELETE=true has no effect with a grant (BOOKSTACK_MCP_GRANT or "
+    "BOOKSTACK_MCP_SCOPE); deletes are allowed only where an entry allows them, such as "
+    "book:12=rcud in BOOKSTACK_MCP_GRANT or book:12=delete in BOOKSTACK_MCP_SCOPE"
 )
 
 
@@ -863,6 +879,38 @@ def test_http_transport_refuses_to_start_without_issuer_and_public_url(
     assert served == []
 
 
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "https://mcp.example.com/mcp",
+        "https://mcp.example.com?tenant=1",
+        "https://mcp.example.com#top",
+        "https://admin@mcp.example.com",
+    ],
+)
+def test_the_web_ui_refuses_a_public_url_that_is_no_plain_origin(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    public_url: str,
+) -> None:
+    """Browsers send the origin alone; a public URL with more would refuse every UI form."""
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", public_url)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    served: list[str] = []
+    monkeypatch.setattr(cli, "serve", lambda _settings: served.append("serve"))
+
+    assert run_main([]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "BOOKSTACK_MCP_PUBLIC_URL" in captured.err
+    assert served == []
+
+
 async def test_serve_over_http_with_oauth_and_health(
     env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -910,6 +958,162 @@ async def test_serve_over_http_with_oauth_and_health(
     assert start.listen == "127.0.0.1:8123"  # type: ignore[attr-defined]
 
 
+def _route_paths(mcp: FastMCP) -> set[str]:
+    return {getattr(route, "path", "") for route in mcp._get_additional_http_routes()}
+
+
+async def test_serve_over_http_opens_the_store_for_grant_tokens(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    db_path = tmp_path / "store.sqlite3"
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db_path))
+    runs: list[FastMCP] = []
+    closed: list[Store] = []
+    close = Store.close
+
+    async def record_close(self: Store) -> None:
+        closed.append(self)
+        await close(self)
+
+    async def record_http(self: FastMCP, **_kwargs: Any) -> None:
+        assert closed == []  # open while the server runs
+        runs.append(self)
+
+    monkeypatch.setattr(FastMCP, "run_http_async", record_http)
+    monkeypatch.setattr(Store, "close", record_close)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+
+    await cli.serve(Settings.load())
+
+    [mcp] = runs
+    assert isinstance(mcp.auth, KeycloakAuthProvider)
+    assert isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+    assert "/admin/login" in _route_paths(mcp)  # the web UI comes with the store
+    assert db_path.exists()
+    assert len(closed) == 1
+    [opened] = [r for r in caplog.records if r.getMessage() == "accounts store opened"]
+    assert opened.count == 0  # type: ignore[attr-defined]
+    [warning] = [r for r in caplog.records if "no admin account yet" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+
+
+async def test_serve_writes_pending_last_uses_before_closing_the_store(
+    env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    order: list[str] = []
+    close = Store.close
+
+    async def record_close(self: Store) -> None:
+        order.append("close")
+        await close(self)
+
+    async def slow_touch(self: Store, grant_id: int) -> None:
+        await asyncio.sleep(0.05)
+        order.append(f"touch {grant_id}")
+
+    async def stop_with_a_write_pending(self: FastMCP, **_kwargs: Any) -> None:
+        assert self.auth is not None
+        verifier = self.auth.token_verifier
+        assert isinstance(verifier, GrantTokenVerifier)
+        verifier._touch(7)  # a token accepted just before the server stops
+
+    monkeypatch.setattr(FastMCP, "run_http_async", stop_with_a_write_pending)
+    monkeypatch.setattr(Store, "close", record_close)
+    monkeypatch.setattr(Store, "touch_grant", slow_touch)
+    use_handler(monkeypatch, scoped_handler())
+
+    await cli.serve(Settings.load())
+
+    assert order == ["touch 7", "close"]
+
+
+async def test_serve_over_http_without_a_store_takes_no_grant_tokens(
+    env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    runs: list[FastMCP] = []
+
+    async def record_http(self: FastMCP, **_kwargs: Any) -> None:
+        runs.append(self)
+
+    monkeypatch.setattr(FastMCP, "run_http_async", record_http)
+    use_handler(monkeypatch, scoped_handler())
+
+    await cli.serve(Settings.load())
+
+    [mcp] = runs
+    assert isinstance(mcp.auth, KeycloakAuthProvider)
+    assert not isinstance(mcp.auth.token_verifier, GrantTokenVerifier)
+    assert not any(path.startswith("/admin") for path in _route_paths(mcp))
+
+
+def test_a_store_that_cannot_be_opened_stops_startup(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    for name, value in HTTP_ENV.items():
+        monkeypatch.setenv(name, value)
+    db_path = tmp_path / "store.sqlite3"
+    db_path.touch(mode=0o600)
+    os.chmod(db_path, 0o644)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db_path))
+
+    async def no_http(self: FastMCP, **_kwargs: Any) -> None:
+        raise AssertionError("the server must not start")
+
+    monkeypatch.setattr(FastMCP, "run_http_async", no_http)
+    use_handler(monkeypatch, scoped_handler())
+
+    assert run_main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "0600" in captured.err
+
+
+def test_a_store_error_while_serving_is_not_called_an_open_failure(
+    env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def failing_serve(_settings: Settings) -> None:
+        raise StoreError("the store is closed")
+
+    monkeypatch.setattr(cli, "serve", failing_serve)
+
+    assert run_main([]) == 2
+    err = capsys.readouterr().err
+    assert "accounts store error: the store is closed" in err
+    assert "could not be opened" not in err
+
+
+async def test_serve_over_stdio_ignores_the_store(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    async def no_stdio(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(FastMCP, "run_stdio_async", no_stdio)
+    use_handler(monkeypatch, scoped_handler())
+    caplog.set_level(logging.INFO)
+    db_path = tmp_path / "store.sqlite3"
+
+    await cli.serve(settings().model_copy(update={"db_path": db_path}))
+
+    assert not db_path.exists()
+    [warning] = [r for r in caplog.records if "BOOKSTACK_MCP_DB_PATH" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+
+
 def test_health_check_is_not_held_up_by_a_low_rate_limit(
     env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -952,3 +1156,109 @@ def test_check_names_the_http_transport(
     err = capsys.readouterr().err
     assert "Transport: http at https://mcp.example.com/mcp" in err
     assert "OAuth issuer: https://keycloak.example.com/realms/team" in err
+
+
+def test_check_reports_the_accounts_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "store.sqlite3"
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/x")
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    err = capsys.readouterr().err
+    assert f"Accounts store: {db} (store file not created yet; created at startup)" in err
+    assert not db.exists()
+    assert "no effect over stdio" not in err
+
+
+def test_check_reports_an_existing_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from bookstack_mcp.accounts.store import Store
+
+    db = tmp_path / "store.sqlite3"
+
+    async def create() -> None:
+        await (await Store.open(db)).close()
+
+    asyncio.run(create())
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert (
+        f"Accounts store: {db} (schema {len(MIGRATIONS)}, 0 users, no admin: run bookstack-mcp"
+        " admin create)" in capsys.readouterr().err
+    )
+
+
+def test_check_leaves_an_old_schema_alone(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    db = tmp_path / "store.sqlite3"
+    db.touch(mode=0o600)
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert (
+        f"schema 0; this version migrates to {len(MIGRATIONS)} at startup"
+        in capsys.readouterr().err
+    )
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
+
+
+def test_check_fails_for_a_newer_schema(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    db = tmp_path / "store.sqlite3"
+    db.touch(mode=0o600)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA user_version = 99")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(db))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 1
+    assert "newer" in capsys.readouterr().err
+
+
+def test_check_warns_that_the_store_has_no_effect_over_stdio(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 0
+    assert "Warning: BOOKSTACK_MCP_DB_PATH has no effect over stdio" in capsys.readouterr().err
+
+
+def test_check_fails_for_an_unusable_store(
+    env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "nope" / "store.sqlite3"))
+    use_handler(monkeypatch, ok_handler)
+    assert run_main(["check"]) == 1
+    assert "Check failed:" in capsys.readouterr().err

@@ -8,8 +8,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Harald Nezbeda", email = "hn@nezhar.com" }]
 dependencies = [
+    "argon2-cffi>=25.1,<26",
     "fastmcp==4.1.4",
     "httpx2>=2.16,<3",
+    "jinja2>=3.1.6,<4",
     "pydantic>=2.12,<3",
     "pydantic-settings>=2.6,<3",
     "python-dotenv>=1.0,<2",
@@ -51,6 +53,8 @@ extend-immutable-calls = ["bookstack_mcp.tools.CurrentDeps", "fastmcp.dependenci
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
+# Fixtures imported from `http_helpers` by name, which the tests' parameters then shadow.
+"tests/protocol/test_{http,grant_tokens,ui_admin,ui_auth,ui_grants,ui_tree}.py" = ["S101", "F811"]
 
 [tool.mypy]
 strict = true

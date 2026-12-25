@@ -100,7 +100,7 @@ async def add_comment(
                 "Give archived with archive_comment_id: true to archive the thread, false to "
                 "unarchive it."
             )
-        page = await deps.scope.page(page_id, write=True)
+        page = await deps.scope.page(page_id, need="u")
         return await _archive(deps, page, page_id, archive_comment_id, archived)
     if archived is not None:
         raise ToolError("archived needs archive_comment_id, the id of the thread to change.")
@@ -113,7 +113,7 @@ async def add_comment(
     if not body_html:
         raise ToolError("text is empty: give the comment's text.")
 
-    page = await deps.scope.page(page_id, write=True)
+    page = await deps.scope.page(page_id, need="u")
     active, archived_threads = comment_tree(page)
     if reply_to is not None and reply_to not in {
         node.local_id for node, _ in walk([*active, *archived_threads])

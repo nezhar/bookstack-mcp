@@ -6,6 +6,7 @@ BookStack is faked here; what BookStack returns is proven in tests/integration/t
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -17,6 +18,9 @@ import pytest
 from fastmcp import Client
 from mcp_types import BlobResourceContents, EmbeddedResource, TextContent
 
+from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.config import GrantEntry
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools import export as export_module
 from bookstack_mcp.tools.export import SCOPE_CHECK_MAX_READS, export
 
@@ -713,7 +717,7 @@ async def test_a_chapter_or_book_export_without_page_ids_is_refused_under_a_scop
     message = await error(server, kind=kind, id=item_id, format=fmt, offset=offset)
 
     assert message.startswith(
-        f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in "
+        f"Export refused: while this server has a grant, a {kind} is exported only in "
         f'format "html". Its "{fmt}" export does not show which pages it holds'
     )
     assert f'Use format "html" for the {kind}' in message
@@ -1063,7 +1067,7 @@ async def test_too_many_pages_to_check_are_refused_before_reading_them(
 
     message = await error(server, kind="book", id=3, format="html")
 
-    assert message.startswith("Export refused: while BOOKSTACK_MCP_SCOPE is set")
+    assert message.startswith("Export refused: while this server has a grant")
     assert f"covers more than {SCOPE_CHECK_MAX_READS} pages" in message
     assert not [r for r in library.requests if r.url.path.startswith("/api/pages/")]
 
@@ -1424,3 +1428,111 @@ async def test_slow_export_is_requested_once(
 
     assert "BookStack took too long to make this export, so it was not asked again" in message
     assert [r.url.path for r in library.requests].count("/api/pages/1/export/pdf") == 1
+
+
+# -- a grant hiding pages or chapters inside --------------------------------------------------
+
+
+def grant_scope(client: BookStackClient, *entries: tuple[str, int, str]) -> Scope:
+    return Scope(
+        [
+            GrantEntry.model_validate({"kind": kind, "id": item_id, "rights": set(rights)})
+            for kind, item_id, rights in entries
+        ],
+        client,
+    )
+
+
+@pytest.fixture
+def hiding(library: FileFakeBookStack) -> FileFakeBookStack:
+    """`library` with page 42 in book 3, page 43 in chapter 5 and the empty chapter 6."""
+    library.add(
+        "GET",
+        "/api/chapters/6",
+        {"id": 6, "book_id": 3, "name": "Empty", "slug": "empty", "book_slug": "manual", **ABOUT},
+    )
+    library.add("GET", "/api/pages/42", page(42, name="Salaries", slug="salaries"))
+    library.add("GET", "/api/pages/43", page(43, chapter_id=5))
+    return library
+
+
+@pytest.mark.parametrize(
+    ("kind", "item_id", "entries", "hidden"),
+    [
+        pytest.param("book", 3, [("page", 42, "")], "page 42", id="book-page"),
+        pytest.param("book", 3, [("chapter", 6, "")], "chapter 6", id="book-chapter"),
+        pytest.param("chapter", 5, [("page", 43, "")], "page 43", id="chapter-page"),
+        pytest.param("chapter", 5, [("chapter", 5, "r"), ("page", 43, "")], "page 43", id="own"),
+    ],
+)
+async def test_export_holding_a_page_or_chapter_the_grant_hides_is_refused(
+    make_server: MakeServer,
+    hiding: FileFakeBookStack,
+    bookstack_client: BookStackClient,
+    kind: str,
+    item_id: int,
+    entries: list[tuple[str, int, str]],
+    hidden: str,
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), *entries)
+    server = make_server(tools=[export], scope=scope, **FILES)
+    message = await error(server, kind=kind, id=item_id, format="html")
+    assert message.startswith(
+        f"{kind.capitalize()} {item_id} cannot be exported: it holds an item the "
+        "server's grant hides"
+    )
+    assert hidden.split()[1] not in message.replace(f"{kind.capitalize()} {item_id}", "")
+    assert "one by one" in message
+    assert exports(hiding) == []
+
+
+async def test_export_without_hidden_items_goes_through_under_item_entries(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("page", 9999, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    result = await call(server, kind="book", id=3, format="html")
+    assert result.structured_content["content"] == "html of /api/books/3"
+
+
+async def test_chapters_the_export_trusts_are_the_ones_checked_against_the_grant(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    """A hidden chapter moved into the book after the first chapter list must not be trusted."""
+    answers = 0
+
+    def chapters(request: httpx2.Request) -> dict[str, Any]:
+        nonlocal answers
+        answers += 1
+        rows = hiding.list_items(request)
+        if answers == 1:
+            rows["data"] = [row for row in rows["data"] if row["id"] != 6]
+            rows["total"] = len(rows["data"])
+        return rows
+
+    hiding.add("GET", "/api/chapters", chapters)
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("chapter", 6, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    message = await error(server, kind="book", id=3, format="html")
+    assert "chapter" in message or "changed" in message
+
+
+async def test_chapters_of_a_book_are_listed_once_before_and_once_after_the_export(
+    make_server: MakeServer, hiding: FileFakeBookStack, bookstack_client: BookStackClient
+) -> None:
+    scope = grant_scope(bookstack_client, ("book", 3, "r"), ("page", 9999, ""))
+    server = make_server(tools=[export], scope=scope, **FILES)
+    await call(server, kind="book", id=3, format="html")
+    listed = [r for r in hiding.requests if r.url.path == "/api/chapters" and r.method == "GET"]
+    assert len(listed) == 2
+
+
+async def test_chapter_export_leaves_the_slug_of_a_book_the_grant_hides_out(
+    make_server: MakeServer, library: FileFakeBookStack
+) -> None:
+    server = make_server(tools=[export], grant="chapter:5=r", **FILES)
+    result = await call(server, kind="chapter", id=5, format="html")
+    assert not result.is_error, result.content
+    out = result.structured_content
+    assert out["url"] == ""
+    assert "manual" not in json.dumps(out)

@@ -61,6 +61,9 @@ ALLOWED_FIELDS: frozenset[str] = frozenset(
         "listen",
         "public_url",
         "issuer",
+        "action",
+        "user_id",
+        "grant_id",
     }
 )
 

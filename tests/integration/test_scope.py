@@ -385,9 +385,12 @@ async def test_writes_to_the_read_book_fail_clearly(
                 mcp, "create_page", name="New", chapter_id=library.read_chapter, markdown="x"
             ),
         ]
-    for message in messages:
-        assert message.startswith(f"Book {library.read_book} is read-only for this server")
+    for message in messages[:5]:
+        assert message.startswith(f"Book {library.read_book} does not allow update on this server")
         assert "Nothing was written" in message
+    for message in messages[5:]:
+        assert message.startswith(f"Book {library.read_book} does not allow create on this server")
+        assert "Nothing was created" in message
 
     after = stored(admin_client, library.read_page)
     assert (after["markdown"], after["name"], after["revision_count"]) == (
@@ -424,8 +427,8 @@ async def test_writes_outside_the_scope_fail(
         )
     assert outside == missing
     assert SECRET not in outside
-    assert named.startswith(f"Book {library.outside_book} is not in this server's scope")
-    assert moved.startswith(f"Book {library.outside_book} is not in this server's scope")
+    assert named.startswith(f"Book {library.outside_book} is not in this server's grant")
+    assert moved.startswith(f"Book {library.outside_book} is not in this server's grant")
     assert into_chapter == missing_chapter
     assert "4711" in stored(admin_client, library.outside_page)["raw_html"]
     assert stored(admin_client, library.write_page)["book_id"] == library.write_book

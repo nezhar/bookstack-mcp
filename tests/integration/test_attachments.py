@@ -345,7 +345,7 @@ async def test_scope_writes(
     async with _mcp(bookstack, scope=f"book:{library.read_book}=read") as mcp:
         names = {t.name for t in await mcp.list_tools()}
 
-    assert read_only.startswith(f"Book {library.read_book} is read-only for this server")
+    assert read_only.startswith(f"Book {library.read_book} does not allow update on this server")
     assert outside == missing
     assert [a["id"] for a in _attachments(admin_client, library.read_page)] == [
         library.read_attachment

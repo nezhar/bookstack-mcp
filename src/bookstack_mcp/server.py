@@ -1,4 +1,4 @@
-"""The FastMCP app: tool registration, toolsets, read-only mode, scope and version gating.
+"""The FastMCP app: tool registration, toolsets, read-only mode, grant and version gating.
 
 `build_server` registers every `ToolSpec` (from `bookstack_mcp.tools`, or the ones passed in)
 through `register_tool`, and the resources and prompts (`bookstack_mcp.resources`,
@@ -7,15 +7,25 @@ visibility filters, in this order (a later filter wins):
 
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
-3. `mcp.disable(tags={"destructive"})` unless deletes are possible (`Scope.grants_delete`): a
-   `BOOKSTACK_MCP_SCOPE` entry allows `delete`, or, without a scope,
+3. `mcp.disable(names=scope_hidden(specs, scope))`: the destructive tools unless deletes are
+   possible (`Scope.grants_delete`): a grant entry allows `d` (`BOOKSTACK_MCP_GRANT`, or
+   `delete` in its shorthand `BOOKSTACK_MCP_SCOPE`), or, without a grant,
    `BOOKSTACK_MCP_ALLOW_DELETE=true`.
-4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
-   `mcp.disable(tags={"write"})` when no entry allows writing.
+4. In the same `scope_hidden` set, while a grant is set (`BOOKSTACK_MCP_GRANT` or
+   `BOOKSTACK_MCP_SCOPE`): the `instance_wide` tools, the write tools that are not
+   destructive when no entry allows creating or updating (`Scope.grants_write`; step 3
+   decides for the destructive ones), and the `hidden_by_shorthand` tools when the grant
+   comes from `BOOKSTACK_MCP_SCOPE` (`Scope.variable`).
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
+6. `GrantVisibility`, the first middleware, for a request with a grant token only: hides
+   `scope_hidden(specs, request scope)` from that request's `tools/list` (and so from the
+   prompts) and refuses a call of one as FastMCP refuses an unknown tool. Steps 1 to 5 apply
+   underneath, so such a request sees at most what every other request sees.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
-the lifespan context and `CurrentDeps()` injects, as a snapshot for each call.
+the lifespan context and `CurrentDeps()` injects, as a snapshot for each call; for a request
+with a grant token, its scope is narrowed to the grant and its issuer's allowance
+(`tools._base.request_deps`).
 
 When BookStack did not tell its version at startup, the server runs with the oldest supported
 one and, given `late_system`, asks again in the background without holding up the handshake.
@@ -30,12 +40,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 import mcp_types as mt
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import NotFoundError
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms import Visibility
@@ -43,13 +54,14 @@ from fastmcp.tools import Tool, ToolResult
 from mcp.server.connection import Connection
 
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.tokens import request_grant
 from bookstack_mcp.client import BookStackClient, Features, SystemInfo
 from bookstack_mcp.config import Settings
 from bookstack_mcp.prompts import register_prompts
 from bookstack_mcp.resources import register_resources
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.tools import Deps, ToolSpec, discover_tools, tool_call
-from bookstack_mcp.tools._base import DEPS_KEY
+from bookstack_mcp.tools._base import DEPS_KEY, get_deps
 
 __all__ = [
     "INSTRUCTIONS",
@@ -57,12 +69,14 @@ __all__ = [
     "SERVER_NAME",
     "SUPPORTED_RELEASES",
     "SUPPORTED_VERSIONS",
+    "GrantVisibility",
     "LateSystem",
     "LenientArguments",
     "ToolListAnnouncer",
     "VersionGate",
     "build_server",
     "register_tool",
+    "scope_hidden",
 ]
 
 logger = logging.getLogger(__name__)
@@ -145,7 +159,11 @@ def build_server(
         version=__version__,
         lifespan=lifespan,
         auth=auth,
-        middleware=[LenientArguments(), *([announcer] if announcer is not None else [])],
+        middleware=[
+            GrantVisibility(specs),
+            LenientArguments(),
+            *([announcer] if announcer is not None else []),
+        ],
         on_duplicate="error",
         # Unexpected exceptions reach the model as a generic error; expected ones are
         # already ToolErrors (see tools._base.to_tool_error) and pass through unmasked.
@@ -159,14 +177,9 @@ def build_server(
     mcp.enable(tags={t.value for t in settings.toolsets}, only=True)
     if settings.read_only:
         mcp.disable(tags={"write"})
-    if not scope.grants_delete:
-        mcp.disable(tags={"destructive"})
-    if scope.active:
-        instance_wide = {spec.name for spec in specs if spec.instance_wide}
-        if instance_wide:
-            mcp.disable(names=instance_wide)
-        if not scope.grants_write:
-            mcp.disable(tags={"write"})
+    hidden = scope_hidden(specs, scope)
+    if hidden:
+        mcp.disable(names=hidden)
 
     mcp.add_transform(gate.transform)
     if gate.hidden:
@@ -175,6 +188,72 @@ def build_server(
             extra={"version": system_info.version, "tools": gate.hidden},
         )
     return mcp
+
+
+def scope_hidden(specs: Iterable[ToolSpec], scope: Scope) -> set[str]:
+    """The names of the tools `scope` hides: the destructive ones unless every layer allows
+    deleting somewhere (`Scope.grants_delete`); while a grant is active, the `instance_wide`
+    ones, the `hidden_by_shorthand` ones under `BOOKSTACK_MCP_SCOPE`, and the write tools
+    that are not destructive unless every layer allows creating or updating somewhere
+    (`Scope.grants_write`; `grants_delete` decides for the destructive ones, so `book:5=rd`
+    lists `delete_item` alone).
+
+    `build_server` hides these for the env grant, `GrantVisibility` for a request's grant."""
+    hidden: set[str] = set()
+    for spec in specs:
+        if spec.destructive and not scope.grants_delete:
+            hidden.add(spec.name)
+        if not scope.active:
+            continue
+        if spec.instance_wide:
+            hidden.add(spec.name)
+        if spec.hidden_by_shorthand and scope.variable == "BOOKSTACK_MCP_SCOPE":
+            # The shorthand's modes give c on shelves, which create_book would read as leave
+            # to create books there; BOOKSTACK_MCP_SCOPE never allowed that.
+            hidden.add(spec.name)
+        if spec.write and not spec.destructive and not scope.grants_write:
+            hidden.add(spec.name)
+    return hidden
+
+
+class GrantVisibility(Middleware):
+    """For a request under a grant token, hide the tools its scope hides (`scope_hidden` on
+    `request_deps`'s scope) from `tools/list`, which prompts list too, and refuse a call of
+    one exactly as FastMCP refuses an unknown tool. The server-level filters (toolsets,
+    read-only mode, the env grant, the version) apply underneath, so a grant request sees at
+    most the tools every other request sees. Requests without a grant token pass untouched.
+
+    Errors are not caught: a grant request whose scope cannot be built fails."""
+
+    def __init__(self, specs: Sequence[ToolSpec]) -> None:
+        self._specs = list(specs)
+
+    def _hidden(self) -> set[str] | None:
+        """The names hidden for this request; None without a grant token."""
+        if request_grant() is None:
+            return None
+        return scope_hidden(self._specs, get_deps().scope)
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        tools = await call_next(context)
+        hidden = self._hidden()
+        if not hidden:
+            return tools
+        return [tool for tool in tools if tool.name not in hidden]
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        hidden = self._hidden()
+        if hidden and context.message.name in hidden:
+            raise NotFoundError(f"Unknown tool: {context.message.name!r}")
+        return await call_next(context)
 
 
 async def _learn_version(

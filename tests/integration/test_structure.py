@@ -138,6 +138,26 @@ async def test_viewer_gets_a_permission_error(
 # -- create_book and create_chapter ----------------------------------------------------
 
 
+async def test_create_book_on_a_shelf(
+    bookstack: BookStackInstance,
+    admin_client: httpx2.Client,
+    cleanup: Callable[[str, int], None],
+) -> None:
+    existing = new_book(admin_client, cleanup, "on-shelf")
+    shelf = create(
+        admin_client, "/shelves", name=f"it-shelf-{uuid.uuid4().hex[:8]}", books=[existing]
+    )
+    cleanup("shelves", shelf)
+    async with _mcp(bookstack) as mcp:
+        book = await call(
+            mcp, "create_book", name=f"it-shelved-{uuid.uuid4().hex[:8]}", shelf_id=shelf
+        )
+    cleanup("books", book["book_id"])
+    assert book["shelf_id"] == shelf
+    assert book["notes"] == []
+    assert sorted(shelf_books(admin_client, shelf)) == sorted([existing, book["book_id"]])
+
+
 async def test_create_book_and_chapter(
     bookstack: BookStackInstance,
     admin_client: httpx2.Client,
@@ -170,6 +190,7 @@ async def test_create_book_and_chapter(
         "book_id": stored["id"],
         "name": name,
         "url": f"{bookstack.base_url}/books/{stored['slug']}",
+        "shelf_id": None,
         "notes": [],
     }
     stored_chapter = get(admin_client, f"/chapters/{chapter['chapter_id']}")
@@ -555,17 +576,29 @@ async def test_scope_refuses_writes_it_does_not_allow(
             ),
         }
 
+    # Under the BOOKSTACK_MCP_SCOPE shorthand create_book stays hidden: creating books on a
+    # shelf needs a BOOKSTACK_MCP_GRANT entry with c on it.
     assert "create_book" not in listed
     assert {"create_chapter", "update_item"} <= listed
     assert "create_book" in create_book
     found = _expect(api(admin_client, "GET", "/books", params={"filter[name]": name}), 200)
     assert found["data"] == []
+    creating = {"chapter in read book", "move to read"}
     for what, message in refused.items():
-        assert " is read-only for this server" in message, what
-        assert "Nothing was written" in message, what
+        if what in creating:
+            assert " does not allow create on this server" in message, what
+            assert "Nothing was created" in message, what
+        else:
+            assert " does not allow update on this server" in message, what
+            assert "Nothing was written" in message, what
     for what, message in outside.items():
-        assert " is not in this server's scope" in message, what
-        assert "Nothing was written" in message, what
+        assert " is not in this server's grant" in message, what
+        if what in {"chapter outside", "move outside"}:
+            assert " cannot create there. Nothing was created" in message, what
+        elif what == "shelf outside":
+            assert " cannot update it. Nothing was written" in message, what
+        else:
+            assert " cannot update there. Nothing was written" in message, what
     assert get(admin_client, f"/chapters/{scoped.read_chapter}")["name"] == "R"
     for book_id in (scoped.read_book, scoped.pinned, scoped.outside_book):
         assert get(admin_client, f"/books/{book_id}")["name"].startswith("it-")
@@ -602,6 +635,6 @@ async def test_scope_allows_writes_and_follows_the_shelf(
     assert shelf_books(admin_client, shelf) == [scoped.pinned, scoped.write_book]
     assert [b["id"] for b in shelf_out["books"]] == [scoped.pinned, scoped.write_book]
     assert shelf_out["verified"] is True
-    assert gone.startswith(f"Book {scoped.on_shelf} is not in this server's scope")
+    assert gone.startswith(f"Book {scoped.on_shelf} is not in this server's grant")
     assert get(admin_client, f"/books/{scoped.on_shelf}")["name"] == "On it"
     assert still["verified"] is True

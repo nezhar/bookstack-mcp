@@ -20,19 +20,24 @@ import io
 import json
 import logging
 import re
+import time
 import urllib.parse
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
 from fastmcp import FastMCP
 
+from bookstack_mcp.accounts.store import Store
+from bookstack_mcp.accounts.tokens import new_grant_token, token_hash
 from bookstack_mcp.client import BookStackClient, SystemInfo, endpoints
 from bookstack_mcp.client.version import Features
-from bookstack_mcp.config import Settings
+from bookstack_mcp.config import Settings, parse_grant
 from bookstack_mcp.logs import setup_logging
+from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import ToolSpec
 
@@ -181,19 +186,70 @@ MakeServer = Callable[..., FastMCP[Any]]
 def make_server(bookstack_client: BookStackClient, registry_check: RegistryCheck) -> MakeServer:
     """`make_server(tools=[...], version="v26.05.5", read_only=True, ...)`.
 
-    Keyword arguments other than `tools` and `version` are settings fields. `version` also
-    sets what `registry_check` allows.
+    Keyword arguments other than `tools` and `version` are settings fields; `scope` may
+    also be a built `Scope`, used as it is. `version` also sets what `registry_check` allows.
     """
 
     def factory(
-        *, tools: Sequence[ToolSpec], version: str = VERSION, **settings: Any
+        *,
+        tools: Sequence[ToolSpec],
+        version: str = VERSION,
+        scope: Scope | str | None = None,
+        **settings: Any,
     ) -> FastMCP[Any]:
         registry_check.features = Features.from_version(version)
+        if scope is not None and not isinstance(scope, Scope):
+            settings["scope"] = scope  # the BOOKSTACK_MCP_SCOPE text
+            scope = None
         return build_server(
-            make_settings(**settings), bookstack_client, system_info(version), tools=tools
+            make_settings(**settings),
+            bookstack_client,
+            system_info(version),
+            tools=tools,
+            scope=scope,
         )
 
     return factory
+
+
+MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
+MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_BOOK = {"error": {"code": 404, "message": "The requested resource could not be found."}}
+MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
+SECRET = "Quarterly salaries"  # noqa: S105 - page text that must not leak
+
+
+def page(page_id: int, book_id: int, **fields: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "id": page_id,
+        "name": f"{SECRET} {page_id}",
+        "book_id": book_id,
+        "chapter_id": 0,
+        "editor": "markdown",
+        "markdown": f"{SECRET}: the content of page {page_id}.",
+        "raw_html": "",
+        "html": "",
+        "updated_at": "2026-10-01T10:00:00.000000Z",
+        "revision_count": 1,
+        "tags": [],
+    }
+    body.update(fields)
+    return body
+
+
+@pytest.fixture
+def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
+    """Shelf 7 holds book 3; pages 10, 20, 30 and 90 live in books 1, 2, 3 and 9."""
+    fake_bookstack.add("GET", "/api/shelves/7", {"id": 7, "books": [{"id": 3, "name": "C"}]})
+    for page_id, book_id in ((10, 1), (20, 2), (30, 3), (90, 9)):
+        fake_bookstack.add("GET", f"/api/pages/{page_id}", page(page_id, book_id))
+    fake_bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
+    fake_bookstack.add("GET", "/api/chapters/11", {"id": 11, "book_id": 1, "name": "Ch"})
+    fake_bookstack.add("GET", "/api/chapters/91", {"id": 91, "book_id": 9, "name": SECRET})
+    fake_bookstack.add("GET", "/api/chapters/99", MISSING_CHAPTER, status=404)
+    fake_bookstack.add("GET", "/api/books/99", MISSING_BOOK, status=404)
+    fake_bookstack.add("GET", "/api/shelves/99", MISSING_SHELF, status=404)
+    return fake_bookstack
 
 
 @pytest.fixture
@@ -212,3 +268,59 @@ def json_logs() -> Iterator[Callable[[], list[dict[str, Any]]]]:
     yield read
     root.handlers[:] = handlers
     root.setLevel(level)
+
+
+class StoreClock:
+    """The store's clock in protocol tests: real time at the start (the SDK checks a token's
+    `expires_at` against `time.time()`), moved on by tests that need time to pass."""
+
+    def __init__(self) -> None:
+        self.now = int(time.time())
+
+    def __call__(self) -> int:
+        return self.now
+
+
+@pytest.fixture
+def store_clock() -> StoreClock:
+    return StoreClock()
+
+
+@pytest.fixture
+async def store(tmp_path: Path, store_clock: StoreClock) -> AsyncIterator[Store]:
+    opened = await Store.open(tmp_path / "store.sqlite3", clock=store_clock)
+    yield opened
+    await opened.close()
+
+
+IssueGrant = Callable[..., Awaitable[str]]
+
+
+@pytest.fixture
+def issue_grant(store: Store) -> IssueGrant:
+    """`await issue_grant("book:1=r", allowance="book:1=rcu", role="user")`: a user (created
+    once per name) with that allowance, a grant with those entries, issued; returns the token."""
+
+    async def factory(
+        entries: str,
+        *,
+        allowance: str | None = None,
+        role: str = "user",
+        username: str = "bob",
+        days: int = 30,
+    ) -> str:
+        user = await store.user_by_name(username) or await store.create_user(
+            username,
+            "unused-hash",
+            role=role,  # type: ignore[arg-type]
+            must_change_password=False,
+        )
+        if allowance is not None:
+            await store.set_allowance(user.id, parse_grant(allowance), {}, by=None)
+        grant = await store.create_grant(user.id, "test")
+        await store.set_grant_entries(grant.id, parse_grant(entries), {})
+        token = new_grant_token()
+        await store.issue_token(grant.id, token_hash(token), expires_at=store.now() + days * 86400)
+        return token
+
+    return factory

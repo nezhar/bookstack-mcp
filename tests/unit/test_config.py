@@ -605,6 +605,7 @@ def test_unnamed_dotenv_that_is_a_directory_is_ignored(tmp_path: Path) -> None:
 
 FIELD_NAMES = {
     "SCOPE": "book:1=read",
+    "GRANT": "book:1=r",
     "read_only": "true",
     "VERIFY_TLS": "false",
     "LOG_LEVEL": "DEBUG",
@@ -624,6 +625,7 @@ def lines(values: dict[str, str]) -> str:
 def assert_defaults(settings: Settings) -> None:
     assert settings.url == "https://docs.example.com"
     assert (settings.scope, settings.read_only, settings.verify_tls) == (None, False, True)
+    assert settings.grant is None
     assert (settings.log_level, settings.host, settings.port) == ("INFO", "127.0.0.1", 8000)
 
 
@@ -823,3 +825,30 @@ def test_bad_http_transport_settings_are_named(
     assert var in error
     if len(raw.strip()) > 4:  # the message never repeats the value
         assert raw.strip() not in error
+
+
+@pytest.mark.usefixtures("base_env")
+def test_db_path_is_unset_by_default() -> None:
+    settings = Settings.load()
+    assert settings.db_path is None
+    assert settings.ui_session_minutes == 480
+
+
+@pytest.mark.usefixtures("base_env")
+def test_db_path_must_be_absolute(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", "data/store.sqlite3")
+    assert "BOOKSTACK_MCP_DB_PATH" in load_error()
+    assert "absolute" in load_error()
+
+
+@pytest.mark.usefixtures("base_env")
+def test_db_path_is_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(tmp_path / "store.sqlite3"))
+    assert Settings.load().db_path == tmp_path / "store.sqlite3"
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize("minutes", ["4", "1441", "x"])
+def test_ui_session_minutes_is_bounded(monkeypatch: pytest.MonkeyPatch, minutes: str) -> None:
+    monkeypatch.setenv("BOOKSTACK_MCP_UI_SESSION_MINUTES", minutes)
+    assert "BOOKSTACK_MCP_UI_SESSION_MINUTES" in load_error()

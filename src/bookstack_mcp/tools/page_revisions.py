@@ -4,7 +4,7 @@
 BookStack's revision API is not nested under pages: `GET /api/revisions` lists the revisions
 of every page the API user can see (filtered here by `page_id`), and `GET /api/revisions/{id}`
 reads one by its id alone, whatever page it is on, and renders it. So the page is read first,
-for the scope, and a revision is read only after the list, filtered by its id and the page's,
+for the grant, and a revision is read only after the list, filtered by its id and the page's,
 holds it: a revision of another page is never read, so how long that takes, or how it fails,
 tells nothing about it. Its content is the stored source (`markdown`, or `raw_html`): the
 read's `html` field is rendered, with page includes resolved as the API user, so it is never

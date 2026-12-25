@@ -20,6 +20,7 @@ from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._base import quote_error
+from bookstack_mcp.tools._parents import chapter_url
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
 from bookstack_mcp.tools.create_page import (
     NAME_LIMIT,
@@ -155,7 +156,7 @@ async def update_item(
         )
 
     if kind == "book":
-        await deps.scope.require(item_id, write=True)
+        await deps.scope.require(item_id, need="u")
         stored = await deps.client.put_json(BOOKS_UPDATE.path(item_id), body)
         url = deps.links.book(str(stored.get("slug", "")))
         return _result(kind, item_id, url, body, stored, [])
@@ -166,12 +167,28 @@ async def update_item(
 
 async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> UpdatedItem:
     book_id = body.get("book_id")
-    if book_id is not None:
-        await deps.scope.require(book_id, write=True)
     if deps.scope.active:
-        chapter = await deps.scope.chapter(chapter_id, write=True)
+        chapter = await deps.scope.chapter(chapter_id, need="u")
         if book_id is not None:
-            await deps.scope.require_move("chapter", chapter_id, chapter.get("book_id"), book_id)
+            await deps.scope.require_move_item("chapter", chapter, to_book=book_id, to_chapter=None)
+            if book_id != chapter.get("book_id"):
+                # The pages move along; one whose own entry withholds u, or hides it, stays.
+                pages = chapter.get("pages")
+                await deps.scope.require_contents(
+                    "chapter",
+                    chapter_id,
+                    [
+                        {
+                            **p,
+                            "type": "page",
+                            "book_id": chapter.get("book_id"),
+                            "chapter_id": chapter_id,
+                        }
+                        for p in (pages if isinstance(pages, list) else [])
+                        if isinstance(p, Mapping)
+                    ],
+                    need="u",
+                )
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
         found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
@@ -182,7 +199,7 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
                 "browse or search."
             )
     stored = await deps.client.put_json(CHAPTERS_UPDATE.path(chapter_id), body)
-    url = deps.links.chapter(str(stored.get("book_slug", "")), str(stored.get("slug", "")))
+    url = await chapter_url(deps, stored) or ""
     return _result("chapter", chapter_id, url, body, stored, [])
 
 
@@ -194,7 +211,7 @@ async def _update_shelf(
     add_books: list[int] | None,
     remove_books: list[int] | None,
 ) -> UpdatedItem:
-    deps.scope.require_shelf(shelf_id, write=True)
+    deps.scope.require_shelf(shelf_id, need="u")
     # One read-modify-write per shelf at a time in this server, so two add_books or
     # remove_books calls cannot lose each other's change. Other BookStack users can still race.
     async with deps.shelf_locks(shelf_id):
@@ -223,7 +240,7 @@ async def _new_book_list(
     add_books: list[int] | None,
     remove_books: list[int] | None,
 ) -> tuple[list[int] | None, list[str]]:
-    """The shelf's new book list (`None`: unchanged) and notes; checks the scope for it."""
+    """The shelf's new book list (`None`: unchanged) and notes; checks the grant for it."""
     notes: list[str] = []
     current: list[int] | None = None
     if (
@@ -245,7 +262,7 @@ async def _new_book_list(
             notes.append(f"Books {_ids(absent)} were not on the shelf.")
         wanted = [b for b in current if b not in remove] + [b for b in add if b not in current]
     if wanted is not None and current is not None and deps.scope.active:
-        # A book joining or leaving a scoped shelf changes the scope: each needs write already,
+        # A book joining or leaving a scoped shelf changes the grant: each needs `u` already,
         # and one joining needs the shelf entry's mode too, so no write widens a book's mode.
         joining = [b for b in wanted if b not in current]
         leaving = [b for b in current if b not in wanted]
@@ -256,7 +273,7 @@ async def _new_book_list(
         for book in joining:
             await deps.scope.require_join(book, shelf_id)
         for book in leaving:
-            await deps.scope.require(book, write=True)
+            await deps.scope.require(book, need="u")
     return wanted, notes
 
 

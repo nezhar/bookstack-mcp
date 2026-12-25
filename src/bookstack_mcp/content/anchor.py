@@ -148,7 +148,7 @@ _GROUPS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # Their first newline is dropped by the HTML parser.
 _SKIP_FIRST_NEWLINE = frozenset({"pre", "listing", "textarea"})
 
-# What a page's stored source must keep to, under a scope, for the page view to show it as
+# What a page's stored source must keep to, under a grant, for the page view to show it as
 # stored. BookStack renders a page by parsing it with libxml2, resolving its includes, running
 # its content filters (APP_CONTENT_FILTERING) and HTMLPurifier, and the browser parses the
 # result again. Content made of the elements below, nested as HTML allows, with no attribute
@@ -630,9 +630,9 @@ class PageText:
 def anchor_text(page: Mapping[str, Any], *, scoped: bool) -> PageText:
     """The text to anchor quotes in, and resolve anchors against, for a page from the API.
 
-    Without a scope: the rendered `html`, as the page view shows it.
+    Without a grant: the rendered `html`, as the page view shows it.
 
-    With a scope, the rendered `html` may hold pages outside the scope, which BookStack pulls
+    With a grant, the rendered `html` may hold pages outside the grant, which BookStack pulls
     in through page includes (`{{@id}}`) as the API user. A page whose stored source
     (`raw_html`, and `markdown` for a markdown page) cannot hold an include renders nothing but
     its own content, so its rendered `html` is used. Otherwise only the stored source is used,
@@ -725,23 +725,23 @@ def find_anchor(page: PageText, quote: str) -> Anchor:
             raise AnchorError(
                 "The quote is in a part of the page that BookStack shows differently from its "
                 "stored source, or may: it removes buttons, form fields, scripts and javascript: "
-                "links, and rearranges HTML it does not allow. With BOOKSTACK_MCP_SCOPE set, a "
-                "page with includes is anchored by its stored source, and only in paragraphs, "
+                "links, and rearranges HTML it does not allow. While this server has a grant, "
+                "a page with includes is anchored by its stored source, and only in paragraphs, "
                 "headings, lists, tables and the like that BookStack shows as stored; quote "
                 "another passage, or leave out quote."
             )
         if not all(page.above_limit(e) for e in containing):
             if page.first_include is None:
                 raise AnchorError(
-                    "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted: "
+                    "While this server has a grant, only the title of this page can be quoted: "
                     "its stored source may include another page where this server cannot tell, "
                     "as it shows {{@ (how an include tag starts) outside the page's text or in "
                     "another form, or has a <meta> naming a charset, in which BookStack may read "
                     "one. Quote the title, or leave out quote."
                 )
             raise AnchorError(
-                "The quote is not above the page's first page include ({{@...}}). With "
-                "BOOKSTACK_MCP_SCOPE set, a comment on a page with includes can only be anchored "
+                "The quote is not above the page's first page include ({{@...}}). While "
+                "this server has a grant, a comment on a page with includes can only be anchored "
                 "to text above the include, outside the paragraph holding it, and only when the "
                 "HTML up to the include is regular: no comments, scripts or <meta> tags, and "
                 "every element closed by its own end tag. Quote a passage from there, or leave "

@@ -336,7 +336,7 @@ async def test_read_only_book_refuses_before_writing(
         await error(srv, page_id=6, archive_comment_id=10, archived=True),
     ]
     for message in messages:
-        assert message.startswith("Book 1 is read-only for this server")
+        assert message.startswith("Book 1 does not allow update on this server")
     assert writes(bookstack) == []
 
 
@@ -419,7 +419,7 @@ async def test_quotes_in_text_bookstack_filters_out_are_refused(
     assert writes(bookstack) == []
 
 
-TITLE_ONLY = "With BOOKSTACK_MCP_SCOPE set, only the title of this page can be quoted"
+TITLE_ONLY = "While this server has a grant, only the title of this page can be quoted"
 # libxml2 2.9 (Debian bookworm, Ubuntu 24.04) switches to the charset a <meta> names when
 # BookStack renders a page, while 2.13 ignores it and saves such a page as written. In UTF-7,
 # "+AHsAewBA-90+AH0AfQ-" is "{{@90}}".

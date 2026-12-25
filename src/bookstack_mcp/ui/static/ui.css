@@ -1,0 +1,75 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1d2330;
+  --bg: #ffffff;
+  --muted: #5b6474;
+  --line: #d5d9e0;
+  --accent: #205ea6;
+  --error-bg: #fdecec;
+  --error-fg: #8a1c1c;
+  --notice-bg: #eef4fb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e4e7ec;
+    --bg: #15181e;
+    --muted: #9aa3b2;
+    --line: #333a46;
+    --accent: #7fb0ec;
+    --error-bg: #3a1717;
+    --error-fg: #f3b4b4;
+    --notice-bg: #1b2636;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+  padding: 0.5rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand { margin: 0; font-weight: 600; }
+
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
+nav ul { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin: 0; padding: 0; list-style: none; align-items: center; }
+.who { margin: 0; color: var(--muted); font-size: 0.875rem; }
+
+main { max-width: 60rem; padding: 1rem 1.5rem 3rem; }
+
+a { color: var(--accent); }
+
+form.inline { display: inline; margin: 0; }
+form.stack { display: grid; gap: 0.25rem; max-width: 24rem; }
+form.stack button { margin-top: 0.75rem; justify-self: start; }
+
+input, select, button { font: inherit; }
+input { padding: 0.375rem 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+button { padding: 0.375rem 0.875rem; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent); color: var(--bg); cursor: pointer; }
+nav button { padding: 0.125rem 0.5rem; background: transparent; color: var(--accent); }
+
+.error { padding: 0.5rem 0.75rem; border-radius: 4px; background: var(--error-bg); color: var(--error-fg); }
+.notice { padding: 0.5rem 0.75rem; border-radius: 4px; background: var(--notice-bg); }
+
+code { font-family: ui-monospace, monospace; }
+
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0.375rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+
+h2 { margin-top: 2rem; }
+select { padding: 0.375rem 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+input.token { width: 100%; font-family: ui-monospace, monospace; }
+button.danger { border-color: var(--error-fg); background: var(--error-fg); }
