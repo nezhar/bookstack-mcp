@@ -1,7 +1,8 @@
 #!/bin/sh
 # Claude Code SessionStart hook (.claude/settings.json): inside a VibePod agent container on
-# the local stack's network, start deploy/local/vibepod_forward.py in the background, so the
-# OAuth metadata's localhost:8000 and localhost:8080 reach the MCP server and Keycloak.
+# the local stack's network, start deploy/local/vibepod_forward.py in the background, so
+# bookstack-mcp.localhost:8000 also reaches the MCP server in a client that takes every name
+# under .localhost for loopback without asking Docker's DNS.
 # Anywhere else it does nothing: outside a container, without python3, when the name
 # bookstack-mcp does not resolve, or when something already listens on localhost:8000
 # (a forwarder from an earlier session, or the stack's own published port).
@@ -20,6 +21,6 @@ PY
 dir=$(cd "$(dirname "$0")" && pwd)
 log="${TMPDIR:-/tmp}/bookstack-mcp-vibepod-forward.log"
 nohup python3 -I "$dir/vibepod_forward.py" \
-    8000=bookstack-mcp:8000 8080=bookstack-keycloak:8080 \
+    8000=bookstack-mcp:8000 \
     </dev/null >>"$log" 2>&1 &
 exit 0

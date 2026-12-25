@@ -31,7 +31,15 @@ from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -502,7 +510,8 @@ class Settings(BaseSettings):
     public_url: str | None = Field(default=None, validation_alias="BOOKSTACK_MCP_PUBLIC_URL")
     """The HTTP transport's public base URL, such as `https://mcp.example.com`."""
     oauth_issuer: str | None = Field(default=None, validation_alias="BOOKSTACK_MCP_OAUTH_ISSUER")
-    """The Keycloak realm URL whose access tokens the HTTP transport accepts."""
+    """The Keycloak realm URL whose access tokens the HTTP transport accepts; `None` for the
+    built-in OAuth server (`bookstack_mcp.oauth`), which needs `db_path`."""
     oauth_audience: str | None = Field(
         default=None, min_length=1, validation_alias="BOOKSTACK_MCP_OAUTH_AUDIENCE"
     )
@@ -707,16 +716,24 @@ class Settings(BaseSettings):
 
     @field_validator("public_url", "oauth_issuer")
     @classmethod
-    def _check_tls(cls, value: str | None) -> str | None:
+    def _check_tls(cls, value: str | None, info: ValidationInfo) -> str | None:
         # Over plain http, whoever is on the path could answer the JWKS request with a key of
         # their own and sign tokens for any user; on loopback no one else is on the path.
-        if value is None:
-            return None
-        if value.startswith("http://") and not _is_loopback(urlsplit(value).hostname or ""):
-            raise ValueError(
-                "must start with https:// (http:// only for localhost, 127.0.0.0/8 or ::1)"
-            )
-        return value
+        if value is None or not value.startswith("http://"):
+            return value
+        host = urlsplit(value).hostname or ""
+        if _is_loopback(host):
+            return value
+        # A name under .localhost is loopback to browsers and OAuth clients, but a container
+        # network may give it to another container: fine for this server's own name in a local
+        # stack, not for where the signing keys come from.
+        if info.field_name == "public_url":
+            if host.endswith(".localhost"):
+                return value
+            allowed = "localhost, *.localhost, 127.0.0.0/8 or ::1"
+        else:
+            allowed = "localhost, 127.0.0.0/8 or ::1"
+        raise ValueError(f"must start with https:// (http:// only for {allowed})")
 
     @field_validator("public_url")
     @classmethod
@@ -782,20 +799,24 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_http_transport(self) -> Self:
-        if self.transport == "http":
-            missing = [
-                var
-                for var, value in (
-                    ("BOOKSTACK_MCP_OAUTH_ISSUER", self.oauth_issuer),
-                    ("BOOKSTACK_MCP_PUBLIC_URL", self.public_url),
-                )
-                if value is None
-            ]
-            if missing:
+        if self.transport != "http":
+            return self
+        if self.public_url is None:
+            raise ValueError(
+                "BOOKSTACK_MCP_TRANSPORT=http needs BOOKSTACK_MCP_PUBLIC_URL, the server's "
+                "address as clients reach it"
+            )
+        if self.oauth_issuer is None:
+            if self.db_path is None:
                 raise ValueError(
-                    f"BOOKSTACK_MCP_TRANSPORT=http needs {' and '.join(missing)}: the HTTP "
-                    "transport only serves clients with an access token from the identity "
-                    "provider"
+                    "BOOKSTACK_MCP_TRANSPORT=http needs BOOKSTACK_MCP_DB_PATH, for sign-in with "
+                    "this server's own accounts, or BOOKSTACK_MCP_OAUTH_ISSUER, for sign-in at "
+                    "Keycloak: it only serves clients with an access token"
+                )
+            if self.oauth_audience is not None or self.oauth_required_scopes:
+                raise ValueError(
+                    "BOOKSTACK_MCP_OAUTH_AUDIENCE and BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES need "
+                    "BOOKSTACK_MCP_OAUTH_ISSUER: they are about Keycloak's tokens"
                 )
         return self
 

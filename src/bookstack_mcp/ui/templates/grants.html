@@ -5,7 +5,7 @@
 {% if message %}
 {% call note("error") %}{{ message }}{% endcall %}
 {% endif %}
-<p class="hint max-w-2xl">A grant gives an MCP client a token for part of BookStack: the items you add to it, with the rights you pick, never more than you may grant yourself.</p>
+<p class="hint max-w-2xl">A grant gives an MCP client access to part of BookStack: the items you add to it, with the rights you pick, never more than you may grant yourself.</p>
 <section class="card">
 <h2 class="card-head">New grant</h2>
 <form method="post" action="/admin/grants" class="card-body">
@@ -22,14 +22,14 @@
 <div class="card overflow-x-auto">
 <table class="table">
 <thead>
-<tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">Items</th><th scope="col">Last used</th></tr>
+<tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">Items</th>{% if oauth %}<th scope="col">Clients</th>{% endif %}<th scope="col">Last used</th></tr>
 </thead>
 <tbody>
 {% for grant in grants %}
 <tr>
 <td class="min-w-40"><a class="link" href="/admin/grants/{{ grant.id }}">{{ grant.name }}</a></td>
-<td class="whitespace-nowrap">{{ state_badge(grant.state, "issued until " ~ (grant.expires_at | utc) if grant.state == "issued" else "") }}</td>
-<td>{{ grant.entries }}</td>
+<td class="whitespace-nowrap">{{ state_badge(grant.state, "issued until " ~ (grant.expires_at | utc) if grant.state == "issued" else "", grant.clients) }}</td>
+<td>{{ grant.entries }}</td>{% if oauth %}<td>{{ grant.clients }}</td>{% endif %}
 <td class="hint whitespace-nowrap">{% if grant.last_used_at %}{{ grant.last_used_at | utc }}{% else %}never{% endif %}</td>
 </tr>
 {% endfor %}
@@ -39,7 +39,7 @@
 {% else %}
 <div class="card border-dashed px-5 py-10 text-center shadow-none">
 <p class="font-medium">You have no grants yet.</p>
-<p class="hint">Name one above, then pick what it may reach and issue its token.</p>
+<p class="hint">Name one above, then pick what it may reach and connect a client to it.</p>
 </div>
 {% endif %}
 {% endblock %}

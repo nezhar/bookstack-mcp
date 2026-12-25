@@ -68,6 +68,45 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE allowances ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
     """,
+    # 4: the built-in OAuth server: registered clients, codes, connections (a client signed in
+    # to a grant) and their tokens. Codes and tokens are kept as SHA-256 hashes only.
+    """
+    CREATE TABLE oauth_clients (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      redirect_uris TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE connections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grant_id INTEGER NOT NULL REFERENCES grants(id),
+      client_id TEXT NOT NULL REFERENCES oauth_clients(id),
+      client_name TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_used_at INTEGER,
+      ended_at INTEGER
+    ) STRICT;
+    CREATE INDEX connections_grant ON connections(grant_id);
+    CREATE INDEX connections_client ON connections(client_id);
+    CREATE TABLE oauth_codes (
+      hash BLOB PRIMARY KEY,
+      client_id TEXT NOT NULL REFERENCES oauth_clients(id),
+      grant_id INTEGER NOT NULL REFERENCES grants(id),
+      redirect_uri TEXT NOT NULL,
+      challenge TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0 CHECK (used IN (0, 1)),
+      connection_id INTEGER REFERENCES connections(id)
+    ) STRICT;
+    CREATE TABLE oauth_tokens (
+      hash BLOB PRIMARY KEY,
+      connection_id INTEGER NOT NULL REFERENCES connections(id),
+      kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+      expires_at INTEGER NOT NULL,
+      used_at INTEGER
+    ) STRICT;
+    CREATE INDEX oauth_tokens_connection ON oauth_tokens(connection_id);
+    """,
 )
 
 

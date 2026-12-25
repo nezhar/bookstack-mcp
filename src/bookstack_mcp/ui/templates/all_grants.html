@@ -7,14 +7,15 @@
 <div class="card overflow-x-auto">
 <table class="table">
 <thead>
-<tr><th scope="col">Owner</th><th scope="col">Name</th><th scope="col">State</th><th scope="col">Last used</th><th scope="col"><span class="sr-only">Revoke</span></th></tr>
+<tr><th scope="col">Owner</th><th scope="col">Name</th><th scope="col">State</th>{% if oauth %}<th scope="col">Clients</th>{% endif %}<th scope="col">Last used</th><th scope="col"><span class="sr-only">Revoke</span></th></tr>
 </thead>
 <tbody>
 {% for grant in grants %}
 <tr>
 <td class="font-medium">{{ grant.owner }}</td>
 <td class="min-w-40">{% if grant.own %}<a class="link" href="/admin/grants/{{ grant.id }}">{{ grant.name }}</a>{% else %}<span class="wrap-anywhere">{{ grant.name }}</span>{% endif %}</td>
-<td class="whitespace-nowrap">{{ state_badge(grant.state, "issued until " ~ (grant.expires_at | utc) if grant.state == "issued" else "") }}</td>
+<td class="whitespace-nowrap">{{ state_badge(grant.state, "issued until " ~ (grant.expires_at | utc) if grant.state == "issued" else "", grant.clients) }}</td>
+{% if oauth %}<td>{{ grant.clients }}</td>{% endif %}
 <td class="hint whitespace-nowrap">{% if grant.last_used_at %}{{ grant.last_used_at | utc }}{% else %}never{% endif %}</td>
 <td class="text-right">{% if grant.state != "revoked" %}<form method="post" action="/admin/grants/{{ grant.id }}/revoke">
 <input type="hidden" name="csrf" value="{{ csrf }}">

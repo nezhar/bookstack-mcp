@@ -12,7 +12,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
@@ -21,6 +21,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from bookstack_mcp.accounts.store import NotAdmin, Session, User
 from bookstack_mcp.config import Settings
+from bookstack_mcp.oauth import AUTHORIZE_PATH
 from bookstack_mcp.ui import sessions
 
 if TYPE_CHECKING:
@@ -48,6 +49,7 @@ __all__ = [
     "public_origin",
     "read_form",
     "redirect",
+    "refuse_origin",
     "render",
     "run",
     "same_token",
@@ -216,6 +218,24 @@ def same_token(given: str, expected: str) -> bool:
     return hmac.compare_digest(given.encode(), expected.encode())
 
 
+def login_redirect(request: Request) -> Response:
+    """To the sign-in page, which comes back to the consent page with its query, the one page
+    a user reaches from outside; the query is only ever put after that page's own path."""
+    if request.method == "GET" and request.url.path == AUTHORIZE_PATH:
+        return redirect(f"{LOGIN_PATH}?{urlencode({'next': request.url.query})}")
+    return redirect(LOGIN_PATH)
+
+
+def refuse_origin(ui: Ui, request: Request) -> Response:
+    """The answer to a POST `check_origin` refused: 403, with the right address when the user
+    opened the UI under another host name than the public URL's."""
+    outcome(request, "refused")
+    public = ui.settings.public_url or ""
+    if request.url.hostname != urlsplit(public).hostname:
+        return error_page(ui, 403, f"Open this page at {public}/admin instead.")
+    return error_page(ui, 403)
+
+
 def redirect(path: str) -> Response:
     return RedirectResponse(path, status_code=303)
 
@@ -275,7 +295,8 @@ async def run(
         logger.error("ui request failed", extra={"action": action, "outcome": type(exc).__name__})
         outcome(request, "error")
         response = error_page(ui, 500, "Something went wrong. Try again.")
-    response.headers.update(SECURITY_HEADERS)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)  # the consent page has a policy of its own
     response.headers["Cache-Control"] = cache
     status = response.status_code
     extra: dict[str, Any] = {
@@ -309,11 +330,11 @@ def guarded(
         async def work() -> Response:
             post = request.method == "POST"
             if post and not check_origin(request, ui.settings):
-                raise HTTPException(403)
+                return refuse_origin(ui, request)
             loaded = await sessions.load(ui, request)
             if loaded is None:
                 outcome(request, "refused")
-                return redirect(LOGIN_PATH)
+                return login_redirect(request)
             session, user, id_hash = loaded
             outcome(request, "ok", user.id)
             if user.must_change_password and request.url.path not in (

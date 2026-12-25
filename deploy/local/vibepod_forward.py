@@ -1,9 +1,9 @@
 """Forward loopback ports inside a VibePod agent container to the local MCP stack.
 
 Run inside the agent container (deploy/local/vibepod-forward-hook.sh starts it at Claude
-Code session start), so `localhost:8000` and `localhost:8080` there reach the MCP server and
-Keycloak, the URLs their OAuth metadata advertises. It listens on 127.0.0.1 only and never
-reads or logs what passes through.
+Code session start), so `bookstack-mcp.localhost:8000`, the server's public URL, reaches it
+also in a client that takes names under `.localhost` for loopback. It listens on 127.0.0.1 only
+and never reads or logs what passes through.
 
 Usage: python vibepod_forward.py LISTEN_PORT=HOST:PORT [...]
 """

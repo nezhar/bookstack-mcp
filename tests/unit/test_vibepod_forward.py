@@ -91,7 +91,7 @@ def test_session_start_hook_runs_the_forwarder_script() -> None:
 
 def test_hook_forwards_only_the_stack_ports_on_loopback() -> None:
     script = (ROOT / "deploy" / "local" / "vibepod-forward-hook.sh").read_text()
-    assert "8000=bookstack-mcp:8000 8080=bookstack-keycloak:8080" in script
+    assert "8000=bookstack-mcp:8000" in script
     assert "[ -f /.dockerenv ] || exit 0" in script
     assert script.rstrip().endswith("exit 0")
 

@@ -1,21 +1,18 @@
 # Optional network attachment, layered over compose.yaml:
 #   docker compose -f compose.yaml -f compose.vibepod.yaml up --build -d
-# The external network must already exist. This does not change localhost OAuth routing;
-# see "Attach to VibePod's network" in the README before signing in from inside a pod.
+# The external network must already exist. Containers on it reach the server under the same URL
+# as the host's browser, http://bookstack-mcp.localhost:8000; see "Attach to VibePod's network"
+# in the README.
 services:
   bookstack-mcp:
     environment:
       BOOKSTACK_MCP_ALLOWED_HOSTS: ${BOOKSTACK_MCP_ALLOWED_HOSTS:-localhost},bookstack-mcp
-
-  # MCP uses network_mode: service:keycloak, so attach its shared namespace here,
-  # not a networks entry on bookstack-mcp (which Docker would reject).
-  keycloak:
     networks:
       default: {}
       vibepod:
         aliases:
           - bookstack-mcp
-          - bookstack-keycloak
+          - bookstack-mcp.localhost
 
 networks:
   vibepod:

@@ -23,7 +23,8 @@
 <p><a class="link inline-flex items-center gap-1" href="{{ href }}">{{ icon("back") }}{{ text }}</a></p>
 {% endmacro %}
 
-{% macro state_badge(state, text="") %}
+{% macro state_badge(state, text="", clients=0) %}
+{% if clients and state in ("draft", "expired") %}{% set state, text = "issued", "connected" %}{% endif %}
 <span class="badge{% if state == 'issued' %} badge-ok{% elif state == 'expired' %} badge-warn{% elif state == 'revoked' %} badge-danger{% endif %}">{{ text or state }}</span>
 {% endmacro %}
 

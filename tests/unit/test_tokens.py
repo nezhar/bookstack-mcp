@@ -214,9 +214,9 @@ async def test_last_used_is_written_at_most_once_a_minute(store: Store) -> None:
     touches: list[int] = []
     touch = store.touch_grant
 
-    async def counting(grant: int) -> None:
+    async def counting(grant: int, connection: int | None = None) -> None:
         touches.append(grant)
-        await touch(grant)
+        await touch(grant, connection)
 
     store.touch_grant = counting  # type: ignore[method-assign]
 
@@ -240,7 +240,7 @@ async def test_a_failed_last_used_write_does_not_refuse_the_token(
 ) -> None:
     token, _ = await issued(store)
 
-    async def failing(grant: int) -> None:
+    async def failing(grant: int, connection: int | None = None) -> None:
         raise StoreError("database is locked")
 
     store.touch_grant = failing  # type: ignore[method-assign]
@@ -258,7 +258,7 @@ async def test_accepting_a_token_never_waits_for_the_last_used_write(store: Stor
     release = asyncio.Event()
     started: list[int] = []
 
-    async def slow(grant: int) -> None:
+    async def slow(grant: int, connection: int | None = None) -> None:
         started.append(grant)
         await release.wait()
 
@@ -367,11 +367,11 @@ async def test_shutdown_waits_a_bounded_time_for_last_use_writes(
     import bookstack_mcp.http_transport as http_transport
 
     class Stuck:
-        async def touch_grant(self, grant_id: int) -> None:
+        async def touch_grant(self, grant_id: int, connection_id: int | None = None) -> None:
             await asyncio.Event().wait()
 
     check = verifier(Stuck(), Fallback())
-    check._touch(3)
+    check._touch(3, None)
     auth = KeycloakAuthProvider(
         realm_url="https://id.example.com/realms/r",
         base_url="https://mcp.example.com",

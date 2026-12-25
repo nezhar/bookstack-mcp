@@ -327,6 +327,7 @@ async def _allowance_save(ui: Ui, request: Request, signed: Signed) -> Response:
 async def _all_grants(ui: Ui, signed: Signed) -> Response:
     now = ui.store.now()
     names = {user.id: user.username for user in await ui.store.users()}
+    connected = await ui.connections.counts() if ui.oauth else {}
     rows = [
         {
             "id": grant.id,
@@ -336,10 +337,13 @@ async def _all_grants(ui: Ui, signed: Signed) -> Response:
             "state": grant.state(now),
             "expires_at": grant.expires_at,
             "last_used_at": grant.last_used_at,
+            "clients": connected.get(grant.id, 0),
         }
         for grant in reversed(await ui.store.all_grants())
     ]
-    return render(ui, "all_grants.html", signed=signed, title="All grants", grants=rows)
+    return render(
+        ui, "all_grants.html", signed=signed, title="All grants", grants=rows, oauth=ui.oauth
+    )
 
 
 def _audit_offset(request: Request) -> int:

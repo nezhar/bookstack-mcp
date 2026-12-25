@@ -155,8 +155,9 @@ class ReadLimit:
         self._window_s = window_s
         self._clock = clock
 
-    def take(self, user_id: int) -> bool:
-        """Whether user `user_id` may read once more now; if so, the read counts."""
+    def take(self, user_id: int | str) -> bool:
+        """Whether user `user_id` (or another key) may read once more now; if so, the read
+        counts."""
         now = self._clock()
         since = now - self._window_s
         key = str(user_id)

@@ -64,6 +64,9 @@ AUDIT_ACTIONS = frozenset(
         "grant_issued",
         "grant_rotated",
         "grant_revoked",
+        "client_connected",
+        "client_disconnected",
+        "client_token_reused",
     }
 )
 AUDIT_KEEP_S = 365 * 86400
@@ -150,6 +153,8 @@ class ActiveGrant:
     entries: tuple[GrantEntry, ...]
     allowance: tuple[GrantEntry, ...] | None
     expires_at: int
+    connection_id: int | None = None
+    """The connection whose access token this is; `None` for a grant token."""
 
 
 @dataclass(frozen=True)
@@ -368,7 +373,8 @@ class Store:
         await loop.run_in_executor(self._executor, self._conn.close)
         self._executor.shutdown(wait=True)
 
-    async def _run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+    async def run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """Run `fn` on the store's worker thread (also for `accounts.connections`)."""
         if self._closed:
             raise StoreError("the store is closed")
         return await asyncio.get_running_loop().run_in_executor(
@@ -376,7 +382,8 @@ class Store:
         )
 
     @contextmanager
-    def _tx(self, conn: sqlite3.Connection, operation: str) -> Iterator[sqlite3.Connection]:
+    def transaction(self, conn: sqlite3.Connection, operation: str) -> Iterator[sqlite3.Connection]:
+        """One transaction: committed at the end of the block, rolled back when it raises."""
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -415,7 +422,7 @@ class Store:
             raise NotAdmin
 
     @staticmethod
-    def _audit_in(
+    def audit_in(
         conn: sqlite3.Connection,
         now: int,
         actor_id: int | None,
@@ -447,7 +454,7 @@ class Store:
         def work(conn: sqlite3.Connection) -> User:
             now = self.now()
             try:
-                with self._tx(conn, "create user"):
+                with self.transaction(conn, "create user"):
                     cursor = conn.execute(
                         "INSERT INTO users (username, password_hash, role, must_change_password,"
                         " created_at) VALUES (?, ?, ?, ?, ?)",
@@ -457,7 +464,7 @@ class Store:
                     created = _user(row.fetchone())
                     if audited_by is not None:
                         self._require_admin(conn, audited_by[0])
-                        self._audit_in(
+                        self.audit_in(
                             conn,
                             now,
                             audited_by[0],
@@ -471,29 +478,29 @@ class Store:
                     raise StoreError("that user name is taken") from None
                 raise StoreError("the user was refused by the store") from None
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def user(self, user_id: int) -> User | None:
         def work(conn: sqlite3.Connection) -> User | None:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             return _user(row) if row else None
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def user_by_name(self, username: str) -> User | None:
         def work(conn: sqlite3.Connection) -> User | None:
             row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
             return _user(row) if row else None
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def users(self) -> list[User]:
-        return await self._run(
+        return await self.run(
             lambda conn: [_user(r) for r in conn.execute("SELECT * FROM users ORDER BY id")]
         )
 
     async def enabled_admins(self) -> int:
-        return await self._run(
+        return await self.run(
             lambda conn: conn.execute(
                 "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
             ).fetchone()[0]
@@ -503,13 +510,13 @@ class Store:
         self, user_id: int, password_hash: str, *, must_change_password: bool
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn, "set password"):
+            with self.transaction(conn, "set password"):
                 conn.execute(
                     "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
                     (password_hash, int(must_change_password), user_id),
                 )
 
-        await self._run(work)
+        await self.run(work)
 
     async def reset_password(
         self,
@@ -523,7 +530,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "reset password"):
+            with self.transaction(conn, "reset password"):
                 self._require_user(conn, user_id)
                 self._require_admin(conn, by)
                 conn.execute(
@@ -531,9 +538,9 @@ class Store:
                     (password_hash, int(must_change_password), user_id),
                 )
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-                self._audit_in(conn, now, by, "password_reset", f"user:{user_id}")
+                self.audit_in(conn, now, by, "password_reset", f"user:{user_id}")
 
-        await self._run(work)
+        await self.run(work)
 
     @staticmethod
     def _keep_an_admin(conn: sqlite3.Connection, user_id: int) -> None:
@@ -557,16 +564,16 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "set role"):
+            with self.transaction(conn, "set role"):
                 self._require_admin(conn, by)
                 if role != "admin":
                     self._keep_an_admin(conn, user_id)
                 else:
                     self._require_user(conn, user_id)
                 conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
-                self._audit_in(conn, now, by, "role_changed", f"user:{user_id}", role)
+                self.audit_in(conn, now, by, "role_changed", f"user:{user_id}", role)
 
-        await self._run(work)
+        await self.run(work)
 
     async def disable_user(self, user_id: int, *, by: int | None) -> int:
         """Disable a user, revoke their open grants, end their sessions and audit it
@@ -575,7 +582,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
-            with self._tx(conn, "disable user"):
+            with self.transaction(conn, "disable user"):
                 self._require_admin(conn, by)
                 self._keep_an_admin(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 1 WHERE id = ?", (user_id,))
@@ -586,25 +593,25 @@ class Store:
                     (now, by, now, user_id),
                 ).rowcount
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-                self._audit_in(
+                self.audit_in(
                     conn, now, by, "user_disabled", f"user:{user_id}", f"{revoked} grants revoked"
                 )
                 return revoked
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def enable_user(self, user_id: int, *, by: int | None = None) -> None:
         """Enable a user and audit it; their revoked grants stay revoked."""
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "enable user"):
+            with self.transaction(conn, "enable user"):
                 self._require_admin(conn, by)
                 self._require_user(conn, user_id)
                 conn.execute("UPDATE users SET disabled = 0 WHERE id = ?", (user_id,))
-                self._audit_in(conn, now, by, "user_enabled", f"user:{user_id}")
+                self.audit_in(conn, now, by, "user_enabled", f"user:{user_id}")
 
-        await self._run(work)
+        await self.run(work)
 
     # allowances
 
@@ -626,7 +633,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
-            with self._tx(conn, "set allowance"):
+            with self.transaction(conn, "set allowance"):
                 self._require_user(conn, user_id)
                 self._require_admin(conn, by)
                 row = conn.execute(
@@ -643,10 +650,10 @@ class Store:
                     " version = allowances.version + 1",
                     (user_id, _join(entries), _labels(labels), now, by),
                 )
-                self._audit_in(conn, now, by, "allowance_set", f"user:{user_id}", _join(entries))
+                self.audit_in(conn, now, by, "allowance_set", f"user:{user_id}", _join(entries))
                 return current + 1
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def allowance_record(self, user_id: int) -> Allowance:
         def work(conn: sqlite3.Connection) -> Allowance:
@@ -661,7 +668,7 @@ class Store:
                 row["version"],
             )
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def allowance(self, user_id: int) -> tuple[tuple[GrantEntry, ...], Mapping[str, str]]:
         record = await self.allowance_record(user_id)
@@ -676,7 +683,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> Grant:
             now = self.now()
-            with self._tx(conn, "create grant"):
+            with self.transaction(conn, "create grant"):
                 self._require_user(conn, owner_id)
                 held = conn.execute(
                     "SELECT COUNT(*) FROM grants WHERE owner_id = ? AND revoked_at IS NULL",
@@ -691,21 +698,21 @@ class Store:
                 )
                 if audited:
                     target = f"grant:{cursor.lastrowid}"
-                    self._audit_in(conn, now, owner_id, "grant_created", target)
+                    self.audit_in(conn, now, owner_id, "grant_created", target)
                 row = conn.execute("SELECT * FROM grants WHERE id = ?", (cursor.lastrowid,))
                 return _grant(row.fetchone())
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def grant(self, grant_id: int) -> Grant | None:
         def work(conn: sqlite3.Connection) -> Grant | None:
             row = conn.execute("SELECT * FROM grants WHERE id = ?", (grant_id,)).fetchone()
             return _grant(row) if row else None
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def grants_of(self, owner_id: int) -> list[Grant]:
-        return await self._run(
+        return await self.run(
             lambda conn: [
                 _grant(r)
                 for r in conn.execute(
@@ -715,12 +722,12 @@ class Store:
         )
 
     async def all_grants(self) -> list[Grant]:
-        return await self._run(
+        return await self.run(
             lambda conn: [_grant(r) for r in conn.execute("SELECT * FROM grants ORDER BY id")]
         )
 
     async def open_grant_count(self, owner_id: int) -> int:
-        return await self._run(
+        return await self.run(
             lambda conn: conn.execute(
                 "SELECT COUNT(*) FROM grants WHERE owner_id = ? AND revoked_at IS NULL",
                 (owner_id,),
@@ -745,7 +752,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
-            with self._tx(conn, "set grant entries"):
+            with self.transaction(conn, "set grant entries"):
                 self._require_open(conn, grant_id, version)
                 conn.execute(
                     "UPDATE grants SET entries = ?, labels = ?, updated_at = ?,"
@@ -753,7 +760,7 @@ class Store:
                     (_join(entries), _labels(labels), now, grant_id),
                 )
                 if audited_by is not None:
-                    self._audit_in(
+                    self.audit_in(
                         conn,
                         now,
                         audited_by,
@@ -763,7 +770,7 @@ class Store:
                     )
                 return self._version(conn, grant_id)
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def issue_token(
         self,
@@ -783,7 +790,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> int:
             now = self.now()
-            with self._tx(conn, "issue token"):
+            with self.transaction(conn, "issue token"):
                 self._require_open(conn, grant_id, version)
                 conn.execute(
                     "UPDATE grants SET token_hash = ?, expires_at = ?, updated_at = ?,"
@@ -794,7 +801,7 @@ class Store:
                     entries = conn.execute(
                         "SELECT entries FROM grants WHERE id = ?", (grant_id,)
                     ).fetchone()[0]
-                    self._audit_in(
+                    self.audit_in(
                         conn,
                         now,
                         audited_by,
@@ -804,7 +811,7 @@ class Store:
                     )
                 return self._version(conn, grant_id)
 
-        return await self._run(work)
+        return await self.run(work)
 
     @staticmethod
     def _version(conn: sqlite3.Connection, grant_id: int) -> int:
@@ -831,7 +838,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> bool:
             now = self.now()
-            with self._tx(conn, "revoke grant"):
+            with self.transaction(conn, "revoke grant"):
                 owner = conn.execute(
                     "SELECT owner_id FROM grants WHERE id = ?", (grant_id,)
                 ).fetchone()
@@ -849,49 +856,68 @@ class Store:
                     == 1
                 )
                 if revoked and audited:
-                    self._audit_in(conn, now, by, "grant_revoked", f"grant:{grant_id}")
+                    self.audit_in(conn, now, by, "grant_revoked", f"grant:{grant_id}")
                 return revoked
 
-        return await self._run(work)
+        return await self.run(work)
 
-    async def touch_grant(self, grant_id: int) -> None:
-        """Set the grant's `last_used_at` to now, unless it is revoked. Not audited, and
-        `updated_at` stays: a use is no change."""
+    async def touch_grant(self, grant_id: int, connection_id: int | None = None) -> None:
+        """Set the `last_used_at` of the grant, unless it is revoked, and of the connection
+        to now. Not audited, and `updated_at` stays: a use is no change."""
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "touch grant"):
+            with self.transaction(conn, "touch grant"):
                 conn.execute(
                     "UPDATE grants SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL",
                     (now, grant_id),
                 )
+                conn.execute(
+                    "UPDATE connections SET last_used_at = ? WHERE id = ?", (now, connection_id)
+                )
 
-        await self._run(work)
+        await self.run(work)
 
     async def active_grant(self, token_hash: bytes) -> ActiveGrant | None:
         def work(conn: sqlite3.Connection) -> ActiveGrant | None:
-            now = self.now()
             row = conn.execute(
-                "SELECT g.id AS grant_id, g.owner_id, g.entries, g.expires_at, u.role,"
-                " a.entries AS allowance FROM grants g JOIN users u ON u.id = g.owner_id"
-                " LEFT JOIN allowances a ON a.user_id = u.id"
-                " WHERE g.token_hash = ? AND g.revoked_at IS NULL AND g.expires_at > ?"
-                " AND u.disabled = 0",
-                (token_hash, now),
+                "SELECT id, expires_at FROM grants WHERE token_hash = ? AND expires_at > ?",
+                (token_hash, self.now()),
             ).fetchone()
             if row is None:
                 return None
-            allowance = None if row["role"] == "admin" else _entries(row["allowance"] or "")
-            return ActiveGrant(
-                grant_id=row["grant_id"],
-                owner_id=row["owner_id"],
-                role=row["role"],
-                entries=_entries(row["entries"]),
-                allowance=allowance,
-                expires_at=row["expires_at"],
-            )
+            return self.grant_rights(conn, row["id"], expires_at=row["expires_at"])
 
-        return await self._run(work)
+        return await self.run(work)
+
+    @staticmethod
+    def grant_rights(
+        conn: sqlite3.Connection,
+        grant_id: int,
+        *,
+        expires_at: int,
+        connection_id: int | None = None,
+    ) -> ActiveGrant | None:
+        """What a grant allows now, for a token of it that lasts until `expires_at`; `None`
+        when it is revoked or its owner disabled."""
+        row = conn.execute(
+            "SELECT g.owner_id, g.entries, u.role, a.entries AS allowance"
+            " FROM grants g JOIN users u ON u.id = g.owner_id"
+            " LEFT JOIN allowances a ON a.user_id = u.id"
+            " WHERE g.id = ? AND g.revoked_at IS NULL AND u.disabled = 0",
+            (grant_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return ActiveGrant(
+            grant_id=grant_id,
+            owner_id=row["owner_id"],
+            role=row["role"],
+            entries=_entries(row["entries"]),
+            allowance=None if row["role"] == "admin" else _entries(row["allowance"] or ""),
+            expires_at=expires_at,
+            connection_id=connection_id,
+        )
 
     # sessions
 
@@ -900,7 +926,7 @@ class Store:
     ) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "create session"):
+            with self.transaction(conn, "create session"):
                 self._require_user(conn, user_id)
                 conn.execute(
                     "INSERT INTO sessions (id_hash, user_id, csrf, created_at, expires_at)"
@@ -908,7 +934,7 @@ class Store:
                     (id_hash, user_id, csrf, now, expires_at),
                 )
 
-        await self._run(work)
+        await self.run(work)
 
     async def session(self, id_hash: bytes) -> tuple[Session, User] | None:
         def work(conn: sqlite3.Connection) -> tuple[Session, User] | None:
@@ -923,24 +949,24 @@ class Store:
                 return None
             return Session(row["id"], row["csrf"], row["expires_at"]), _user(row)
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def end_session(self, id_hash: bytes) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn, "end session"):
+            with self.transaction(conn, "end session"):
                 conn.execute("DELETE FROM sessions WHERE id_hash = ?", (id_hash,))
 
-        await self._run(work)
+        await self.run(work)
 
     async def end_sessions(self, user_id: int, *, keep: bytes | None = None) -> None:
         def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn, "end sessions"):
+            with self.transaction(conn, "end sessions"):
                 conn.execute(
                     "DELETE FROM sessions WHERE user_id = ? AND (? IS NULL OR id_hash != ?)",
                     (user_id, keep, keep),
                 )
 
-        await self._run(work)
+        await self.run(work)
 
     # audit
 
@@ -952,7 +978,7 @@ class Store:
 
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "audit"):
+            with self.transaction(conn, "audit"):
                 self._require_user(conn, actor_id)
                 conn.execute(
                     "INSERT INTO audit (at, actor_id, action, target, detail)"
@@ -960,7 +986,7 @@ class Store:
                     (now, actor_id, action, target, detail),
                 )
 
-        await self._run(work)
+        await self.run(work)
 
     async def audit_rows(self, *, offset: int, count: int) -> list[AuditRow]:
         def work(conn: sqlite3.Connection) -> list[AuditRow]:
@@ -972,13 +998,13 @@ class Store:
             )
             return [AuditRow(**dict(r)) for r in rows]
 
-        return await self._run(work)
+        return await self.run(work)
 
     async def prune(self) -> None:
         def work(conn: sqlite3.Connection) -> None:
             now = self.now()
-            with self._tx(conn, "prune"):
+            with self.transaction(conn, "prune"):
                 conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
                 conn.execute("DELETE FROM audit WHERE at < ?", (now - AUDIT_KEEP_S,))
 
-        await self._run(work)
+        await self.run(work)

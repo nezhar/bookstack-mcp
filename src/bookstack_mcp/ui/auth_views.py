@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import secrets
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qsl, urlencode
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -23,6 +24,7 @@ from bookstack_mcp.accounts.passwords import (
     verify_password,
 )
 from bookstack_mcp.accounts.store import User
+from bookstack_mcp.oauth import AUTHORIZE_PATH
 from bookstack_mcp.ui import sessions
 from bookstack_mcp.ui.app import stylesheet_bytes
 from bookstack_mcp.ui.security import (
@@ -37,6 +39,7 @@ from bookstack_mcp.ui.security import (
     outcome,
     read_form,
     redirect,
+    refuse_origin,
     render,
     run,
     same_token,
@@ -65,8 +68,24 @@ def _address(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-async def _login_form(ui: Ui, *, status: int = 200, message: str | None = None) -> Response:
-    """The sign-in page with a fresh double-submit token in the form and the cookie."""
+_NEXT_MAX = 16_000
+
+
+def _next(query: str) -> str:
+    """The consent page's query to come back to, rebuilt; empty for none or an odd one."""
+    if len(query) > _NEXT_MAX:
+        return ""
+    try:
+        return urlencode(parse_qsl(query, keep_blank_values=True, max_num_fields=20))
+    except ValueError:
+        return ""
+
+
+async def _login_form(
+    ui: Ui, *, status: int = 200, message: str | None = None, back: str = ""
+) -> Response:
+    """The sign-in page with a fresh double-submit token in the form and the cookie. `back` is
+    the query of the consent page to go on to."""
     token = secrets.token_urlsafe(32)
     response = render(
         ui,
@@ -75,6 +94,7 @@ async def _login_form(ui: Ui, *, status: int = 200, message: str | None = None) 
         status=status,
         title="Sign in",
         login=token,
+        next=back,
         message=message,
         no_admin=await ui.store.enabled_admins() == 0,
     )
@@ -84,10 +104,11 @@ async def _login_form(ui: Ui, *, status: int = 200, message: str | None = None) 
 
 async def _sign_in(ui: Ui, request: Request) -> Response:
     if not check_origin(request, ui.settings):
-        raise HTTPException(403)
+        return refuse_origin(ui, request)
     form = await read_form(request)
     if not same_token(form.get("login", ""), request.cookies.get(LOGIN_COOKIE, "")):
         raise HTTPException(403)
+    back = _next(form.get("next", ""))
     name, password = form.get("username", ""), form.get("password", "")
     address = _address(request)
     try:
@@ -98,14 +119,14 @@ async def _sign_in(ui: Ui, request: Request) -> Response:
     # Counted before the first await, so attempts running at once cannot all pass the limit.
     if not ui.throttle.reserve(key, address):
         outcome(request, "throttled")
-        return await _login_form(ui, message=SIGN_IN_FAILED)
+        return await _login_form(ui, message=SIGN_IN_FAILED, back=back)
     user = await ui.store.user_by_name(canonical) if canonical else None
     usable = user is not None and not user.disabled
     ok = await verify_password(user.password_hash if user and usable else None, password)
     if not ok or user is None:
         outcome(request, "failed", user.id if user else None)
         await ui.store.audit(None, "login_failed", f"user:{user.id}" if user else "")
-        return await _login_form(ui, message=SIGN_IN_FAILED)
+        return await _login_form(ui, message=SIGN_IN_FAILED, back=back)
     ui.throttle.release(key, address)
     outcome(request, "ok", user.id)
     if needs_rehash(user.password_hash):
@@ -117,7 +138,8 @@ async def _sign_in(ui: Ui, request: Request) -> Response:
     await sessions.end(ui, request)  # a new session id at every sign-in
     cookie, _csrf = await sessions.start(ui, user)
     await ui.store.audit(user.id, "login", f"user:{user.id}")
-    response = redirect(PASSWORD_PATH if user.must_change_password else HOME_PATH)
+    home = f"{AUTHORIZE_PATH}?{back}" if back and ui.oauth else HOME_PATH
+    response = redirect(PASSWORD_PATH if user.must_change_password else home)
     max_age = ui.settings.ui_session_minutes * 60
     set_cookie(response, sessions.SESSION_COOKIE, cookie, settings=ui.settings, max_age=max_age)
     clear_cookie(response, LOGIN_COOKIE, settings=ui.settings)
@@ -167,7 +189,8 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
     css = stylesheet_bytes()
 
     async def login_page(request: Request) -> Response:
-        return await run(ui, request, "login_page", lambda: _login_form(ui))
+        back = _next(request.query_params.get("next", ""))
+        return await run(ui, request, "login_page", lambda: _login_form(ui, back=back))
 
     async def login(request: Request) -> Response:
         return await run(ui, request, "login", lambda: _sign_in(ui, request))

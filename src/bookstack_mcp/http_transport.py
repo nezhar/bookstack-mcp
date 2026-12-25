@@ -2,7 +2,7 @@
 
 With `BOOKSTACK_MCP_TRANSPORT=http` the server serves MCP at `/mcp`, stateless (no state lives
 in a session), and accepts only requests that carry an access token from the Keycloak realm
-`BOOKSTACK_MCP_OAUTH_ISSUER`. It never issues tokens and never sees passwords:
+`BOOKSTACK_MCP_OAUTH_ISSUER`. Then it never issues OAuth tokens nor sees Keycloak passwords:
 
 - `build_auth` checks each token on the realm's signing keys (its JWKS, RS256): its signature,
   issuer (the realm URL), audience (`BOOKSTACK_MCP_OAUTH_AUDIENCE`, by default the public URL),
@@ -18,6 +18,10 @@ in a session), and accepts only requests that carry an access token from the Key
 - `Health` answers `GET /health` without a token: 200 `{"status": "ok"}` when BookStack
   answered `/api/system` at the last check, 503 `{"status": "unavailable"}` otherwise. It asks
   BookStack at most once every `HEALTH_TTL_S` seconds, whoever calls, and says nothing more.
+
+Without `BOOKSTACK_MCP_OAUTH_ISSUER` there is no Keycloak: the server is its own
+authorization server (`bookstack_mcp.oauth`), and takes only its own access tokens and grant
+tokens, all from the accounts store.
 
 With `BOOKSTACK_MCP_DB_PATH` set, a request may also carry a grant token (`bsmcp_gt_...`)
 from the accounts store instead: `build_auth(settings, store=...)` checks it against the store
@@ -40,18 +44,21 @@ from urllib.parse import urlsplit
 
 import httpx2
 from fastmcp import FastMCP
-from fastmcp.server.auth import AccessToken, AuthProvider, TokenVerifier
+from fastmcp.server.auth import AccessToken, AuthProvider, RemoteAuthProvider, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
+from pydantic import AnyHttpUrl
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from bookstack_mcp.accounts.connections import Connections
 from bookstack_mcp.accounts.store import Store
 from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.logs import printable
+from bookstack_mcp.oauth import OAUTH_SCOPE
 from bookstack_mcp.ui.security import UiHeaders
 
 __all__ = [
@@ -93,13 +100,11 @@ NBF_LEEWAY_S = 30
 """How far in the future a token's `nbf` may be, for a realm whose clock runs ahead."""
 
 
-def _http_settings(settings: Settings) -> tuple[str, str]:
-    """The issuer and public URL, which `Settings` requires for the HTTP transport."""
-    if settings.oauth_issuer is None or settings.public_url is None:
-        raise ConfigError(
-            "the HTTP transport needs BOOKSTACK_MCP_OAUTH_ISSUER and BOOKSTACK_MCP_PUBLIC_URL"
-        )
-    return settings.oauth_issuer, settings.public_url
+def _public_url(settings: Settings) -> str:
+    """The public URL, which `Settings` requires for the HTTP transport."""
+    if settings.public_url is None:
+        raise ConfigError("the HTTP transport needs BOOKSTACK_MCP_PUBLIC_URL")
+    return settings.public_url
 
 
 def _claims_problem(claims: dict[str, Any], now: float) -> str | None:
@@ -163,10 +168,11 @@ def build_auth(
     *,
     jwks_client: httpx2.AsyncClient | None = None,
     store: Store | None = None,
-) -> KeycloakAuthProvider:
-    """The OAuth resource server for `settings`: FastMCP's Keycloak provider with an
-    `AccessTokenVerifier` on the realm's JWKS, RS256, issuer the realm URL, the configured
-    audience and scopes.
+) -> RemoteAuthProvider:
+    """The OAuth resource server for `settings`. Without an issuer, for tokens of the built-in
+    OAuth server (`bookstack_mcp.oauth`), which `store` holds. With one, FastMCP's Keycloak
+    provider with an `AccessTokenVerifier` on the realm's JWKS, RS256, issuer the realm URL, the
+    configured audience and scopes.
 
     The JWKS is fetched when a token first needs it and again for a key id it does not know
     (at most every 30 s). `jwks_client` fetches it instead of a new client per fetch; the
@@ -176,7 +182,19 @@ def build_auth(
     are checked against it instead (`accounts.tokens.GrantTokenVerifier`); without one they
     get a 401 like any other token the realm did not sign.
     """
-    issuer, public_url = _http_settings(settings)
+    public_url, issuer = _public_url(settings), settings.oauth_issuer
+    if issuer is None:
+        if store is None:
+            raise ConfigError(
+                "the HTTP transport needs BOOKSTACK_MCP_DB_PATH or BOOKSTACK_MCP_OAUTH_ISSUER"
+            )
+        return RemoteAuthProvider(
+            GrantTokenVerifier(
+                None, store, required_scopes=[OAUTH_SCOPE], connections=Connections(store)
+            ),
+            [AnyHttpUrl(public_url)],
+            public_url,
+        )
     scopes = list(dict.fromkeys((*REQUIRED_SCOPES, *settings.oauth_required_scopes)))
     verifier = AccessTokenVerifier(
         jwks_uri=f"{issuer}/protocol/openid-connect/certs",
@@ -228,7 +246,7 @@ def http_options(settings: Settings) -> HttpOptions:
     `Origin`: the public URL, and the request's own origin. With the accounts store, the web
     UI's `UiHeaders` middleware.
     """
-    _, public_url = _http_settings(settings)
+    public_url = _public_url(settings)
     public_host = urlsplit(public_url).hostname or ""
     return {
         "stateless_http": True,
