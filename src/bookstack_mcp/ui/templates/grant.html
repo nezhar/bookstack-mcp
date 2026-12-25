@@ -1,55 +1,63 @@
 {% extends "base.html" %}
+{% from "_ui.html" import back, note, rights_badges, state_badge %}
+{% set section = "grants" %}
 {% block content %}
-<p><a href="/admin/grants">Back to my grants</a></p>
-<p>State: {% if state == "issued" %}issued until {{ grant.expires_at | utc }}{% elif state == "expired" %}expired on {{ grant.expires_at | utc }}{% elif state == "revoked" %}revoked on {{ grant.revoked_at | utc }}{% else %}draft, no token yet{% endif %}.
-{% if grant.last_used_at %}Last used {{ grant.last_used_at | utc }}.{% endif %}</p>
+{{ back("/admin/grants", "Back to my grants") }}
+<p class="flex flex-wrap items-center gap-x-3 gap-y-1">{{ state_badge(state) }}
+<span class="hint">{% if state == "issued" %}Token valid until {{ grant.expires_at | utc }}.{% elif state == "expired" %}Token expired on {{ grant.expires_at | utc }}.{% elif state == "revoked" %}Revoked on {{ grant.revoked_at | utc }}.{% else %}No token yet.{% endif %}
+{% if grant.last_used_at %}Last used {{ grant.last_used_at | utc }}.{% endif %}</span></p>
 {% for message in messages %}
-<p class="error" role="alert">{{ message }}</p>
+{% call note("error") %}{{ message }}{% endcall %}
 {% endfor %}
 {% if state == "revoked" %}
-<p class="notice">This grant is revoked: its token no longer works, and it cannot be changed, issued or rotated.</p>
+{% call note() %}This grant is revoked: its token no longer works, and it cannot be changed, issued or rotated.{% endcall %}
 {% if entries %}
-<table>
+<div class="card overflow-x-auto">
+<table class="table">
 <thead>
 <tr><th scope="col">Item</th><th scope="col">Name when added</th><th scope="col">Rights</th></tr>
 </thead>
 <tbody>
 {% for entry in entries %}
-<tr><td>{{ entry.kind_name }} {{ entry.id }}</td><td>{{ entry.label }}</td><td>{% for right in "rcud" %}{% if right in entry.rights %}{{ right }}{% endif %}{% endfor %}{% if not entry.rights %}hidden{% endif %}</td></tr>
+<tr><td class="whitespace-nowrap"><span class="badge">{{ entry.kind_name }} {{ entry.id }}</span></td><td class="min-w-40 wrap-anywhere">{{ entry.label }}</td><td>{{ rights_badges(entry.rights) }}</td></tr>
 {% endfor %}
 </tbody>
 </table>
+</div>
 {% endif %}
 {% else %}
 {% if state != "draft" %}
-<p class="notice">Changes apply to the token from its next request.</p>
+{% call note() %}Changes apply to the token from its next request.{% endcall %}
 {% endif %}
-<h2>Items</h2>
+{% set holder = "A grant" %}
 {% include "_entries.html" %}
-<p>A grant holds at most {{ max_entries }} items.</p>
 {% include "_browse.html" %}
-<h2>Token</h2>
-<form method="post" action="/admin/grants/{{ grant.id }}/{% if state == 'draft' %}issue{% else %}rotate{% endif %}" class="stack">
+<div class="grid items-start gap-6 md:grid-cols-2">
+<section class="card">
+<h2 class="card-head">Token</h2>
+<form method="post" action="/admin/grants/{{ grant.id }}/{% if state == 'draft' %}issue{% else %}rotate{% endif %}" class="card-body space-y-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="version" value="{{ grant.version }}">
-<label for="days">Lifetime</label>
-<select id="days" name="days">
+<p class="hint">{% if state == "draft" %}The token is shown once, right after you issue it.{% else %}Rotating ends the current token at once and shows a new one.{% endif %}</p>
+<div>
+<label class="label" for="days">Lifetime</label>
+<select class="field" id="days" name="days">
 {% for days in lifetimes %}
 <option value="{{ days }}"{% if days == default_lifetime %} selected{% endif %}>{{ days }} days</option>
 {% endfor %}
 </select>
-{% if state == "draft" %}
-<button type="submit">Issue token</button>
-{% else %}
-<p>Rotating ends the current token at once and shows a new one.</p>
-<button type="submit">Rotate token</button>
-{% endif %}
+</div>
+<button type="submit" class="btn btn-primary">{% if state == "draft" %}Issue token{% else %}Rotate token{% endif %}</button>
 </form>
-<h2>Revoke</h2>
-<form method="post" action="/admin/grants/{{ grant.id }}/revoke" class="stack">
+</section>
+<section class="card border-danger/40">
+<h2 class="card-head text-danger">Revoke</h2>
+<form method="post" action="/admin/grants/{{ grant.id }}/revoke" class="card-body space-y-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p>Revoking ends the token for good; the grant cannot be used or changed again.</p>
-<button type="submit" class="danger">Revoke grant</button>
+<p class="hint">Revoking ends the token for good; the grant cannot be used or changed again.</p>
+<button type="submit" class="btn btn-danger">Revoke grant</button>
 </form>
+</section>
+</div>
 {% endif %}
 {% endblock %}

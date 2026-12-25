@@ -1,38 +1,55 @@
+{% from "_ui.html" import icon -%}
+{% macro nav_link(name, href, glyph, text) %}
+<li><a class="nav-link" href="{{ href }}"{% if section is defined and section == name %} aria-current="page"{% endif %}>{{ icon(glyph) }}{{ text }}</a></li>
+{% endmacro -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }} - BookStack MCP</title>
-<link rel="stylesheet" href="/admin/static/ui.css">
+<link rel="stylesheet" href="/admin/static/ui.css?v={{ css_version }}">
 </head>
-<body>
-<header>
-<p class="brand">BookStack MCP</p>
 {% if user %}
-<nav aria-label="Main">
-<ul>
-<li><a href="/admin/grants">My grants</a></li>
+<body class="min-h-dvh lg:pl-60">
+<header class="flex flex-col gap-x-4 gap-y-2 border-b border-line bg-surface px-3 py-3 lg:fixed lg:inset-y-0 lg:left-0 lg:w-60 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:py-5">
+<p class="flex items-center gap-2.5 px-3 font-semibold lg:mb-4"><span class="grid size-8 place-items-center rounded-lg bg-accent text-accent-ink">{{ icon("book") }}</span>BookStack MCP</p>
+<nav aria-label="Main" class="flex flex-wrap gap-x-1 lg:grow lg:flex-col lg:flex-nowrap lg:justify-between lg:gap-y-6">
+<ul class="flex flex-wrap gap-1 lg:flex-col lg:flex-nowrap">
+{{ nav_link("grants", "/admin/grants", "key", "My grants") }}
 {% if user.role == "admin" %}
-<li><a href="/admin/users">Users</a></li>
-<li><a href="/admin/all-grants">All grants</a></li>
-<li><a href="/admin/audit">Audit log</a></li>
+{{ nav_link("users", "/admin/users", "users", "Users") }}
+{{ nav_link("all-grants", "/admin/all-grants", "list", "All grants") }}
+{{ nav_link("audit", "/admin/audit", "clock", "Audit log") }}
 {% endif %}
-<li><a href="/admin/password">Change password</a></li>
+</ul>
+<div class="lg:border-t lg:border-line lg:pt-4">
+<p class="hidden px-3 pb-2 text-xs text-muted wrap-anywhere lg:block">Signed in as <strong class="block text-sm font-medium text-ink">{{ user.username }}</strong></p>
+<ul class="flex flex-wrap gap-1 lg:flex-col lg:flex-nowrap">
+{{ nav_link("password", "/admin/password", "lock", "Change password") }}
 <li>
-<form method="post" action="/admin/logout" class="inline">
+<form method="post" action="/admin/logout">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<button type="submit">Sign out</button>
+<button type="submit" class="nav-link w-full cursor-pointer">{{ icon("exit") }}Sign out</button>
 </form>
 </li>
 </ul>
-<p class="who">Signed in as {{ user.username }}</p>
+</div>
 </nav>
-{% endif %}
 </header>
-<main>
+<main class="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-8 lg:py-10">
 <h1>{{ title }}</h1>
-{% block content %}{% endblock %}
+{{ self.content() }}
 </main>
+{% else %}
+<body class="grid min-h-dvh place-items-center px-4 py-10">
+<main class="w-full max-w-sm space-y-6">
+<p class="flex items-center justify-center gap-2.5 text-base font-semibold"><span class="grid size-9 place-items-center rounded-lg bg-accent text-accent-ink">{{ icon("book") }}</span>BookStack MCP</p>
+<div class="card space-y-5 p-6">
+<h1 class="text-xl">{{ title }}</h1>
+{% block content %}{% endblock %}
+</div>
+</main>
+{% endif %}
 </body>
 </html>

@@ -1,0 +1,14 @@
+{
+  "name": "bookstack-mcp-styles",
+  "description": "Builds the web UI's stylesheet; a development tool only, never shipped",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "tailwindcss -i ui.css -o ../src/bookstack_mcp/ui/static/ui.css",
+    "watch": "tailwindcss -i ui.css -o ../src/bookstack_mcp/ui/static/ui.css --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "tailwindcss": "4.3.5"
+  }
+}

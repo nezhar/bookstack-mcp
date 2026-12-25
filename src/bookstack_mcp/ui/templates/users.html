@@ -1,59 +1,92 @@
 {% extends "base.html" %}
+{% from "_ui.html" import icon, note %}
+{% set section = "users" %}
 {% block content %}
 {% if message %}
-<p class="error" role="alert">{{ message }}</p>
+{% call note("error") %}{{ message }}{% endcall %}
 {% endif %}
-<p>Disabling a user revokes all their grants and signs them out; enabling them again does not bring the grants back. A reset password must be changed at the next sign-in. The last enabled admin cannot be disabled or demoted, and nobody can disable, demote or reset themselves here.</p>
-<p class="notice">Roles and allowances: an admin has no allowance, so making a user an admin lets their existing grants give their full entries, within what the server allows. Making an admin a user again bounds their grants by the allowance they had before, if any, or by none, which gives nothing.</p>
-<table>
+<div class="card overflow-x-auto">
+<table class="table">
 <thead>
-<tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Actions</th></tr>
+<tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
 </thead>
 <tbody>
 {% for row in users %}
 <tr>
-<td>{{ row.username }}{% if row.id == user.id %} (you){% endif %}</td>
-<td>{{ row.role }}</td>
-<td>{% if row.disabled %}disabled{% else %}enabled{% endif %}{% if row.must_change_password %}, must change password{% endif %}</td>
-<td>{{ row.created_at | utc }}</td>
+<td class="font-medium">{{ row.username }}{% if row.id == user.id %} <span class="hint font-normal">(you)</span>{% endif %}</td>
+<td><span class="badge{% if row.role == 'admin' %} badge-accent{% endif %}">{{ row.role }}</span></td>
+<td><span class="flex flex-wrap gap-1">{% if row.disabled %}<span class="badge badge-danger">disabled</span>{% else %}<span class="badge badge-ok">enabled</span>{% endif %}{% if row.must_change_password %}<span class="badge badge-warn">must change password</span>{% endif %}</span></td>
+<td class="hint whitespace-nowrap">{{ row.created_at | utc }}</td>
 <td>
+<div class="flex items-center justify-end gap-2">
 {% if row.id != user.id %}
-<form method="post" action="/admin/users/{{ row.id }}/{% if row.disabled %}enable{% else %}disable{% endif %}" class="inline">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<button type="submit"{% if not row.disabled %} class="danger"{% endif %} aria-label="{% if row.disabled %}Enable{% else %}Disable{% endif %} user {{ row.id }}">{% if row.disabled %}Enable{% else %}Disable{% endif %}</button>
-</form>
-<form method="post" action="/admin/users/{{ row.id }}/role" class="inline">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<input type="hidden" name="role" value="{% if row.role == 'admin' %}user{% else %}admin{% endif %}">
-<button type="submit" aria-label="{% if row.role == 'admin' %}Make user {{ row.id }} a user{% else %}Make user {{ row.id }} an admin{% endif %}">{% if row.role == "admin" %}Make user{% else %}Make admin{% endif %}</button>
-<small>{% if row.role == "admin" %}their grants fall back to their old allowance, or give nothing{% else %}their grants then give their full entries: no allowance{% endif %}</small>
-</form>
-<form method="post" action="/admin/users/{{ row.id }}/reset-password" class="inline">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<button type="submit" aria-label="Reset the password of user {{ row.id }}">Reset password</button>
-</form>
 {% if row.role == "user" %}
-<a href="/admin/users/{{ row.id }}/allowance">Allowance</a>
+<a class="btn btn-small" href="/admin/users/{{ row.id }}/allowance">Allowance</a>
 {% endif %}
+<button type="button" class="btn btn-small" popovertarget="manage-{{ row.id }}" aria-label="Manage user {{ row.id }}">Manage</button>
 {% else %}
-<a href="/admin/password">Change your password</a>
+<a class="btn btn-small" href="/admin/password">Change your password</a>
 {% endif %}
+</div>
 </td>
 </tr>
 {% endfor %}
 </tbody>
 </table>
-<h2>New user</h2>
-<form method="post" action="/admin/users" class="stack">
+</div>
+{# One panel a user, outside the table: the HTML popover needs no script. #}
+{% for row in users if row.id != user.id %}
+<div popover id="manage-{{ row.id }}" role="dialog" aria-labelledby="manage-{{ row.id }}-title" class="panel">
+<div class="card-head flex items-center justify-between gap-4">
+<h2 id="manage-{{ row.id }}-title">Manage {{ row.username }}</h2>
+<button type="button" class="btn btn-small" popovertarget="manage-{{ row.id }}" popovertargetaction="hide">Close</button>
+</div>
+<div class="divide-y divide-line px-5">
+<form method="post" action="/admin/users/{{ row.id }}/reset-password" class="space-y-2 py-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<label for="username">User name (2 to 64 characters: lower-case letters, digits, '.', '_' and '-')</label>
-<input id="username" name="username" value="{{ typed_name }}" maxlength="64" required autocomplete="off">
-<label for="role">Role</label>
-<select id="role" name="role">
+<p class="hint">Creates a one-time password, shown once, and signs them out. They must change it at the next sign-in.</p>
+<button type="submit" class="btn" aria-label="Reset the password of user {{ row.id }}">Reset password</button>
+</form>
+<form method="post" action="/admin/users/{{ row.id }}/role" class="space-y-2 py-4">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="role" value="{% if row.role == 'admin' %}user{% else %}admin{% endif %}">
+<p class="hint">{% if row.role == "admin" %}As a user, their grants are bounded by the allowance they had before, if any, or by none, which gives nothing.{% else %}An admin has no allowance: their existing grants then give their full entries, within what the server allows.{% endif %}</p>
+<button type="submit" class="btn" aria-label="{% if row.role == 'admin' %}Make user {{ row.id }} a user{% else %}Make user {{ row.id }} an admin{% endif %}">{% if row.role == "admin" %}Make user{% else %}Make admin{% endif %}</button>
+</form>
+<form method="post" action="/admin/users/{{ row.id }}/{% if row.disabled %}enable{% else %}disable{% endif %}" class="space-y-2 py-4">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="hint">{% if row.disabled %}Lets them sign in again. Their revoked grants do not come back.{% else %}Revokes all their grants and signs them out. Enabling them again does not bring the grants back.{% endif %}</p>
+<button type="submit" class="btn{% if not row.disabled %} btn-danger{% endif %}" aria-label="{% if row.disabled %}Enable{% else %}Disable{% endif %} user {{ row.id }}">{% if row.disabled %}Enable{% else %}Disable{% endif %}</button>
+</form>
+</div>
+</div>
+{% endfor %}
+<section class="card">
+<h2 class="card-head">New user</h2>
+<form method="post" action="/admin/users" class="card-body space-y-4">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="flex flex-wrap items-end gap-3">
+<div class="w-full max-w-xs">
+<label class="label" for="username">User name</label>
+<input class="field" id="username" name="username" value="{{ typed_name }}" maxlength="64" required autocomplete="off" aria-describedby="username-hint">
+</div>
+<div>
+<label class="label" for="role">Role</label>
+<select class="field" id="role" name="role">
 <option value="user" selected>user</option>
 <option value="admin">admin</option>
 </select>
-<button type="submit">Create user</button>
+</div>
+<button type="submit" class="btn btn-primary">Create user</button>
+</div>
+<p class="hint" id="username-hint">2 to 64 characters: lower-case letters, digits, '.', '_' and '-'. The new user gets a one-time password, shown once; they must change it at their first sign-in. A user can grant nothing until you set their allowance.</p>
 </form>
-<p>The new user gets a one-time password, shown once; they must change it at their first sign-in. A user can grant nothing until you set their allowance.</p>
+</section>
+<details class="card px-5 py-3.5">
+<summary class="cursor-pointer font-medium">How roles, allowances and disabling work</summary>
+<div class="hint max-w-2xl space-y-2 pt-3">
+<p>Disabling a user revokes all their grants and signs them out; enabling them again does not bring the grants back. The last enabled admin cannot be disabled or demoted, and nobody can disable, demote or reset themselves here.</p>
+<p>An admin has no allowance, so making a user an admin lets their existing grants give their full entries, within what the server allows. Making an admin a user again bounds their grants by the allowance they had before, if any, or by none, which gives nothing.</p>
+</div>
+</details>
 {% endblock %}

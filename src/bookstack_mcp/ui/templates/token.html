@@ -1,8 +1,22 @@
 {% extends "base.html" %}
+{% from "_ui.html" import back, note %}
+{% set section = "grants" %}
 {% block content %}
-<p class="notice" role="alert">Copy this token now: it is shown only this once and cannot be shown again. If you lose it, rotate the grant to get a new one.{% if rotated %} The previous token no longer works.{% endif %}</p>
-<p><label for="token">Token for {{ grant.name }}, valid until {{ expires_at | utc }}</label></p>
-<p><input id="token" class="token" value="{{ token }}" readonly autocomplete="off" spellcheck="false" size="60"></p>
-<p>Give it to the MCP client as its bearer token (<code>Authorization: Bearer &lt;token&gt;</code>) for <code>{{ mcp_url }}</code>.</p>
-<p><a href="/admin/grants/{{ grant.id }}">Back to the grant</a></p>
+{% call note("warn") %}Copy this token now: it is shown only this once and cannot be shown again. If you lose it, rotate the grant to get a new one.{% if rotated %} The previous token no longer works.{% endif %}{% endcall %}
+<section class="card">
+<h2 class="card-head">Token for {{ grant.name }}</h2>
+<div class="card-body space-y-3">
+<code class="secret" id="token">{{ token }}</code>
+<p class="hint">Click the token to select all of it. Valid until {{ expires_at | utc }}.</p>
+</div>
+</section>
+<section class="card">
+<h2 class="card-head">Use it</h2>
+<div class="card-body space-y-3">
+<p>Give it to the MCP client as its bearer token, for this server URL:</p>
+<code class="secret">{{ mcp_url }}</code>
+<p class="hint">The client sends it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+</div>
+</section>
+{{ back("/admin/grants/" ~ grant.id, "Back to the grant") }}
 {% endblock %}

@@ -1,17 +1,22 @@
 {% extends "base.html" %}
+{% from "_ui.html" import note %}
 {% block content %}
 {% if no_admin %}
-<p class="notice">No accounts yet: create the first admin with <code>bookstack-mcp admin create</code>.</p>
+{% call note() %}No accounts yet: create the first admin with <code>bookstack-mcp admin create</code>.{% endcall %}
 {% endif %}
 {% if message %}
-<p class="error" role="alert">{{ message }}</p>
+{% call note("error") %}{{ message }}{% endcall %}
 {% endif %}
-<form method="post" action="/admin/login" class="stack">
+<form method="post" action="/admin/login" class="space-y-4">
 <input type="hidden" name="login" value="{{ login }}">
-<label for="username">User name</label>
-<input id="username" name="username" autocomplete="username" maxlength="64" required autofocus>
-<label for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
-<button type="submit">Sign in</button>
+<div>
+<label class="label" for="username">User name</label>
+<input class="field" id="username" name="username" autocomplete="username" maxlength="64" required autofocus>
+</div>
+<div>
+<label class="label" for="password">Password</label>
+<input class="field" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+</div>
+<button type="submit" class="btn btn-primary w-full">Sign in</button>
 </form>
 {% endblock %}
