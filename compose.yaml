@@ -14,6 +14,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m
+    volumes:
+      # The accounts store of the web UI at /admin.
+      - store:/data
     cap_drop:
       - ALL
     security_opt:
@@ -30,6 +33,9 @@ services:
       BOOKSTACK_MCP_HOST: 0.0.0.0
       BOOKSTACK_MCP_PORT: "8000"
       BOOKSTACK_MCP_PUBLIC_URL: ${BOOKSTACK_MCP_PUBLIC_URL:-http://localhost:8000}
+      # Turns on the web UI at /admin. Create its first admin with:
+      # docker compose run --rm bookstack-mcp admin create --username alice
+      BOOKSTACK_MCP_DB_PATH: /data/bookstack-mcp.sqlite3
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
@@ -58,3 +64,6 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 30
+
+volumes:
+  store:

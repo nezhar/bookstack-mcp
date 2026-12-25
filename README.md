@@ -264,6 +264,14 @@ use a restricted test account or set `BOOKSTACK_MCP_READ_ONLY=true` in `.env`.
    includes `http://localhost:8000`. Anonymous dynamic client registration is not configured:
    use the supplied client ID rather than automatic registration.
    The user may get offline tokens, which Claude Code asks for (`offline_access`).
+4. For the web UI at `http://localhost:8000/admin`, create its first admin (the password
+   comes from a prompt) and sign in with that account, not with the Keycloak login:
+
+   ```sh
+   docker compose run --rm bookstack-mcp admin create --username alice
+   ```
+
+   Accounts and grants stay in the `store` volume; `docker compose down -v` deletes them.
 
 Check readiness with `docker compose ps` and `curl --fail http://localhost:8000/health`,
 inspect logs with `docker compose logs`, and test the BookStack credentials with

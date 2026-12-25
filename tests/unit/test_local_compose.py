@@ -91,6 +91,14 @@ def test_local_compose_shares_loopback_without_publishing_to_the_lan() -> None:
     assert "/health/ready" in keycloak["healthcheck"]["test"][-1]
 
 
+def test_local_compose_keeps_the_accounts_store_in_a_volume() -> None:
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text())
+    server = compose["services"]["bookstack-mcp"]
+    assert server["environment"]["BOOKSTACK_MCP_DB_PATH"] == "/data/bookstack-mcp.sqlite3"
+    assert server["volumes"] == ["store:/data"]
+    assert "store" in compose["volumes"]
+
+
 def test_local_compose_keeps_the_server_hardened() -> None:
     server = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["bookstack-mcp"]
     assert server["read_only"] is True
