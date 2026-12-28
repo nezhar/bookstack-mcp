@@ -499,17 +499,47 @@ class Store:
             ).fetchone()[0]
         )
 
-    async def set_password(
-        self, user_id: int, password_hash: str, *, must_change_password: bool
-    ) -> None:
-        def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn, "set password"):
-                conn.execute(
-                    "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
-                    (password_hash, int(must_change_password), user_id),
-                )
+    async def renew_hash(self, user_id: int, password_hash: str, *, was: str) -> bool:
+        """Store another hash of the same password in place of `was`; `False` when the user's
+        hash is no longer `was`, as after a reset made meanwhile: then nothing changes."""
 
-        await self._run(work)
+        def work(conn: sqlite3.Connection) -> bool:
+            with self._tx(conn, "renew hash"):
+                done = conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?",
+                    (password_hash, user_id, was),
+                )
+                return done.rowcount == 1
+
+        return await self._run(work)
+
+    async def change_password(
+        self, user_id: int, password_hash: str, *, was: str, session: bytes
+    ) -> bool:
+        """A user's change of their own password, from their session (its id's hash `session`):
+        set it, end their other sessions and audit it, in one transaction. `False`, with
+        nothing changed, when the session has ended or the hash is no longer `was`, the one the
+        current password was checked against: an admin's reset made meanwhile stands."""
+
+        def work(conn: sqlite3.Connection) -> bool:
+            now = self.now()
+            with self._tx(conn, "change password"):
+                done = conn.execute(
+                    "UPDATE users SET password_hash = ?, must_change_password = 0"
+                    " WHERE id = ? AND password_hash = ? AND disabled = 0 AND EXISTS"
+                    " (SELECT 1 FROM sessions WHERE id_hash = ? AND user_id = users.id"
+                    " AND expires_at > ?)",
+                    (password_hash, user_id, was, session, now),
+                )
+                if done.rowcount != 1:
+                    return False
+                conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND id_hash != ?", (user_id, session)
+                )
+                self._audit_in(conn, now, user_id, "password_changed", f"user:{user_id}")
+                return True
+
+        return await self._run(work)
 
     async def reset_password(
         self,
@@ -896,19 +926,36 @@ class Store:
     # sessions
 
     async def create_session(
-        self, id_hash: bytes, user_id: int, csrf: str, expires_at: int
-    ) -> None:
-        def work(conn: sqlite3.Connection) -> None:
+        self,
+        id_hash: bytes,
+        user_id: int,
+        csrf: str,
+        expires_at: int,
+        *,
+        password_hash: str | None = None,
+    ) -> bool:
+        """Start a session. With `password_hash`, the one a sign-in was checked against: only
+        while the user is enabled and still has it, else `False` and no session."""
+
+        def work(conn: sqlite3.Connection) -> bool:
             now = self.now()
             with self._tx(conn, "create session"):
                 self._require_user(conn, user_id)
+                if password_hash is not None:
+                    held = conn.execute(
+                        "SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND disabled = 0",
+                        (user_id, password_hash),
+                    ).fetchone()
+                    if held is None:
+                        return False
                 conn.execute(
                     "INSERT INTO sessions (id_hash, user_id, csrf, created_at, expires_at)"
                     " VALUES (?, ?, ?, ?, ?)",
                     (id_hash, user_id, csrf, now, expires_at),
                 )
+                return True
 
-        await self._run(work)
+        return await self._run(work)
 
     async def session(self, id_hash: bytes) -> tuple[Session, User] | None:
         def work(conn: sqlite3.Connection) -> tuple[Session, User] | None:
@@ -929,16 +976,6 @@ class Store:
         def work(conn: sqlite3.Connection) -> None:
             with self._tx(conn, "end session"):
                 conn.execute("DELETE FROM sessions WHERE id_hash = ?", (id_hash,))
-
-        await self._run(work)
-
-    async def end_sessions(self, user_id: int, *, keep: bytes | None = None) -> None:
-        def work(conn: sqlite3.Connection) -> None:
-            with self._tx(conn, "end sessions"):
-                conn.execute(
-                    "DELETE FROM sessions WHERE user_id = ? AND (? IS NULL OR id_hash != ?)",
-                    (user_id, keep, keep),
-                )
 
         await self._run(work)
 
