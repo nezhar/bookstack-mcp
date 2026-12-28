@@ -597,7 +597,7 @@ name, tags, book or book list, and whether they hold every change (verified).
 | `tags[].name` | string (non-empty) | yes |  | Tag name, at most 191 characters (not counting whitespace or invisible characters at either end). |
 | `tags[].value` | string | no | `""` | Tag value, at most 191 characters (not counting whitespace or invisible characters at either end); empty for a name-only tag. |
 | `book_id` | integer (≥ 1) or null | no | `null` | Chapters only: move the chapter, with its pages, to this book. |
-| `books` | array of integer (≥ 1) or null | no | `null` | Shelves only: the new list of book ids, in order. Replaces every book on the shelf that the API user can see ([] takes them all off); books it cannot see stay, after these. |
+| `books` | array of integer (≥ 1) or null | no | `null` | Shelves only: the new list of book ids, in order. Replaces every book on the shelf that the API user can see ([] takes them all off); books it cannot see, or that the server's grant hides, stay, after these. |
 | `add_books` | array of integer (≥ 1) or null | no | `null` | Shelves only: book ids to add after the shelf's books, in this order. |
 | `remove_books` | array of integer (≥ 1) or null | no | `null` | Shelves only: book ids to take off the shelf. |
 
