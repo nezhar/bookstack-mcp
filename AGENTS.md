@@ -240,7 +240,8 @@ async def rename_page(
     `await deps.scope.book_rights_map()` once per call, then keep a row when
     `deps.scope.row_readable(kind, row, books)` (a search hit:
     `deps.scope.search_hit_in_scope(hit, books)`); a page row without `chapter_id` is dropped
-    while chapter entries exist. `await deps.scope.readable_books()` gives the readable book
+    while chapter entries exist, but not a search hit: BookStack's search leaves out null
+    fields, so there it means a page at the top of its book. `await deps.scope.readable_books()` gives the readable book
     ids. `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
     When a bound cuts the reading short (`ScanResult.complete` is false), say so in the
     answer's `notes`: how much was checked and how to narrow the request; never let a cut
