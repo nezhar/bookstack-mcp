@@ -58,8 +58,17 @@ _BOOL_FLAGS = {
 _BOOL_SHORT = set("ditPqa")
 
 
+class _ComposeLoader(yaml.SafeLoader):
+    """The safe loader, that also reads compose's `!override` before a list."""
+
+
+_ComposeLoader.add_constructor(
+    "!override", lambda loader, node: loader.construct_sequence(node, deep=True)
+)
+
+
 def _load(path: Path) -> Any:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=_ComposeLoader)  # noqa: S506
 
 
 def _workflow_paths() -> list[Path]:
