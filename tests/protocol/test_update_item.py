@@ -536,6 +536,67 @@ async def test_scope_shelf_change_refreshes_the_scope(
     assert _paths(fake_bookstack, "PUT") == ["/api/shelves/7", "/api/books/2"]
 
 
+# Shelf 7 is write and holds books 3 and 4; book 4's own entry hides it, and book 5's too,
+# which is on no shelf.
+HIDING = "shelf:7=rcu,book:4=,book:5=,book:2=rcu"
+
+
+@pytest.mark.parametrize(
+    ("args", "books"),
+    [
+        ({"name": "Teams"}, [3, 4]),
+        ({"add_books": [2]}, [3, 4, 2]),
+        ({"remove_books": [3]}, [4]),
+        # A hidden book stays, as one the API user cannot see does.
+        ({"books": [2, 3]}, [2, 3, 4]),
+        ({"books": []}, [4]),
+    ],
+)
+async def test_shelf_update_does_not_show_a_book_the_grant_hides(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, args: dict[str, Any], books: list[int]
+) -> None:
+    store = ShelfStore(fake_bookstack, [3, 4])
+    out = await _ok(_server(make_server, grant=HIDING), kind="shelf", id=7, **args)
+    assert store.books == books
+    assert [b["id"] for b in out["books"]] == [b for b in books if b != 4]
+    assert (out["verified"], out["notes"]) == (True, [])
+
+
+@pytest.mark.parametrize("argument", ["add_books", "remove_books", "books"])
+async def test_shelf_update_does_not_tell_whether_a_hidden_book_is_on_the_shelf(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, argument: str
+) -> None:
+    ShelfStore(fake_bookstack, [3, 4])
+    server = _server(make_server, grant=HIDING)
+    on_it, not_on_it = [
+        await _error(server, kind="shelf", id=7, **{argument: [book]}) for book in (4, 5)
+    ]
+    assert on_it.startswith("Book 4 is not in this server's grant")
+    assert on_it.replace("4", "5") == not_on_it
+    assert _paths(fake_bookstack, "PUT") == []
+
+
+@pytest.mark.parametrize("late", [4, 5])
+async def test_shelf_update_does_not_name_a_hidden_book_that_came_or_went_meanwhile(
+    make_server: MakeServer, fake_bookstack: FakeBookStack, late: int
+) -> None:
+    store = ShelfStore(fake_bookstack, [3, 4])
+
+    def put(request: httpx2.Request) -> dict[str, Any]:
+        answer = store.put(request)
+        store.books = [2, 3, 4, 5] if late == 5 else [2, 3]
+        return answer
+
+    fake_bookstack.add("PUT", "/api/shelves/7", put)
+    server = _server(make_server, grant="shelf:7=u,book:4=,book:5=,book:3=u,book:2=u")
+    out = await _ok(server, kind="shelf", id=7, books=[2, 3])
+    assert [b["id"] for b in out["books"]] == [2, 3]
+    assert out["verified"] is False
+    assert out["notes"] == [
+        "books: the shelf's books differ from the ones sent; someone else may have changed them."
+    ]
+
+
 async def test_scope_shelf_read_back_failure_drops_its_books(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
