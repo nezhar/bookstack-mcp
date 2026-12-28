@@ -236,4 +236,4 @@ async def test_scope_hides_pages_and_books_outside_it(
     for text in [page, book, *texts, contents]:
         assert SECRET not in text
     assert tag in texts[0]
-    assert info["scope"] == [f"book:{sandbox_book}=read"]
+    assert info["scope"] == [f"book:{sandbox_book}=r"]

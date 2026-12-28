@@ -759,7 +759,11 @@ class Scope:
         return "r" in books.get(_book_id(row) or 0, frozenset())
 
     def search_hit_in_scope(self, hit: Mapping[str, Any], books: Mapping[int, Rights]) -> bool:
-        """Whether a `/api/search` hit is in the grant, given `book_rights_map()`."""
+        """Whether a `/api/search` hit is in the grant, given `book_rights_map()`. BookStack
+        leaves null fields out of a hit, so a page's without `chapter_id` (and `chapter`) is at
+        the top of its book."""
+        if hit.get("type") == "page" and "chapter" not in hit:
+            hit = {"chapter_id": 0, **hit}
         return self.row_readable(hit.get("type"), hit, books)
 
     # -- lists -------------------------------------------------------------------------

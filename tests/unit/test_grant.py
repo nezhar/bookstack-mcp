@@ -393,6 +393,18 @@ async def test_search_hits_use_their_type() -> None:
     assert scope.search_hit_in_scope({"type": "book", "id": 12}, books)
 
 
+async def test_search_hit_without_chapter_id_is_at_the_top_of_its_book() -> None:
+    """BookStack's search leaves out fields that are null (`ApiEntityListFormatter`)."""
+    scope = make_scope([grant("book", 12, "r"), grant("chapter", 7, "")])
+    books = await scope.book_rights_map()
+    hit = {"type": "page", "id": 42, "book_id": 12}
+    assert scope.search_hit_in_scope(hit, books)
+    assert not scope.search_hit_in_scope({**hit, "chapter_id": 7}, books)
+    assert not scope.search_hit_in_scope({**hit, "book_id": 13}, books)
+    # Never seen from BookStack: in a chapter, but without its id.
+    assert not scope.search_hit_in_scope({**hit, "chapter": {"id": 7}}, books)
+
+
 async def test_carved_out_book_is_not_readable() -> None:
     scope = make_scope([grant("shelf", 3, "r"), grant("book", 12, "")], shelves={3: [12, 13]})
     assert await scope.readable_books() == frozenset({13})

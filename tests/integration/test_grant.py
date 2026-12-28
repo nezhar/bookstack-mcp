@@ -5,7 +5,8 @@ decides (page, then its chapter, then its book, then the union of its shelves), 
 hide an item. Each test builds its own shelf, books, chapters and pages and removes them.
 
 The raw API answers at the top prove what the grant's list filtering relies on: search hits
-and page list rows carry `chapter_id`, and a book's contents nest a chapter's pages.
+of pages in a chapter and all page list rows carry `chapter_id`, and a book's contents nest a
+chapter's pages.
 """
 
 from __future__ import annotations
@@ -297,17 +298,20 @@ def page_hits(body: dict[str, Any]) -> dict[int, dict[str, Any]]:
 
 
 def assert_chapter_ids(hits: dict[int, dict[str, Any]], expected: dict[int, int]) -> None:
-    """Every page in `expected` is a hit with a `chapter_id` field holding its chapter (0 or
-    null for a top-level page)."""
+    """Every page in `expected` is a hit whose `chapter_id` is its chapter; for a top-level
+    page (0) the hit has no such field, nor a `chapter`."""
     assert set(hits) == set(expected)
     for page_id, chapter_id in expected.items():
-        assert "chapter_id" in hits[page_id], hits[page_id]
-        assert (hits[page_id]["chapter_id"] or 0) == chapter_id, hits[page_id]
+        hit = hits[page_id]
+        if chapter_id:
+            assert hit["chapter_id"] == chapter_id, hit
+        else:
+            assert "chapter_id" not in hit and "chapter" not in hit, hit
 
 
 def test_search_hits_carry_the_chapter_id(admin_client: httpx2.Client, nested: Nested) -> None:
-    """`Scope.row_readable` leaves out a page hit without `chapter_id` while chapter entries
-    exist; BookStack's search gives it, so page hits are judged by their chapter."""
+    """`Scope.search_hit_in_scope` judges a page hit by its chapter, and takes one without
+    `chapter_id` for a page at the top of its book: BookStack leaves out null fields."""
     body = get(admin_client, "/search", query=nested.word, count=100)
     assert_chapter_ids(
         page_hits(body),
