@@ -23,7 +23,13 @@ from bookstack_mcp.tools.recent_changes import recent_changes
 from bookstack_mcp.tools.search import search
 from bookstack_mcp.tools.update_page import update_page
 
-from .conftest import FakeBookStack, MakeServer
+from .conftest import (
+    MISSING_BOOK,
+    SECRET,
+    FakeBookStack,
+    MakeServer,
+    page,
+)
 
 WRITE_TOOLS = {"append_to_page", "create_page", "edit_page", "update_page"}
 READ_TOOLS = {"browse", "read_page", "recent_changes", "search"}
@@ -31,44 +37,6 @@ READ_TOOLS = {"browse", "read_page", "recent_changes", "search"}
 # Book 1 is read, book 2 is write (both through book entries), book 3 is on shelf 7
 # (read), book 9 is outside the scope.
 SCOPE = "book:1=read,book:2=write,shelf:7=read"
-MISSING_PAGE = {"error": {"code": 404, "message": "Page not found."}}
-MISSING_CHAPTER = {"error": {"code": 404, "message": "The requested resource could not be found."}}
-MISSING_BOOK = {"error": {"code": 404, "message": "The requested resource could not be found."}}
-MISSING_SHELF = {"error": {"code": 404, "message": "Shelf not found."}}
-SECRET = "Quarterly salaries"  # noqa: S105 - page text that must not leak
-
-
-def page(page_id: int, book_id: int, **fields: Any) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "id": page_id,
-        "name": f"{SECRET} {page_id}",
-        "book_id": book_id,
-        "chapter_id": 0,
-        "editor": "markdown",
-        "markdown": f"{SECRET}: the content of page {page_id}.",
-        "raw_html": "",
-        "html": "",
-        "updated_at": "2026-10-01T10:00:00.000000Z",
-        "revision_count": 1,
-        "tags": [],
-    }
-    body.update(fields)
-    return body
-
-
-@pytest.fixture
-def library(fake_bookstack: FakeBookStack) -> FakeBookStack:
-    """Shelf 7 holds book 3; pages 10, 20, 30 and 90 live in books 1, 2, 3 and 9."""
-    fake_bookstack.add("GET", "/api/shelves/7", {"id": 7, "books": [{"id": 3, "name": "C"}]})
-    for page_id, book_id in ((10, 1), (20, 2), (30, 3), (90, 9)):
-        fake_bookstack.add("GET", f"/api/pages/{page_id}", page(page_id, book_id))
-    fake_bookstack.add("GET", "/api/pages/99", MISSING_PAGE, status=404)
-    fake_bookstack.add("GET", "/api/chapters/11", {"id": 11, "book_id": 1, "name": "Ch"})
-    fake_bookstack.add("GET", "/api/chapters/91", {"id": 91, "book_id": 9, "name": SECRET})
-    fake_bookstack.add("GET", "/api/chapters/99", MISSING_CHAPTER, status=404)
-    fake_bookstack.add("GET", "/api/books/99", MISSING_BOOK, status=404)
-    fake_bookstack.add("GET", "/api/shelves/99", MISSING_SHELF, status=404)
-    return fake_bookstack
 
 
 async def tool_names(server: Any) -> set[str]:
@@ -261,7 +229,7 @@ async def test_browse_says_when_the_list_was_too_long_to_check(
     assert (out["books"]["items"], out["books"]["total"]) == ([], 0)
     assert out["notes"] == [
         "BookStack lists more than 5000 books; only the first 5000 by name were checked "
-        "against BOOKSTACK_MCP_SCOPE, so books in the scope after those are not listed, and "
+        "against the server's grant, so books in the grant after those are not listed, and "
         "the total counts only those found. Narrow the list with name_contains."
     ]
 
@@ -286,8 +254,24 @@ async def test_recent_changes_says_when_there_were_too_many_to_check(
     assert (out["pages"], out["total"]) == ([], 0)
     assert out["notes"] == [
         "More than 5000 pages changed since then; only the 5000 newest were checked against "
-        "BOOKSTACK_MCP_SCOPE, so older changes in the scope are not listed, and the total "
-        "counts only those found. Use a later since, or book_id for one book in the scope."
+        "the server's grant, so older changes in the grant are not listed, and the total "
+        "counts only those found. Use a later since, or book_id for one book in the grant."
+    ]
+
+
+async def test_recent_changes_in_one_book_does_not_suggest_book_id_when_capped(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add("GET", "/api/pages", long_list(5500))
+    # A page entry makes even a call for one book read the list and filter it.
+    server = make_server(tools=[recent_changes], grant="book:1=r,page:99999=")
+
+    out = await call(server, "recent_changes", book_id=1)
+
+    assert out["notes"] == [
+        "More than 5000 pages changed since then; only the 5000 newest were checked against "
+        "the server's grant, so older changes in the grant are not listed, and the total "
+        "counts only those found. Use a later since."
     ]
 
 
@@ -388,9 +372,9 @@ async def test_search_stops_after_the_request_limit(
     # BookStack has results past the 500 read: the answer says they were not checked.
     assert out["notes"] == [
         "BookStack has more than 500 results; only the first 500 were checked against "
-        "BOOKSTACK_MCP_SCOPE, so results in the scope after those are not shown. Narrow the "
+        "the server's grant, so results in the grant after those are not shown. Narrow the "
         "search: add words or a filter such as {type:page} or [tag], or search one book in "
-        "the scope with book_id."
+        "the grant with book_id."
     ]
 
 
@@ -568,7 +552,9 @@ async def test_writes_to_a_read_book_fail_before_writing(
         ("update_page", {"name": "Renamed", "dry_run": True}),
     ):
         message = await error(server, tool, page_id=10, **args)
-        assert message.startswith("Book 1 is read-only for this server: BOOKSTACK_MCP_SCOPE")
+        assert message.startswith(
+            "Book 1 does not allow update on this server: its grant gives r, not u"
+        )
         assert "Nothing was written" in message
     assert sent(library, "PUT") == []
 
@@ -591,13 +577,13 @@ async def test_create_page_needs_a_writable_target(
 ) -> None:
     server = make_server(tools=[create_page], scope=SCOPE)
     read_only = await error(server, "create_page", name="New", book_id=1, markdown="x")
-    assert read_only.startswith("Book 1 is read-only for this server")
+    assert read_only.startswith("Book 1 does not allow create on this server")
     on_shelf = await error(server, "create_page", name="New", book_id=3, markdown="x")
-    assert on_shelf.startswith("Book 3 is read-only for this server")
+    assert on_shelf.startswith("Book 3 does not allow create on this server")
     outside = await error(server, "create_page", name="New", book_id=9, markdown="x")
-    assert outside.startswith("Book 9 is not in this server's scope (BOOKSTACK_MCP_SCOPE)")
+    assert outside.startswith("Book 9 is not in this server's grant (BOOKSTACK_MCP_SCOPE)")
     chapter = await error(server, "create_page", name="New", chapter_id=11, markdown="x")
-    assert chapter.startswith("Book 1 is read-only for this server")
+    assert chapter.startswith("Book 1 does not allow create on this server")
     outside_chapter = await error(server, "create_page", name="New", chapter_id=91, markdown="x")
     assert outside_chapter == await error(
         server, "create_page", name="New", chapter_id=99, markdown="x"
@@ -630,13 +616,13 @@ async def test_move_needs_write_on_both_books(
 ) -> None:
     server = make_server(tools=[update_page], scope=SCOPE)
     to_read = await error(server, "update_page", page_id=20, book_id=1)
-    assert to_read.startswith("Book 1 is read-only for this server")
+    assert to_read.startswith("Book 1 does not allow create on this server")
     into_read_chapter = await error(server, "update_page", page_id=20, chapter_id=11)
-    assert into_read_chapter.startswith("Book 1 is read-only for this server")
+    assert into_read_chapter.startswith("Book 1 does not allow create on this server")
     outside = await error(server, "update_page", page_id=20, book_id=9)
-    assert outside.startswith("Book 9 is not in this server's scope")
+    assert outside.startswith("Book 9 is not in this server's grant")
     from_read = await error(server, "update_page", page_id=10, book_id=2)
-    assert from_read.startswith("Book 1 is read-only for this server")
+    assert from_read.startswith("Book 1 does not allow update on this server")
     assert sent(library, "PUT") == []
 
 
@@ -675,9 +661,14 @@ async def test_move_into_a_delete_book_needs_delete_on_the_page_book(
     library.add("GET", "/api/chapters/51", {"id": 51, "book_id": 5, "name": "Ch"})
     server = make_server(tools=[update_page], scope=MOVE_SCOPE)
     message = await error(server, "update_page", page_id=20, **args)
+    place = (
+        f"chapter {args['chapter_id']} in book {target}"
+        if "chapter_id" in args
+        else f"book {target}"
+    )
     assert message.startswith(
-        f"Page 20 cannot move from book 2 to book {target}: BOOKSTACK_MCP_SCOPE allows deletes "
-        f"in book {target} but not in book 2. Nothing was written"
+        f"Page 20 cannot move from book 2 to {place}: the grant allows d more in "
+        f"{place} than in book 2. Nothing was written"
     )
     assert sent(library, "PUT") == []
 

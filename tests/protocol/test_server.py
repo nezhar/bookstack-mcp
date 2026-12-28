@@ -906,3 +906,15 @@ async def test_an_answer_after_startup_without_a_version_moves_only_the_links(
     assert result == ["v26.05.0", "v26.05.0", f"{WIKI_URL}/books/handbook"]
     assert changes.count == 0
     assert any("keeping the assumed version" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_grant_with_delete_but_no_create_or_update_lists_only_the_delete_tools(
+    make_server: MakeServer,
+) -> None:
+    tools = await listed(make_server(tools=ALL, grant="book:5=rd"))
+    assert "delete_book" in tools
+    assert "rename_book" not in tools
+    assert "read_book" in tools
+    tools = await listed(make_server(tools=ALL, grant="book:5=r"))
+    assert "delete_book" not in tools
+    assert "rename_book" not in tools

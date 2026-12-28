@@ -355,7 +355,7 @@ async def test_comments_under_a_scope(
     assert below.startswith("The quote is not above the page's first page include")
     assert own["quote"] == "own text"
     assert read_comment(admin_client, own["id"])["content_ref"].startswith("bkmrk-own:")
-    assert read_only.startswith(f"Book {read_book} is read-only for this server")
+    assert read_only.startswith(f"Book {read_book} does not allow update on this server")
     assert outside == outside_list == missing
     assert page_comments(admin_client, read_page)["active"] == []
     assert page_comments(admin_client, outside_page)["active"] == []

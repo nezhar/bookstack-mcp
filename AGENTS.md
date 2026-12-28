@@ -10,9 +10,10 @@ An MCP server for a self-hosted [BookStack](https://www.bookstackapp.com/), buil
 
 All code lives under `src/bookstack_mcp/`:
 
-- `server.py` builds the FastMCP app: toolsets, read-only mode, scope, version gating.
+- `server.py` builds the FastMCP app: toolsets, read-only mode, grant, version gating.
 - `config.py` reads settings from environment variables, and from the file `BOOKSTACK_MCP_ENV_FILE` names, if set (see `.env.example`); never from a `.env` file on its own.
-- `scope.py` enforces `BOOKSTACK_MCP_SCOPE`: which books the server may read, write or delete in.
+- `scope.py` enforces the grant (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`):
+  which shelves, books, chapters and pages the server may read, create in, update or delete.
 - `logs.py` writes JSON logs to stderr.
 - `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
@@ -111,19 +112,24 @@ async def rename_page(
   - `needs` lists names of the yes-or-no `Features` fields (`client/version.py`); on an
     instance without them the tool is hidden and listed in one log line, at startup or when
     BookStack reports its version only after startup.
-  - `instance_wide=True` for a tool working on the whole instance in a way the scope cannot
-    narrow to its books (such as `list_tags`, or `create_book`, whose new book would be
-    outside the scope); it is hidden while a scope is set.
+  - `instance_wide=True` for a tool working on the whole instance in a way the grant cannot
+    narrow to its items (such as `list_tags`); it is hidden while a grant is set.
+  - `hidden_by_shorthand=True` for a tool the `BOOKSTACK_MCP_SCOPE` shorthand must not
+    enable although its modes hold the right (`create_book`: `c` on a shelf); it is hidden
+    while the grant comes from that variable (`Scope.variable`), and the tool refuses such a
+    call itself too.
   - `output=Model` for a tool that returns a FastMCP `ToolResult` to add content blocks
     (such as a file as an embedded resource): `Model` is its structured content, and its
     schema is advertised as the tool's output schema.
   - The function name is the tool name (override with `name=`); a docstring is required.
 - Visibility, applied by `build_server` in this order: only the configured toolsets
   (`enable(tags=..., only=True)`), minus `write` in read-only mode, minus `destructive`
-  unless deletes are possible (`Scope.grants_delete`: a `delete` scope entry, or
-  `BOOKSTACK_MCP_ALLOW_DELETE=true` without a scope), minus `instance_wide` tools while a
-  scope is set and `write` when no scope entry allows writing, minus tools the BookStack
-  version cannot serve.
+  unless deletes are possible (`Scope.grants_delete`: a grant entry with `d`, or
+  `BOOKSTACK_MCP_ALLOW_DELETE=true` without a grant), minus `instance_wide` tools while a
+  grant is set and the `write` tools that are not `destructive` when no grant entry holds `c`
+  or `u` (`Scope.grants_write`; `book:5=rd` lists `delete_item` alone), minus
+  `hidden_by_shorthand` tools under `BOOKSTACK_MCP_SCOPE`, minus tools the BookStack version
+  cannot serve.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
@@ -135,57 +141,92 @@ async def rename_page(
   a version needs for it: the protocol tests fail a request the registry does not list for
   the BookStack version under test, and the contract test checks the registry against
   BookStack's API docs.
-- Scope: every tool that reads or changes shelves, books, chapters, pages or anything on
+- Grant: every tool that reads or changes shelves, books, chapters, pages or anything on
   them (comments, attachments, images, exports) checks `deps.scope` (`scope.Scope`) before
-  it returns content or sends a write. Without `BOOKSTACK_MCP_SCOPE`, `deps.scope.active` is
-  false and every check passes without a request, except a delete check, which passes only
-  with `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
-  - Entries are `read`, `write` or `delete`, each including the ones before; a book gets
-    its book entry's mode, or else the widest of the shelf entries it is on.
-  - After reading an item, check its book: `await deps.scope.require(page["book_id"],
-    via="page")`, with `write=True` before a write and `delete=True` before a delete (plus
-    `fresh=True` before a real one, see "Writing a destructive tool"). With only an id,
-    `await deps.scope.page(page_id, write=..., delete=...)` or `deps.scope.chapter(...)`
-    reads the item, checks it and returns it. For a book id the
-    caller gave, `await deps.scope.require(book_id, write=...)`; for a shelf,
-    `deps.scope.require_shelf(shelf_id, write=..., delete=...)`. After changing a shelf, pass
-    its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting one, call
-    `deps.scope.shelf_deleted(shelf_id)`.
-  - Outside the scope an item looks missing: `require` raises the `BookStackNotFound`
-    BookStack gives for a missing item of that kind, so the caller learns nothing about it.
-    A write to a `read` book, or to a book id the caller named outside the scope, raises
-    `ScopeError`, which says so; check before the first write request. So does a delete in a
-    book or of a shelf whose mode is not `delete`.
-  - No write may widen what the scope allows on an item, judged on fresh shelf lists. A book
-    joining a shelf entry gets that entry's mode: read the shelves again
+  it returns content or sends a write. The grant comes from `BOOKSTACK_MCP_GRANT` or its
+  shorthand `BOOKSTACK_MCP_SCOPE` (never both; `Scope.variable` names the one in use, and
+  error texts name it). Without either, `deps.scope.active` is false and every check passes
+  without a request, except a delete check, which passes only with
+  `BOOKSTACK_MCP_ALLOW_DELETE=true` outside read-only mode.
+  - Rights are `r` (read), `c` (create inside), `u` (update) and `d` (delete); `c`, `u` and
+    `d` imply `r`, an empty entry hides the item and whatever inside it has no more specific
+    entry of its own (`book:5=,page:42=r` reads page 42), and `c` on a page is
+    refused at startup. Entries are on shelves, books, chapters and pages; the modes of
+    `BOOKSTACK_MCP_SCOPE`, `read`, `write` and `delete`, are `r`, `rcu` and `rcud` on shelves
+    and books only. The most specific entry decides: page, then its chapter, then its book, then the union of
+    the shelf entries the book is on. A shelf itself has only its own entry.
+  - After reading a page or chapter, check the item: `await deps.scope.require_item("page",
+    page, need=...)` (`via=` names the kind that should look missing, e.g. `"attachment"`),
+    with `need="u"` before changing the item, `need="c"` before creating content in it, and
+    `need="d"` before a delete (plus `fresh=True` before a real one, see "Writing a
+    destructive tool"); `need` defaults to `"r"`. A yes-or-no read check is
+    `await deps.scope.item_readable("page", page)`. With only an id,
+    `await deps.scope.page(page_id, need=...)` or `deps.scope.chapter(...)` reads the item,
+    checks it and returns it. For a book id the caller gave,
+    `await deps.scope.require(book_id, need=...)` (books only: a page or chapter may have its
+    own entry); for a shelf, `deps.scope.require_shelf(shelf_id, need=...)`. After changing a
+    shelf, pass its re-read to `deps.scope.refresh_shelf(shelf_id, shelf)`; after deleting
+    one, call `deps.scope.shelf_deleted(shelf_id)`.
+  - Outside the grant an item looks missing: `require` and `require_item` raise the
+    `BookStackNotFound` BookStack gives for a missing item of that kind, so the caller learns
+    nothing about it. A write to an item lacking the right it needs, or to a book or shelf id
+    the caller named outside the grant, raises `ScopeError`, which names the missing right and
+    an entry that would give it; check before the first write request. So does a delete
+    without `d`.
+  - No write may widen what the grant allows on an item, judged on fresh shelf lists. A book
+    joining a shelf entry gets that entry's rights: read the shelves again
     (`await deps.scope.refresh()`, once for all books), then check each with
     `await deps.scope.require_join(book_id, shelf_id)`; leaving needs only
-    `require(book_id, write=True)`. A page or chapter moving to another book gets that book's
-    mode: `await deps.scope.require_move(kind, item_id, from_book, to_book)` reads the shelves
-    again itself, checks `write` on both books and refuses a move into a book allowing
-    `delete` from one that does not; pass `to_via="chapter"` when a chapter named the new
-    book, so that it looks missing outside the scope. Creating content needs `write` only.
-  - Lists: drop rows outside the scope (`await deps.scope.readable_books()`,
-    `deps.scope.search_hit_in_scope(...)`) and page what is left yourself;
-    `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
+    `require(book_id, need="u")`. A page or chapter moving gets the rights of its destination:
+    `await deps.scope.require_move_item(kind, item, to_book=..., to_chapter=..., to_via=...)`
+    (the item and, for a page, the target chapter as read) reads the shelves again, checks `u`
+    on the item and `c` at the destination (the chapter, else the book) and refuses a move that
+    would give the item rights it has not now, suggesting the item's own entry; nothing moves,
+    so nothing is checked, when book and chapter stay the same. `to_via` applies to the
+    destination: pass `to_via="chapter"` when a chapter named it, so that it looks missing
+    outside the grant. A chapter moving to another book takes its pages along: then also call
+    `await deps.scope.require_contents("chapter", chapter_id, pages, need="u")` with the pages
+    of the chapter as read (see "Writing a destructive tool" for what it refuses). Creating content needs `c` only. `c` on a shelf lets `create_book`
+    append its new book to that shelf; under `BOOKSTACK_MCP_GRANT` `create_book` needs a
+    `shelf_id` (`update_item` on a shelf still needs `u`). Under `BOOKSTACK_MCP_SCOPE` it stays
+    hidden (`hidden_by_shorthand`) and refuses a call: that variable never allowed creating
+    books, and the `c` in its shelf modes is there for the shelf's books.
+  - Lists: drop rows the grant hides and page what is left yourself. Take
+    `await deps.scope.book_rights_map()` once per call, then keep a row when
+    `deps.scope.row_readable(kind, row, books)` (a search hit:
+    `deps.scope.search_hit_in_scope(hit, books)`); a page row without `chapter_id` is dropped
+    while chapter entries exist, but not a search hit: BookStack's search leaves out null
+    fields, so there it means a page at the top of its book. `await deps.scope.readable_books()` gives the readable book
+    ids. `deps.scope.scan_list(...)` reads a list endpoint, bounded, and keeps matching rows.
     When a bound cuts the reading short (`ScanResult.complete` is false), say so in the
     answer's `notes`: how much was checked and how to narrow the request; never let a cut
     list look complete. Never return a count BookStack gives for a whole list or search
-    (`total`) while a scope is set: it counts items outside the scope, and comparing it
-    across two requests (another query, filter or `since`) tells what those items contain. Where every row is in the scope by construction (a search inside a
-    book in the scope), skip the filtering and keep BookStack's own paging. Where a missing
-    id gives an empty list in BookStack, an id outside the scope does too.
-  - Never return rendered content while a scope is set: the `html` field of a page or a
-    revision and the HTML, PDF and plain-text exports have page includes (`{{@id}}`, `{{@id#section}}`)
-    resolved by BookStack as the API user, pages outside the scope included (up to three
-    levels deep). So does a book's markdown export for the HTML pages at the book's top
-    level. The stored source (`markdown`, `raw_html`) and the markdown export of a page or
-    chapter keep include tags as written. A tool that must render refuses pages that may hold an
-    include at all, as `export` does with `content/includes.py`: reading tags the way BookStack
-    does (PHP `intval` ids, libxml2's parse, `<meta charset>`) is too easy to get wrong.
+    (`total`) while a grant is set: it counts items outside the grant, and comparing it across
+    two requests (another query, filter or `since`) tells what those items contain. Where
+    every row is in the grant by construction (a search inside a readable book), skip the
+    filtering and keep BookStack's own paging, but only while `deps.scope.has_item_entries` is
+    false: a chapter or page entry can hide part of a book, or grant a page in a book the
+    grant does not read. Where a missing id gives an empty list in BookStack, an id outside
+    the grant does too.
+  - A page or chapter granted by its own entry may sit in a book or chapter the grant hides:
+    never return that parent's name or slug. A search hit's `book` and `chapter` are dropped
+    then, a page's URL becomes its permanent link; a chapter's link comes from
+    `tools._parents.chapter_url`, `None` when its book is hidden.
+  - Never return rendered content while a grant is set: the `html` field of a page or a
+    revision and the HTML, PDF and plain-text exports have page includes (`{{@id}}`,
+    `{{@id#section}}`) resolved by BookStack as the API user, pages outside the grant included
+    (up to three levels deep). So does a book's markdown export for the HTML pages at the
+    book's top level. The stored source (`markdown`, `raw_html`) and the markdown export of a
+    page or chapter keep include tags as written. A tool that must render refuses pages that
+    may hold an include at all, as `export` does with `content/includes.py`: reading tags the
+    way BookStack does (PHP `intval` ids, libxml2's parse, `<meta charset>`) is too easy to
+    get wrong.
   - Content of several pages must show which pages it holds, so that one moved into the item
     and out again while BookStack makes it is caught: `export` checks the page and chapter ids
-    in a chapter's or book's HTML export, and refuses its other formats while a scope is set.
+    in a chapter's or book's HTML export, and refuses its other formats while a grant is set.
+    While chapter or page entries exist it also refuses a chapter or book export holding an
+    item the grant hides (BookStack exports what the API user sees); the refusal names neither
+    that item nor its id.
 - Inputs: annotate parameters with `Annotated[..., Field(description=...)]`; return a pydantic
   model. Unknown extra arguments are dropped (and their names logged at DEBUG), not rejected.
 - Errors: raise, don't catch. Every call is wrapped by `tools._base.tool_call`, which turns
@@ -198,10 +239,10 @@ async def rename_page(
 - Resources and prompts must carry a toolset tag too (`tags={"core"}`), or the toolset
   allowlist hides them. A resource reuses the tools' code (the page resource is
   `read_page.markdown_view`, the book resource `browse.browse_book`), so it applies the same
-  scope checks; `resources.resource_call` maps its errors and logs it like `tool_call`.
+  grant checks; `resources.resource_call` maps its errors and logs it like `tool_call`.
   A prompt names only tools the server lists at render time (`list_tools`), and says what
   to do instead where a step needs a hidden one (write tools in read-only mode, `list_tags`
-  under a scope, tools from toolsets that are off).
+  under a grant, tools from toolsets that are off).
 
 ### Writing a destructive tool
 
@@ -214,14 +255,20 @@ possible; `delete_item` is the pattern.
   `StrictBool`, so a string such as `"false"` or a number is refused, not read as a boolean.
 - The dry run reads the item and says what goes with it (BookStack deletes a book's or a
   chapter's contents with it, also those the API user cannot see), so the user can decide.
-- Check the scope with `delete=True` for the dry run as well, so a refused delete shows at
-  once. Outside the scope the item looks missing, as for reads: pass `via=<kind>` to
+- Check the grant with `need="d"` for the dry run as well, so a refused delete shows at
+  once. Outside the grant the item looks missing, as for reads: pass `via=<kind>` to
   `require` for a book named by id, and call `require_shelf(shelf_id)` before
-  `require_shelf(shelf_id, delete=True)` for a shelf.
-- Before a real delete, add `fresh=True` to the `delete=True` check (`require`, `page`,
-  `chapter`): a grant through a shelf may come from a book list minutes old, so the scope reads
-  again the `delete` shelf entries holding the book. A book entry or a shelf's own entry
-  decides without any list, so then nothing is read.
+  `require_shelf(shelf_id, need="d")` for a shelf.
+- Before a real delete, add `fresh=True` to the `need="d"` check (`require`, `page`,
+  `chapter`): a grant through a shelf may come from a book list minutes old, so `Scope` reads
+  again the shelf entries with `d` holding the book. A page, chapter or book entry, or a
+  shelf's own entry, decides without any list, so then nothing is read.
+- Deleting a book or chapter also deletes what is inside: after the `need="d"` check on it,
+  call `await deps.scope.require_contents(kind, item_id, contents, need="d")` with its
+  chapters and pages (`type`, `id`, `book_id`, `chapter_id`), in the dry run too. It refuses
+  when an item inside has its own (or its chapter's) entry without `d`, naming a visible
+  one; an item the grant hides (empty rights) blocks the delete too, and the refusal names
+  neither it nor its id. The dry run says BookStack deletes items the API user cannot see too.
 - Say in the result how to undo it: deleted pages, chapters, books and shelves go to
   BookStack's recycle bin.
 
@@ -251,8 +298,9 @@ async def test_rename_page_hidden_when_read_only(make_server):
 
 Use `raise_on_error=False` on `call_tool` to inspect an error result. These tests prove MCP
 behaviour and error mapping only; what BookStack does is proven by integration tests.
-Pass `scope="book:1=write"` (any settings field) to `make_server` to test a tool under a
-scope; `tests/protocol/test_scope.py` shows the patterns.
+Pass `grant="book:1=rcu,page:4="` or `scope="book:1=write"` (any settings field) to
+`make_server` to test a tool under a grant; `tests/protocol/test_grant.py` and
+`tests/protocol/test_scope.py` show the patterns.
 
 ### Fetching URLs
 

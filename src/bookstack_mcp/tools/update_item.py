@@ -20,6 +20,7 @@ from bookstack_mcp.client.errors import BookStackError
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._base import quote_error
+from bookstack_mcp.tools._parents import chapter_url
 from bookstack_mcp.tools.create_book import DESCRIPTION_MAX, tag_body
 from bookstack_mcp.tools.create_page import (
     NAME_LIMIT,
@@ -52,8 +53,9 @@ class UpdatedItem(BaseModel):
     )
     book_id: int | None = Field(description="The chapter's book after the update; null otherwise.")
     books: list[ShelfBook] | None = Field(
-        description="The shelf's books in order after the update, as the API user sees them; "
-        "null for books and chapters, or when the shelf could not be read back."
+        description="The shelf's books in order after the update, as the API user sees them, "
+        "without those the server's grant hides; null for books and chapters, or when the shelf "
+        "could not be read back."
     )
     tags: list[StoredTag] | None = Field(
         description="The item's tags after the update; null when tags were not sent."
@@ -95,8 +97,8 @@ async def update_item(
         list[BookId] | None,
         Field(
             description="Shelves only: the new list of book ids, in order. Replaces every book on "
-            "the shelf that the API user can see ([] takes them all off); books it cannot see "
-            "stay, after these."
+            "the shelf that the API user can see ([] takes them all off); books it cannot see, or "
+            "that the server's grant hides, stay, after these."
         ),
     ] = None,
     add_books: Annotated[
@@ -155,7 +157,7 @@ async def update_item(
         )
 
     if kind == "book":
-        await deps.scope.require(item_id, write=True)
+        await deps.scope.require(item_id, need="u")
         stored = await deps.client.put_json(BOOKS_UPDATE.path(item_id), body)
         url = deps.links.book(str(stored.get("slug", "")))
         return _result(kind, item_id, url, body, stored, [])
@@ -166,12 +168,28 @@ async def update_item(
 
 async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> UpdatedItem:
     book_id = body.get("book_id")
-    if book_id is not None:
-        await deps.scope.require(book_id, write=True)
     if deps.scope.active:
-        chapter = await deps.scope.chapter(chapter_id, write=True)
+        chapter = await deps.scope.chapter(chapter_id, need="u")
         if book_id is not None:
-            await deps.scope.require_move("chapter", chapter_id, chapter.get("book_id"), book_id)
+            await deps.scope.require_move_item("chapter", chapter, to_book=book_id, to_chapter=None)
+            if book_id != chapter.get("book_id"):
+                # The pages move along; one whose own entry withholds u, or hides it, stays.
+                pages = chapter.get("pages")
+                await deps.scope.require_contents(
+                    "chapter",
+                    chapter_id,
+                    [
+                        {
+                            **p,
+                            "type": "page",
+                            "book_id": chapter.get("book_id"),
+                            "chapter_id": chapter_id,
+                        }
+                        for p in (pages if isinstance(pages, list) else [])
+                        if isinstance(p, Mapping)
+                    ],
+                    need="u",
+                )
     if book_id is not None:
         # BookStack answers a move to a book it cannot find with an HTTP 500: check first.
         found = await deps.client.list_page(BOOKS_LIST.path(), count=1, filters={"id": book_id})
@@ -182,7 +200,7 @@ async def _update_chapter(deps: Deps, chapter_id: int, body: dict[str, Any]) -> 
                 "browse or search."
             )
     stored = await deps.client.put_json(CHAPTERS_UPDATE.path(chapter_id), body)
-    url = deps.links.chapter(str(stored.get("book_slug", "")), str(stored.get("slug", "")))
+    url = await chapter_url(deps, stored) or ""
     return _result("chapter", chapter_id, url, body, stored, [])
 
 
@@ -194,7 +212,7 @@ async def _update_shelf(
     add_books: list[int] | None,
     remove_books: list[int] | None,
 ) -> UpdatedItem:
-    deps.scope.require_shelf(shelf_id, write=True)
+    deps.scope.require_shelf(shelf_id, need="u")
     # One read-modify-write per shelf at a time in this server, so two add_books or
     # remove_books calls cannot lose each other's change. Other BookStack users can still race.
     async with deps.shelf_locks(shelf_id):
@@ -213,7 +231,16 @@ async def _update_shelf(
             )
             return _result("shelf", shelf_id, url, body, stored, notes, read_back=False)
         await deps.scope.refresh_shelf(shelf_id, reread)
-    return _result("shelf", shelf_id, url, body, reread, notes, shelf_books=wanted)
+    seen = [*_book_ids(reread), *(wanted or ())]
+    hidden = frozenset(b for b in seen if _hidden(deps, b))
+    return _result("shelf", shelf_id, url, body, reread, notes, shelf_books=wanted, hidden=hidden)
+
+
+def _hidden(deps: Deps, book_id: int) -> bool:
+    """Whether the grant hides a book on a shelf it reads: only the book's own entry can, as
+    any other book there has at least the shelf's rights. Needs no request."""
+    entry = deps.scope.book_entry(book_id) if deps.scope.active else None
+    return entry is not None and "r" not in entry
 
 
 async def _new_book_list(
@@ -223,8 +250,14 @@ async def _new_book_list(
     add_books: list[int] | None,
     remove_books: list[int] | None,
 ) -> tuple[list[int] | None, list[str]]:
-    """The shelf's new book list (`None`: unchanged) and notes; checks the scope for it."""
+    """The shelf's new book list (`None`: unchanged) and notes; checks the grant for it.
+
+    Books the grant hides stay on the shelf and are not told of."""
     notes: list[str] = []
+    for book in [*(books or ()), *(add_books or ()), *(remove_books or ())]:
+        if _hidden(deps, book):
+            # Refused before the shelf is read: on the shelf or not, the answer is the same.
+            await deps.scope.require(book, need="u")
     current: list[int] | None = None
     if (
         add_books is not None
@@ -234,7 +267,7 @@ async def _new_book_list(
         current = _book_ids(await deps.client.get_json(SHELVES_READ.path(shelf_id)))
     wanted: list[int] | None = None
     if books is not None:
-        wanted = _unique(books)
+        wanted = _unique(books) + [b for b in current or () if _hidden(deps, b)]
     elif current is not None:
         add, remove = _unique(add_books or ()), set(remove_books or ())
         if already := [b for b in add if b in current]:
@@ -245,7 +278,7 @@ async def _new_book_list(
             notes.append(f"Books {_ids(absent)} were not on the shelf.")
         wanted = [b for b in current if b not in remove] + [b for b in add if b not in current]
     if wanted is not None and current is not None and deps.scope.active:
-        # A book joining or leaving a scoped shelf changes the scope: each needs write already,
+        # A book joining or leaving a scoped shelf changes the grant: each needs `u` already,
         # and one joining needs the shelf entry's mode too, so no write widens a book's mode.
         joining = [b for b in wanted if b not in current]
         leaving = [b for b in current if b not in wanted]
@@ -256,7 +289,7 @@ async def _new_book_list(
         for book in joining:
             await deps.scope.require_join(book, shelf_id)
         for book in leaving:
-            await deps.scope.require(book, write=True)
+            await deps.scope.require(book, need="u")
     return wanted, notes
 
 
@@ -269,17 +302,19 @@ def _result(
     notes: list[str],
     *,
     shelf_books: list[int] | None = None,
+    hidden: frozenset[int] = frozenset(),
     read_back: bool = True,
 ) -> UpdatedItem:
     """Build the result from the stored item. `read_back=False`: a shelf whose re-read failed,
-    so `stored` is the update's answer, which lacks the books."""
-    problems = _check(stored, body, shelf_books)
+    so `stored` is the update's answer, which lacks the books. `hidden`: books of the shelf the
+    grant hides, which the result neither lists nor names."""
+    problems = _check(stored, body, shelf_books, hidden)
     listed = None
     if kind == "shelf" and read_back:
         listed = [
             ShelfBook(id=book["id"], name=str(book.get("name", "")))
             for book in _books(stored)
-            if isinstance(book.get("id"), int)
+            if isinstance(book.get("id"), int) and book["id"] not in hidden
         ]
     tags = None
     if "tags" in body:
@@ -305,9 +340,13 @@ def _result(
 
 
 def _check(
-    stored: Mapping[str, Any], body: Mapping[str, Any], shelf_books: list[int] | None
+    stored: Mapping[str, Any],
+    body: Mapping[str, Any],
+    shelf_books: list[int] | None,
+    hidden: frozenset[int],
 ) -> list[str]:
-    """Compare the stored item with what was sent; one note per mismatch."""
+    """Compare the stored item with what was sent; one note per mismatch, naming none of the
+    `hidden` books."""
     problems: list[str] = []
     if "name" in body and bookstack_trim(str(stored.get("name", ""))) != bookstack_trim(
         body["name"]
@@ -327,8 +366,8 @@ def _check(
     # The API user's read-back lists exactly the books it can see, which are the ones sent.
     on_shelf = _book_ids(stored)
     if shelf_books is not None and on_shelf != shelf_books:
-        missing = [b for b in shelf_books if b not in on_shelf]
-        extra = [b for b in on_shelf if b not in shelf_books]
+        missing = [b for b in shelf_books if b not in on_shelf and b not in hidden]
+        extra = [b for b in on_shelf if b not in shelf_books and b not in hidden]
         if missing:
             problems.append(
                 f"books: {_ids(missing)} are not on the shelf. BookStack leaves out books that do "
@@ -340,7 +379,12 @@ def _check(
                 "added them."
             )
         if not missing and not extra:
-            problems.append("books: the shelf's books are in another order than sent.")
+            problems.append(
+                "books: the shelf's books are in another order than sent."
+                if set(on_shelf) == set(shelf_books)
+                else "books: the shelf's books differ from the ones sent; someone else may have "
+                "changed them."
+            )
     return problems
 
 

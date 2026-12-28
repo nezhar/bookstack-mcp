@@ -312,8 +312,8 @@ async def test_shelf_keeps_its_books(make_server: MakeServer, library: FakeBookS
     assert [i["id"] for i in out["items"]] == [4, 5]
     assert out["notes"][:2] == [
         "Only the shelf goes: its books stay, with their chapters and pages.",
-        "This shelf is an entry of the server's scope (BOOKSTACK_MCP_SCOPE): once it is deleted, "
-        "the books that are in the scope only through it are out of the scope.",
+        "This shelf is an entry of the server's grant: once it is deleted, the books that are "
+        "in the grant only through it are out of the grant.",
     ]
     out = await _ok(_server(make_server, allow_delete=True), kind="shelf", id=8)
     assert out["notes"][0] == "Only the shelf goes: its books stay, with their chapters and pages."
@@ -327,13 +327,13 @@ async def test_shelf_keeps_its_books(make_server: MakeServer, library: FakeBookS
 @pytest.mark.parametrize(
     ("kind", "item_id", "message"),
     [
-        ("page", 10, "Book 1 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants read"),
-        ("page", 20, "Book 2 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants write"),
-        ("chapter", 11, "Book 1 allows no deletes on this server"),
-        ("chapter", 21, "Book 2 allows no deletes on this server"),
-        ("book", 1, "Book 1 allows no deletes on this server"),
-        ("book", 2, "Book 2 allows no deletes on this server"),
-        ("shelf", 6, "Shelf 6 allows no deletes on this server: BOOKSTACK_MCP_SCOPE grants write"),
+        ("page", 10, "Book 1 does not allow delete on this server: its grant gives r"),
+        ("page", 20, "Book 2 does not allow delete on this server: its grant gives rcu"),
+        ("chapter", 11, "Book 1 does not allow delete on this server"),
+        ("chapter", 21, "Book 2 does not allow delete on this server"),
+        ("book", 1, "Book 1 does not allow delete on this server"),
+        ("book", 2, "Book 2 does not allow delete on this server"),
+        ("shelf", 6, "Shelf 6 does not allow delete on this server: its grant gives rcu"),
     ],
 )
 async def test_items_without_a_delete_grant_are_refused(
@@ -470,7 +470,7 @@ async def test_a_write_book_cannot_be_put_on_a_delete_shelf_to_delete_it(
     assert join.is_error
     assert join.content[0].text.startswith("Book 6 cannot join shelf 7: on it,")
     assert delete.is_error
-    assert delete.content[0].text.startswith("Book 6 allows no deletes on this server")
+    assert delete.content[0].text.startswith("Book 6 does not allow delete on this server")
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
 
@@ -494,9 +494,10 @@ async def test_content_cannot_be_moved_into_a_delete_book_to_delete_it(
         move = await mcp.call_tool(tool, args, raise_on_error=False)
     assert move.is_error
     item = "Chapter 21" if tool == "update_item" else "Page 20"
+    target = "chapter 31 in book 3" if "chapter_id" in args else "book 3"
     assert move.content[0].text.startswith(
-        f"{item} cannot move from book 2 to book 3: BOOKSTACK_MCP_SCOPE allows deletes in book 3 "
-        "but not in book 2."
+        f"{item} cannot move from book 2 to {target}: the grant allows d more in {target} "
+        "than in book 2."
     )
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
@@ -551,7 +552,7 @@ async def test_a_move_reads_the_shelves_again_when_its_target_joined_a_shelf(
         dry_run = await mcp.call_tool(
             "delete_item", {"kind": "book", "id": 6}, raise_on_error=False
         )
-        assert dry_run.content[0].text.startswith("Book 6 allows no deletes on this server")
+        assert dry_run.content[0].text.startswith("Book 6 does not allow delete on this server")
         # The operator puts book 6 on shelf 7 while the scope's list of it is cached.
         library.add("GET", "/api/shelves/7", _shelf(7, [4, 5, 6]))
         move = await mcp.call_tool(
@@ -559,8 +560,8 @@ async def test_a_move_reads_the_shelves_again_when_its_target_joined_a_shelf(
         )
     assert move.is_error
     assert move.content[0].text.startswith(
-        "Page 20 cannot move from book 2 to book 6: BOOKSTACK_MCP_SCOPE allows deletes in book 6 "
-        "but not in book 2."
+        "Page 20 cannot move from book 2 to book 6: the grant allows d more in book 6 "
+        "than in book 2."
     )
     assert [r for r in _requests(library) if not r.startswith("GET")] == []
 
@@ -685,3 +686,24 @@ async def test_bookstack_errors_are_mapped(make_server: MakeServer, library: Fak
     assert error.startswith(
         "BookStack error (HTTP 403): You do not have permission to perform this action. Hint:"
     )
+
+
+async def test_shelf_dry_run_leaves_out_books_the_grant_hides(
+    make_server: MakeServer, library: FakeBookStack
+) -> None:
+    library.add(
+        "GET",
+        "/api/shelves/7",
+        _shelf(7, [4, 5])
+        | {
+            "books": [
+                {"id": 4, "name": "Book 4", "slug": "book-4"},
+                {"id": 5, "name": SECRET, "slug": "payroll"},
+            ]
+        },
+    )
+    server = _server(make_server, grant="shelf:7=rcud,book:5=")
+    for args in ({}, {"dry_run": False, "confirm": True}):
+        out = await _ok(server, kind="shelf", id=7, **args)
+        assert (out["books"], [i["id"] for i in out["items"]]) == (1, [4])
+        assert SECRET not in json.dumps(out)

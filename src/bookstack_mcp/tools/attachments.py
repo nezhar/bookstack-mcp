@@ -1,7 +1,7 @@
 """The attachment tools: `list_attachments`, `read_attachment` and `add_attachment`.
 
 An attachment belongs to a page (`uploaded_to`) and is either a link (`external`) or an
-uploaded file. The scope of an attachment is the scope of its page's book.
+uploaded file. The grant decides for an attachment as for its page.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ async def list_attachments(
             page = await deps.client.get_json(PAGES_READ.path(page_id))
         except BookStackNotFound:
             return empty  # what BookStack lists for a page that does not exist
-        if not await deps.scope.can_read(_field(page, "book_id")):
+        if not await deps.scope.item_readable("page", page if isinstance(page, Mapping) else {}):
             return empty
     result = await deps.client.list_page(
         ATTACHMENTS_LIST.path(), count=MAX_COUNT, sort="order", filters={"uploaded_to": page_id}
@@ -185,7 +185,7 @@ async def read_attachment(
     row: Mapping[str, Any] | None = None
     if deps.scope.active:
         # Check the page's book before the content is read, so an attachment outside the
-        # scope gets the answer of a missing one whatever reading it would have done.
+        # grant gets the answer of a missing one whatever reading it would have done.
         row = await _list_row(deps, attachment_id)
         await _require_page(deps, row)
     try:
@@ -269,7 +269,7 @@ async def _list_row(deps: Deps, attachment_id: int) -> Mapping[str, Any]:
 
 
 async def _require_page(deps: Deps, attachment: Mapping[str, Any]) -> None:
-    """Pass when the scope may read the attachment's page; else it looks missing."""
+    """Pass when the grant may read the attachment's page; else it looks missing."""
     page_id = _field(attachment, "uploaded_to")
     if page_id is None:
         raise not_found("attachment")
@@ -277,7 +277,9 @@ async def _require_page(deps: Deps, attachment: Mapping[str, Any]) -> None:
         page = await deps.client.get_json(PAGES_READ.path(page_id))
     except BookStackNotFound:
         raise not_found("attachment") from None
-    await deps.scope.require(_field(page, "book_id"), via="attachment")
+    await deps.scope.require_item(
+        "page", page if isinstance(page, Mapping) else {}, via="attachment"
+    )
 
 
 def _too_large(
@@ -398,7 +400,7 @@ async def add_attachment(
             file_base64 or "", filename or _plain_name(name), deps.settings.max_upload_bytes
         )
 
-    await deps.scope.page(page_id, write=True)
+    await deps.scope.page(page_id, need="u")
     if upload is None:
         body = {"name": name, "uploaded_to": page_id, "link": link}
         created = await deps.client.post_json(ATTACHMENTS_CREATE.path(), body)

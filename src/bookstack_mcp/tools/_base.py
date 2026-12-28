@@ -167,7 +167,8 @@ class Deps:
     time; a later answer replaces the fallback (see `switch_system`). A call reads it from
     its own snapshot (`snapshot`), so it works with one version from start to end."""
     scope: Scope
-    """The shelves and books `BOOKSTACK_MCP_SCOPE` allows; check items against it."""
+    """The grant (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`): what the
+    server may do on shelves, books, chapters and pages; check items against it."""
     page_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
     """Serialises page writes (`tools.page_write.write_page`) within this process."""
     shelf_locks: PageLocks = dataclasses.field(default_factory=PageLocks, compare=False)
@@ -329,6 +330,7 @@ class ToolSpec:
     needs: frozenset[str]
     title: str | None
     instance_wide: bool = False
+    hidden_by_shorthand: bool = False
     output: type[BaseModel] | None = None
 
     @property
@@ -373,6 +375,7 @@ def tool(
     open_world: bool = False,
     needs: Iterable[str] = (),
     instance_wide: bool = False,
+    hidden_by_shorthand: bool = False,
     output: type[BaseModel] | None = None,
     name: str | None = None,
     title: str | None = None,
@@ -387,9 +390,13 @@ def tool(
       (read-only tools always are).
     - `open_world`: the tool reaches beyond BookStack, such as fetching a URL.
     - `needs`: `Features` field names the tool requires; on an older BookStack it is hidden.
-    - `instance_wide`: the tool works on the whole instance in a way the scope cannot narrow
-      to its books (such as listing every tag in use, or creating a book outside any scope
-      entry); it is hidden while `BOOKSTACK_MCP_SCOPE` is set.
+    - `instance_wide`: the tool works on the whole instance in a way the grant cannot narrow
+      to its items (such as listing every tag in use); it is hidden while a grant is set
+      (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`).
+    - `hidden_by_shorthand`: the tool is hidden while the grant comes from
+      `BOOKSTACK_MCP_SCOPE`, whose modes allow more on it than that variable used to (such as
+      `create_book`, which `c` in a shelf's `write` mode would enable); it needs
+      `BOOKSTACK_MCP_GRANT`. The tool refuses such a call itself too.
     - `output`: for a tool that returns a FastMCP `ToolResult` (to add content blocks such as
       a file), the model of its structured content, advertised as the output schema.
     """
@@ -414,6 +421,7 @@ def tool(
             needs=needed,
             title=title,
             instance_wide=instance_wide,
+            hidden_by_shorthand=hidden_by_shorthand,
             output=output,
         )
 

@@ -11,7 +11,7 @@ never `.env` in the working directory on its own: an MCP client may start the se
 project whose `.env` would otherwise turn off TLS checks, allow deletes or widen the scope.
 Without the variable, a `.env` there that sets a setting the environment leaves unset stops
 startup instead (only its names are looked at): the server read such a file on its own before,
-and dropping a scope or read-only mode kept in it without a word would widen what the server
+and dropping a grant or read-only mode kept in it without a word would widen what the server
 may do. `BOOKSTACK_MCP_ENV_FILE` naming the null device (`os.devnull`) reads no file and skips
 that check.
 """
@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from enum import StrEnum
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -44,13 +44,20 @@ from pydantic_settings import (
 
 __all__ = [
     "ENV_FILE_VAR",
+    "LADDER",
     "AccessMode",
     "ConfigError",
+    "GrantEntry",
+    "GrantKind",
+    "GrantVariable",
     "LogLevel",
-    "ScopeEntry",
+    "Right",
+    "Rights",
     "Settings",
     "Toolset",
     "Transport",
+    "format_rights",
+    "parse_grant",
     "parse_scope",
     "unreadable_dotenv_note",
 ]
@@ -74,19 +81,58 @@ class Toolset(StrEnum):
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 AccessMode = Literal["read", "write", "delete"]
-"""What a `BOOKSTACK_MCP_SCOPE` entry allows: reading only; reading and writing; or reading,
-writing and deleting (sending items to BookStack's recycle bin). Each includes the ones before."""
+"""A `BOOKSTACK_MCP_SCOPE` mode: reading only; reading and writing; or reading, writing and
+deleting (sending items to BookStack's recycle bin). Each is a shorthand for rights (`LADDER`)."""
+
+Right = Literal["r", "c", "u", "d"]
+"""Read, create (inside the item), update (the item), delete (the item)."""
+
+Rights = frozenset[Right]
+
+RIGHT_ORDER: tuple[Right, ...] = ("r", "c", "u", "d")
+
+LADDER: Mapping[AccessMode, Rights] = {
+    "read": frozenset({"r"}),
+    "write": frozenset({"r", "c", "u"}),
+    "delete": frozenset({"r", "c", "u", "d"}),
+}
+"""What each `BOOKSTACK_MCP_SCOPE` mode grants."""
+
+GrantKind = Literal["shelf", "book", "chapter", "page"]
+
+GrantVariable = Literal["BOOKSTACK_MCP_GRANT", "BOOKSTACK_MCP_SCOPE"]
+"""The settings a grant may come from."""
 
 
-class ScopeEntry(BaseModel, frozen=True):
-    """One `BOOKSTACK_MCP_SCOPE` entry, such as `shelf:3=read`."""
+def format_rights(rights: Rights) -> str:
+    """`rights` as letters in the order r, c, u, d; empty for none."""
+    return "".join(right for right in RIGHT_ORDER if right in rights)
 
-    kind: Literal["shelf", "book"]
+
+class GrantEntry(BaseModel, frozen=True):
+    """One grant entry, such as `book:12=rcu` or `page:42=` (hidden)."""
+
+    kind: GrantKind
     id: int
-    mode: AccessMode
+    rights: Rights
+
+    @field_validator("rights", mode="after")
+    @classmethod
+    def _imply_read(cls, rights: Rights) -> Rights:
+        return rights | {"r"} if rights else rights
+
+    @model_validator(mode="after")
+    def _no_create_in_a_page(self) -> GrantEntry:
+        if self.kind == "page" and "c" in self.rights:
+            raise ValueError("c is not allowed on a page: nothing is created inside a page")
+        return self
+
+    def read_only(self) -> GrantEntry:
+        """This entry with only its read right left (`BOOKSTACK_MCP_READ_ONLY`)."""
+        return self.model_copy(update={"rights": self.rights & {"r"}})
 
     def __str__(self) -> str:
-        return f"{self.kind}:{self.id}={self.mode}"
+        return f"{self.kind}:{self.id}={format_rights(self.rights)}"
 
 
 _SCOPE_ENTRY = re.compile(r"(?P<kind>[a-z]+)\s*:\s*(?P<id>[0-9]+)\s*=\s*(?P<mode>[a-z]+)")
@@ -94,7 +140,7 @@ _SCOPE_FORM = "shelf:<id>=read|write|delete or book:<id>=read|write|delete"
 _MAX_ID_DIGITS = 18
 
 
-def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
+def parse_scope(value: str) -> tuple[GrantEntry, ...]:
     """Parse `BOOKSTACK_MCP_SCOPE`, such as `shelf:3=read,book:12=write,book:14=delete`.
 
     Kinds and modes are case-insensitive and spaces around the separators are ignored.
@@ -108,7 +154,7 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
             "the API token's user can reach), unset the variable instead of leaving it empty"
         )
     problems: list[str] = []
-    entries: list[ScopeEntry] = []
+    entries: list[GrantEntry] = []
     seen: dict[tuple[str, int], int] = {}
     for number, part in enumerate(parts, 1):
         match = _SCOPE_ENTRY.fullmatch(part.lower())
@@ -132,13 +178,78 @@ def parse_scope(value: str) -> tuple[ScopeEntry, ...]:
             )
             continue
         seen[key] = number
-        entries.append(ScopeEntry.model_validate({"kind": kind, "id": key[1], "mode": mode}))
+        entries.append(
+            GrantEntry(kind=cast(GrantKind, kind), id=key[1], rights=LADDER[cast(AccessMode, mode)])
+        )
     if problems:
         raise ValueError("; ".join(problems))
     return tuple(entries)
 
 
-_SCOPE_VAR = "BOOKSTACK_MCP_SCOPE"
+_GRANT_ENTRY = re.compile(r"(?P<kind>[a-z]+)\s*:\s*(?P<id>[0-9]+)\s*=\s*(?P<rights>[a-z]*)")
+_GRANT_FORM = "<shelf|book|chapter|page>:<id>=<rights>, rights from r, c, u, d (empty hides it)"
+
+
+def parse_grant(value: str) -> tuple[GrantEntry, ...]:
+    """Parse `BOOKSTACK_MCP_GRANT`, such as `shelf:3=rcud,book:12=r,page:42=`.
+
+    Kinds and rights are case-insensitive and spaces around the separators are ignored.
+    Raises `ValueError` naming every broken entry by its position, never by its value.
+    """
+    parts = [part.strip() for part in value.split(",")]
+    parts = [part for part in parts if part]
+    if not parts:
+        raise ValueError(
+            f"must list at least one entry of the form {_GRANT_FORM}; for no limit (everything "
+            "the API token's user can reach), unset the variable instead of leaving it empty"
+        )
+    problems: list[str] = []
+    entries: list[GrantEntry] = []
+    seen: dict[tuple[str, int], int] = {}
+    for number, part in enumerate(parts, 1):
+        match = _GRANT_ENTRY.fullmatch(part.lower())
+        if match is None:
+            problems.append(f"entry {number} is not of the form {_GRANT_FORM}")
+            continue
+        kind, digits, letters = match["kind"], match["id"].lstrip("0"), match["rights"]
+        if kind not in ("shelf", "book", "chapter", "page"):
+            problems.append(f"entry {number} must start with shelf, book, chapter or page")
+            continue
+        if not digits or len(digits) > _MAX_ID_DIGITS:
+            problems.append(f"entry {number} needs an id that is a whole number from 1 up")
+            continue
+        if set(letters) - set(RIGHT_ORDER):
+            problems.append(f"entry {number} may only use the letters r, c, u and d")
+            continue
+        if len(set(letters)) != len(letters):
+            problems.append(f"entry {number} names a right twice")
+            continue
+        if kind == "page" and "c" in letters:
+            problems.append(
+                f"entry {number}: c is not allowed on a page, as nothing is created inside one"
+            )
+            continue
+        key = (kind, int(digits))
+        if key in seen:
+            problems.append(
+                f"entries {seen[key]} and {number} name the same {kind}; list each one once"
+            )
+            continue
+        seen[key] = number
+        entries.append(
+            GrantEntry(
+                kind=cast(GrantKind, kind), id=key[1], rights=cast(Rights, frozenset(letters))
+            )
+        )
+    if problems:
+        raise ValueError("; ".join(problems))
+    return tuple(entries)
+
+
+_SCOPE_VAR: GrantVariable = "BOOKSTACK_MCP_SCOPE"
+_GRANT_VAR: GrantVariable = "BOOKSTACK_MCP_GRANT"
+_BLANK_REFUSED = (_SCOPE_VAR, _GRANT_VAR)
+"""The settings whose blank value is refused rather than read as unset (see `_BlankScope`)."""
 
 ENV_FILE_VAR = "BOOKSTACK_MCP_ENV_FILE"
 """Names the env file `Settings.load()` reads, or the null device (`os.devnull`) for none. Taken
@@ -206,10 +317,11 @@ class _EnvFileContent(DotEnvSettingsSource):
 
 
 class _BlankScope(PydanticBaseSettingsSource):
-    """Hands on a blank `BOOKSTACK_MCP_SCOPE`, so that its validator refuses it.
+    """Hands on a blank `BOOKSTACK_MCP_SCOPE` or `BOOKSTACK_MCP_GRANT`, so that its validator
+    refuses it.
 
-    `env_ignore_empty` drops empty values, and without a scope the server reaches everything:
-    `BOOKSTACK_MCP_SCOPE=${VAR}` in a Compose file with `VAR` unset would lift every limit.
+    `env_ignore_empty` drops empty values, and without a grant the server reaches everything:
+    `BOOKSTACK_MCP_GRANT=${VAR}` in a Compose file with `VAR` unset would lift every limit.
     The environment is looked at first, then the env file's `content` if one is read, as
     `Settings` reads them.
     """
@@ -226,11 +338,15 @@ class _BlankScope(PydanticBaseSettingsSource):
         return None, field_name, False
 
     def __call__(self) -> dict[str, Any]:
-        for source in self._sources:
-            value = source.env_vars.get(_SCOPE_VAR if source.case_sensitive else _SCOPE_VAR.lower())
-            if value is not None:
-                return {_SCOPE_VAR: value} if not value.strip() else {}
-        return {}
+        found: dict[str, Any] = {}
+        for var in _BLANK_REFUSED:
+            for source in self._sources:
+                value = source.env_vars.get(var if source.case_sensitive else var.lower())
+                if value is not None:
+                    if not value.strip():
+                        found[var] = value
+                    break
+        return found
 
 
 class _EnvFileBehindEnvironment(PydanticBaseSettingsSource):
@@ -333,7 +449,7 @@ class Settings(BaseSettings):
     )
     read_only: bool = Field(default=False, validation_alias="BOOKSTACK_MCP_READ_ONLY")
     allow_delete: bool = Field(default=False, validation_alias="BOOKSTACK_MCP_ALLOW_DELETE")
-    """Without `scope`, whether deletes are on; with one, `delete` entries decide instead."""
+    """Without a grant, whether deletes are on; with one, entries with `d` decide instead."""
     requests_per_minute: int = Field(
         default=150, ge=1, le=10000, validation_alias="BOOKSTACK_MCP_REQUESTS_PER_MINUTE"
     )
@@ -368,10 +484,16 @@ class Settings(BaseSettings):
     verify_tls: bool = Field(default=True, validation_alias="BOOKSTACK_MCP_VERIFY_TLS")
     ca_bundle: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_CA_BUNDLE")
     log_level: LogLevel = Field(default="INFO", validation_alias="BOOKSTACK_MCP_LOG_LEVEL")
-    scope: Annotated[tuple[ScopeEntry, ...] | None, NoDecode] = Field(
+    scope: Annotated[tuple[GrantEntry, ...] | None, NoDecode] = Field(
         default=None, validation_alias=_SCOPE_VAR
     )
-    """The shelves and books the server may reach, or `None` for no limit."""
+    """The shelves and books the server may reach (`BOOKSTACK_MCP_SCOPE`), or `None`."""
+    grant: Annotated[tuple[GrantEntry, ...] | None, NoDecode] = Field(
+        default=None, validation_alias=_GRANT_VAR
+    )
+    """The shelves, books, chapters and pages the server may reach, with their rights
+    (`BOOKSTACK_MCP_GRANT`), or `None`. At most one of `grant` and `scope` is set; read
+    `access_entries` for whichever it is."""
 
     transport: Transport = Field(default="stdio", validation_alias="BOOKSTACK_MCP_TRANSPORT")
     host: str = Field(default="127.0.0.1", min_length=1, validation_alias="BOOKSTACK_MCP_HOST")
@@ -460,6 +582,18 @@ class Settings(BaseSettings):
         return self._notices
 
     @property
+    def access_entries(self) -> tuple[GrantEntry, ...] | None:
+        """The configured grant: `BOOKSTACK_MCP_GRANT`, else `BOOKSTACK_MCP_SCOPE`, else `None`
+        for no limit."""
+        return self.grant if self.grant is not None else self.scope
+
+    @property
+    def access_variable(self) -> GrantVariable:
+        """The variable the grant comes from: `BOOKSTACK_MCP_SCOPE` when that one is set, else
+        `BOOKSTACK_MCP_GRANT` (also when neither is)."""
+        return _SCOPE_VAR if self.scope is not None else _GRANT_VAR
+
+    @property
     def api_url(self) -> str:
         """Base URL of the REST API."""
         return f"{self.url}/api"
@@ -545,6 +679,11 @@ class Settings(BaseSettings):
     @classmethod
     def _parse_scope(cls, value: Any) -> Any:
         return parse_scope(value) if isinstance(value, str) else value
+
+    @field_validator("grant", mode="before")
+    @classmethod
+    def _parse_grant(cls, value: Any) -> Any:
+        return parse_grant(value) if isinstance(value, str) else value
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -648,6 +787,15 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _one_grant_variable(self) -> Self:
+        if self.grant is not None and self.scope is not None:
+            raise ValueError(
+                f"set {_GRANT_VAR} or {_SCOPE_VAR}, not both: {_SCOPE_VAR} is a shorthand for "
+                f"shelf and book entries of {_GRANT_VAR}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _strip_api_suffix(self) -> Self:
         if self.url.endswith("/api"):
             self.url = self.url.removesuffix("/api").rstrip("/")
@@ -713,12 +861,13 @@ _DOTENV = ".env"
 
 def _used(values: Mapping[str, str | None]) -> set[str]:
     """The names among `values` (in lower case) that `Settings` takes a value from: not an
-    empty one (`env_ignore_empty`), except a blank `BOOKSTACK_MCP_SCOPE`, which it refuses
-    (`_BlankScope`)."""
+    empty one (`env_ignore_empty`), except a blank `BOOKSTACK_MCP_SCOPE` or
+    `BOOKSTACK_MCP_GRANT`, which it refuses (`_BlankScope`)."""
+    blank_refused = {var.lower() for var in _BLANK_REFUSED}
     return {
         name
         for name, value in values.items()
-        if value or (name == _SCOPE_VAR.lower() and value is not None)
+        if value or (name in blank_refused and value is not None)
     }
 
 

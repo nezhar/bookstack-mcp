@@ -14,9 +14,11 @@ the contract test (``tests/contract``) shares them: one instance per run.
 from __future__ import annotations
 
 import secrets
+import struct
 import subprocess
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -151,6 +153,20 @@ def api(client: httpx2.Client, method: str, path: str, **kwargs: Any) -> httpx2.
         time.sleep(float(response.headers.get("Retry-After", "5")))
         response = client.request(method, path, **kwargs)
     return response
+
+
+def png() -> bytes:
+    """A valid PNG of one pixel."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(b"\x00\xff\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
 
 
 def _expect(response: httpx2.Response, status: int) -> Any:

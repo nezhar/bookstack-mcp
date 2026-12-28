@@ -351,7 +351,7 @@ async def test_instance_with_flags_and_a_scope(make_server: MakeServer) -> None:
     assert info["toolsets"] == ["core", "collab", "files"]
     assert (info["read_only"], info["allow_delete"]) == (True, True)
     # Ids and modes only, with read-only mode applied.
-    assert info["scope"] == ["shelf:7=read", "book:3=read"]
+    assert info["scope"] == ["shelf:7=r", "book:3=r"]
 
 
 # -- logging ---------------------------------------------------------------------------

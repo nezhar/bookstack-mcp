@@ -53,7 +53,7 @@ async def create_chapter(
     new chapter's id and link.
     """
     if deps.scope.active:
-        await deps.scope.require(book_id, write=True)
+        await deps.scope.require(book_id, need="c")
         if default_template_id is not None:
             await deps.scope.page(default_template_id)
 

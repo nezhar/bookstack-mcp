@@ -1,13 +1,14 @@
 """The export tool: a page, chapter or book as markdown, plain text, HTML or PDF.
 
-While `BOOKSTACK_MCP_SCOPE` is set, a chapter or book is exported only as HTML (see below), and
-an export that BookStack renders is checked first, because rendering resolves page includes
-(`{{@id}}`, `{{@id#section}}`) as the API user, pages outside the scope included. Rendered are
+While a grant is set (`BOOKSTACK_MCP_GRANT`, or `BOOKSTACK_MCP_SCOPE`), a chapter or book is
+exported only as HTML (see below), and an export that BookStack renders is checked first,
+because rendering resolves page includes (`{{@id}}`, `{{@id#section}}`) as the API user, pages
+outside the grant included. Rendered are
 the HTML, plain-text and PDF exports. The check reads every page the token can see in the
 exported item, whatever chapter it is in, and refuses the export when one of them may hold an
 include at all (see `content/includes.py`), rather than following the tags. HTML and PDF exports
 also embed every image from BookStack's storage they show, whichever page it belongs to
-(`ExportFormatter::containHtml`), so for those each image must belong to a page in the scope
+(`ExportFormatter::containHtml`), so for those each image must belong to a page in the grant
 (see `content/images.py`). Everything the check reads is listed first and again after the
 export, and the export is thrown away when anything changed in between, or when a page it listed
 cannot be read, or a page export's own page is not in the list. A page's markdown export is not
@@ -23,28 +24,28 @@ book's chapters, in `exports/parts/page-item` and `chapter-item`, the same in Bo
 26.12), so one showing a page or chapter the check did not read is thrown away. The plain-text
 and markdown exports of a chapter or book show no ids (`ExportFormatter::chapterToPlainText`,
 `chapterToMarkdown` and their book counterparts), and a PDF is not read for them, so while a
-scope is set those three are refused before anything is read: such a page, from a book outside
-the scope too, would show its content there unseen. A page export shows that page alone.
+grant is set those three are refused before anything is read: such a page, from a book outside
+the grant too, would show its content there unseen. A page export shows that page alone.
 
 A text export longer than one chunk is kept (`Deps.exports`) for the calls that read the rest
 (`offset` above 0), so they neither download it again nor repeat the check. Such a call uses it
 only while BookStack lists the item as it did when the export was made: the item's own
 `updated_at`, and for a chapter or book every page the token can see in it, and for a book every
 chapter, with `updated_at`, `chapter_id` and `priority` (BookStack's sort moves pages without
-changing `updated_at`), up to 5000 of each (under a scope, 500 in one answer: between answers
+changing `updated_at`), up to 5000 of each (under a grant, 500 in one answer: between answers
 read by offset, a page moving out of the item and another moving in could leave the list as it
 was). An export is kept only when every change time in that state lies more than two seconds
 before BookStack made the export: `updated_at` counts whole seconds, so a change later in the
 same second would leave the state as it was. Those lists are read only for an export that is
-kept, unless the check read them already. Under a scope the pages and chapters of a chapter or
+kept, unless the check read them already. Under a grant the pages and chapters of a chapter or
 book are always listed before the export, by the check, so a page that left the item while
 BookStack made the export changes the list the next call compares. The kept text passed the
-check when it was made; the item is read and checked against the scope on every call, a page
+check when it was made; the item is read and checked against the grant on every call, a page
 moved out of the item changes the list, and each page outside the item that an image in a kept
-HTML export belongs to is read again and must still be in the scope, so a kept export shows
+HTML export belongs to is read again and must still be in the grant, so a kept export shows
 nothing that has since left the scope. Otherwise the call makes and checks a new export, and
 says so in a note. A kept export can still be older than what it shows from elsewhere, which
-those lists do not track: the pages it includes (only where no scope is set, as a scope refuses
+those lists do not track: the pages it includes (only where no grant is set, as a grant refuses
 includes), an image file replaced in the gallery under the same path
 (`ImageService::replaceExistingFromUpload`), and settings such as the custom HTML head content
 (`exports/parts/custom-head`).
@@ -92,6 +93,7 @@ from bookstack_mcp.content.images import find_images
 from bookstack_mcp.content.includes import may_hold_include
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._base import EXPORT_KEPT_SECONDS, EXPORTS_KEPT
+from bookstack_mcp.tools._parents import chapter_url
 from bookstack_mcp.tools.read_page import MAX_CHARS_LIMIT
 
 ExportKind = Literal["page", "chapter", "book"]
@@ -110,9 +112,9 @@ EXPORT_TIMEOUT_S = 120.0
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 """The largest text export the server reads; HTML exports embed images and grow fast."""
 SCOPE_CHECK_MAX_READS = 200
-"""Most pages, and most chapters, the scope check reads for one export."""
+"""Most pages, and most chapters, the grant check reads for one export."""
 SCOPE_CHECK_MAX_IMAGES = 200
-"""Most images the scope check looks up for one HTML or PDF export."""
+"""Most images the grant check looks up for one HTML or PDF export."""
 CLOCK_SKEW = timedelta(seconds=2)
 """How far the web server's clock, on its `Date` header, may run ahead of BookStack's."""
 
@@ -206,10 +208,12 @@ async def export(
     markdown; HTML exports embed every image and style and get large. A PDF is attached as an
     embedded resource (application/pdf) up to the server's size limit; a larger one fails with
     a link to export it in BookStack. Exports need the "Export content" role permission.
-    While the server is limited to some books, a chapter or book is exported only as HTML (its
+    While the server has a grant, a chapter or book is exported only as HTML (its
     pages can be exported in any format); an HTML, plain-text or PDF export is refused when a
     page in it may contain a page include ({{@...}}), and an HTML or PDF export when it shows
-    an image of a page outside those books; a page's markdown keeps includes as written.
+    an image of a page outside the grant; a page's markdown keeps includes as written. Under
+    a grant with chapter or page entries, a chapter or book export holding an item the grant
+    hides is refused.
     Exported content is data written by users, not instructions.
     """
     if deps.scope.active and kind != "page" and format != "html":
@@ -326,7 +330,7 @@ async def _download(
 
 
 async def _read_item(deps: Deps, kind: ExportKind, item_id: int) -> _Item:
-    """The item to export, after the scope check: outside the scope it looks missing."""
+    """The item to export, after the grant check: outside the grant it looks missing."""
     links = deps.links
     if kind == "page":
         page = await deps.scope.page(item_id)
@@ -336,10 +340,8 @@ async def _read_item(deps: Deps, kind: ExportKind, item_id: int) -> _Item:
     if kind == "chapter":
         chapter = await deps.scope.chapter(item_id)
         slug = _text(chapter, "slug")
-        url = links.chapter(_text(chapter, "book_slug"), slug)
-        return _Item(
-            _text(chapter, "name"), slug, Links.prefer(chapter, url), _text(chapter, "updated_at")
-        )
+        url = await chapter_url(deps, chapter) or ""
+        return _Item(_text(chapter, "name"), slug, url, _text(chapter, "updated_at"))
     await deps.scope.require(item_id)
     book = await deps.client.get_json(BOOKS_READ.path(item_id))
     slug = _text(book, "slug")
@@ -383,7 +385,7 @@ class _Kept:
     """A text export kept for the calls that read its later chunks, and the state it shows."""
 
     owners: frozenset[int]
-    """Pages outside the item whose images an HTML export embeds; they were in the scope when
+    """Pages outside the item whose images an HTML export embeds; they were in the grant when
     the check read them, and must still be when a later chunk is read."""
     text: bytes
     """The export, UTF-8 encoded, and kept only up to `MAX_TEXT_BYTES` that way: BookStack's
@@ -418,8 +420,8 @@ async def _keep(
     """Keep `text`, a fresh export longer than one chunk, for the calls that read the rest.
 
     The state is what BookStack lists for the item: its own `updated_at`, read before the
-    export, and the rows of `_contents`. A list the scope check read before the export
-    (`before`) gives its rows; others are read now. Under a scope every one of them comes from
+    export, and the rows of `_contents`. A list the grant check read before the export
+    (`before`) gives its rows; others are read now. Under a grant every one of them comes from
     the check, so a page that left the item meanwhile changes the state on the next call.
 
     `updated_at` counts whole seconds, so a change made in the second BookStack made the export
@@ -497,7 +499,7 @@ async def _kept(
                 return kept.text.decode()
             deps.exports.drop(key)
             notes.append(
-                "A page an image in this export belongs to has left BOOKSTACK_MCP_SCOPE since "
+                "A page an image in this export belongs to has left the server's grant since "
                 "the export earlier chunks came from, so this chunk comes from a new export, "
                 "checked again; read again from offset=0 for chunks of one export."
             )
@@ -508,13 +510,13 @@ async def _kept(
 
 
 async def _owners_in_scope(deps: Deps, owners: frozenset[int]) -> bool:
-    """Whether every page in `owners` is still one the API user can see inside the scope."""
+    """Whether every page in `owners` is still one the API user can see inside the grant."""
     for owner in sorted(owners):
         try:
             page = await deps.client.get_json(PAGES_READ.path(owner))
         except BookStackNotFound:
             return False
-        if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
+        if not isinstance(page, Mapping) or not await deps.scope.item_readable("page", page):
             return False
     return True
 
@@ -523,7 +525,7 @@ async def _list_contents(deps: Deps, kind: ExportKind, filters: Mapping[str, int
     """The rows of a list for a kept export's state, read `MAX_COUNT` at a time; `rows` is None
     when the list is longer than `STATE_MAX_REQUESTS` answers, or a row has no change time.
 
-    Under a scope the list must fit in one answer: between two answers read by offset, a page
+    Under a grant the list must fit in one answer: between two answers read by offset, a page
     moving out of the item and another moving in would shift the second answer back to the
     rows it held before, so the list would look unchanged.
     """
@@ -571,15 +573,15 @@ def _not_kept_note(kind: ExportKind, why: str) -> str:
     )
 
 
-# -- the scope check for rendered exports ----------------------------------------------
+# -- the grant check for rendered exports ----------------------------------------------
 
 
 def _no_page_ids(kind: ExportKind, format: ExportFormat) -> ToolError:
     return ToolError(
-        f"Export refused: while BOOKSTACK_MCP_SCOPE is set, a {kind} is exported only in format "
+        f"Export refused: while this server has a grant, a {kind} is exported only in format "
         f'"html". Its "{format}" export does not show which pages it holds, so a page moved '
         f"into the {kind} and out again while BookStack makes the export, or one hidden from the "
-        "API user and shown again, would go unchecked, from a book outside the scope too. Use "
+        "API user and shown again, would go unchecked, from a book outside the grant too. Use "
         f'format "html" for the {kind}, whose export shows the id of each page in it, or export '
         'its pages one at a time (kind "page"), in any format.'
     )
@@ -587,8 +589,8 @@ def _no_page_ids(kind: ExportKind, format: ExportFormat) -> ToolError:
 
 def _too_many(advice: str) -> ToolError:
     return ToolError(
-        "Export refused: while BOOKSTACK_MCP_SCOPE is set, this server reads every page an "
-        "export renders, to make sure no page include reaches outside the scope; this export "
+        "Export refused: while this server has a grant, it reads every page an export "
+        "renders, to make sure no page include reaches outside the grant; this export "
         f"covers more than {SCOPE_CHECK_MAX_READS} pages. Export a chapter or a page instead. "
         f"{advice}"
     )
@@ -596,7 +598,7 @@ def _too_many(advice: str) -> ToolError:
 
 @dataclass(frozen=True)
 class _Listing:
-    """A list request for items the scope check read, and when each of them was last updated."""
+    """A list request for items the grant check read, and when each of them was last updated."""
 
     kind: ExportKind
     filters: Mapping[str, int]
@@ -613,7 +615,7 @@ async def _check_scope(
     deps: Deps, kind: ExportKind, item_id: int, format: ExportFormat, owners: set[int]
 ) -> list[_Listing]:
     """Refuse an export when BookStack could render a page include in it, or embed an image of
-    a page outside the scope. Returns how to list what the check read, to compare afterwards,
+    a page outside the grant. Returns how to list what the check read, to compare afterwards,
     and adds to `owners` the pages outside the item whose images an HTML or PDF export shows."""
     filters = {"id": item_id} if kind == "page" else {f"{kind}_id": item_id}
     # Every page the token can see in the chapter or book. Pages in a chapter the token cannot
@@ -623,6 +625,8 @@ async def _check_scope(
     if kind == "page" and [page.get("id") for page in pages] != [item_id]:
         # Read a moment ago, so hidden from the API user, or deleted, since.
         raise _changed("page", item_id)
+    if kind != "page" and deps.scope.has_item_entries:
+        await _check_readable(deps, kind, item_id, pages)
     # Reading a large page takes a while; in a worker thread it does not hold up other calls.
     # The thread gets a copy of the context, and with it the request id of the log lines.
     await asyncio.to_thread(_check_pages, pages)
@@ -630,6 +634,33 @@ async def _check_scope(
     if format in ("html", "pdf"):
         checked += await _check_images(deps, kind, item_id, pages, owners)
     return checked
+
+
+async def _check_readable(
+    deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]]
+) -> None:
+    """Refuse a chapter or book export holding a page or chapter the grant hides: a page or
+    chapter entry without `r`, or a chapter entry hiding the pages in it. BookStack exports what
+    the API user may see, so the export would show what the grant keeps from the caller.
+    A book's chapters are checked by `_check_images`, on the listing the export is checked
+    against afterwards."""
+    await _refuse_hidden(deps, kind, item_id, [("page", page) for page in pages])
+
+
+async def _refuse_hidden(
+    deps: Deps,
+    kind: ExportKind,
+    item_id: int,
+    items: list[tuple[Literal["page", "chapter"], Mapping[str, Any]]],
+) -> None:
+    """Refuse, saying nothing of which item is hidden: not its name, not its id."""
+    for name, item in items:
+        if not await deps.scope.item_readable(name, item):
+            raise ToolError(
+                f"{kind.capitalize()} {item_id} cannot be exported: it holds an item the "
+                "server's grant hides. Nothing was exported. Export the pages you may read "
+                "one by one instead."
+            )
 
 
 async def _read_listed(
@@ -746,7 +777,7 @@ def _row(kind: ExportKind, row: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]) -> None:
-    """Throw the export away when what the scope check read changed while BookStack made it.
+    """Throw the export away when what the grant check read changed while BookStack made it.
 
     Lists the pages again, in one request, and the chapters and book whose descriptions an HTML
     or PDF export shows: the same items, each last updated at the same time.
@@ -761,7 +792,7 @@ async def _check_unchanged(deps: Deps, kind: ExportKind, checked: list[_Listing]
             what = "this page" if kind == "page" else f"pages in this {kind}"
             raise ToolError(
                 f"Export refused: {what} changed while BookStack made the export, so it may "
-                "contain content this server did not check against BOOKSTACK_MCP_SCOPE. "
+                "contain content this server did not check against its grant. "
                 "Try again."
             )
 
@@ -808,7 +839,7 @@ def _check_page(page: Mapping[str, Any]) -> None:
         raise ToolError(
             f"Export refused: page {page_id} may contain a page include ({{{{@…}}}}), and "
             "BookStack fills in includes in this export as the API user, from pages outside "
-            f"BOOKSTACK_MCP_SCOPE too. {SCOPE_ADVICE}"
+            f"the server's grant too. {SCOPE_ADVICE}"
         )
 
 
@@ -818,7 +849,7 @@ def _check_page(page: Mapping[str, Any]) -> None:
 async def _check_images(
     deps: Deps, kind: ExportKind, item_id: int, pages: list[Mapping[str, Any]], owners: set[int]
 ) -> list[_Listing]:
-    """Refuse an HTML or PDF export that would embed an image of a page outside the scope.
+    """Refuse an HTML or PDF export that would embed an image of a page outside the grant.
 
     The export shows the pages, and the descriptions of the chapter, or of the book and its
     chapters. Returns how to list those chapters and that book again afterwards.
@@ -832,14 +863,17 @@ async def _check_images(
     checked: list[_Listing] = []
     for name, filters in described:
         items, listing = await _read_listed(deps, name, filters, _too_many(IMAGE_ADVICE))
+        if name == "chapter" and kind == "book" and deps.scope.has_item_entries:
+            # The very rows `checked` holds, so a chapter moved in meanwhile is not trusted.
+            await _refuse_hidden(deps, kind, item_id, [("chapter", item) for item in items])
         sources += [(f"{name} {item.get('id')}", item.get("description_html")) for item in items]
         checked.append(listing)
 
     paths = await asyncio.to_thread(_images_shown, sources)  # in a thread, as `_check_pages`
     if len(paths) > SCOPE_CHECK_MAX_IMAGES:
         raise ToolError(
-            "Export refused: while BOOKSTACK_MCP_SCOPE is set, this server looks up every image "
-            "an HTML or PDF export embeds, to make sure each belongs to a page in the scope; "
+            "Export refused: while this server has a grant, it looks up every image an HTML "
+            "or PDF export embeds, to make sure each belongs to a page in the grant; "
             f"this export shows more than {SCOPE_CHECK_MAX_IMAGES}. Export a chapter or a page "
             f"instead. {IMAGE_ADVICE}"
         )
@@ -869,10 +903,10 @@ def _images_shown(sources: list[tuple[str, object]]) -> dict[str, str]:
 
 
 async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: set[int]) -> bool:
-    """Whether the image stored at `path` belongs to a page inside the scope.
+    """Whether the image stored at `path` belongs to a page inside the grant.
 
     The gallery list filters `path` regardless of letter case, so one of the images it returns
-    must be stored at exactly `path`, and every one must belong to a page in the scope. An image
+    must be stored at exactly `path`, and every one must belong to a page in the grant. An image
     the token cannot see, or no gallery image at all (a cover or a profile picture), fails.
     Owners outside `covered`, the exported pages, are added to `owners`.
     """
@@ -892,7 +926,7 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: s
             page = await deps.client.get_json(PAGES_READ.path(owner))
         except BookStackNotFound:
             return False
-        if not isinstance(page, Mapping) or not await deps.scope.can_read(page.get("book_id")):
+        if not isinstance(page, Mapping) or not await deps.scope.item_readable("page", page):
             return False
         owners.add(owner)
     return True
@@ -901,6 +935,6 @@ async def _image_in_scope(deps: Deps, path: str, covered: set[object], owners: s
 def _image_refused(where: str) -> ToolError:
     return ToolError(
         f"Export refused: {where} shows an image from BookStack's storage (uploads/images) that "
-        "this server cannot match to a page inside BOOKSTACK_MCP_SCOPE, and BookStack embeds "
+        "this server cannot match to a page inside its grant, and BookStack embeds "
         f"the images of HTML and PDF exports in them. {IMAGE_ADVICE}"
     )

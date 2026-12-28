@@ -1,4 +1,4 @@
-"""The FastMCP app: tool registration, toolsets, read-only mode, scope and version gating.
+"""The FastMCP app: tool registration, toolsets, read-only mode, grant and version gating.
 
 `build_server` registers every `ToolSpec` (from `bookstack_mcp.tools`, or the ones passed in)
 through `register_tool`, and the resources and prompts (`bookstack_mcp.resources`,
@@ -8,10 +8,13 @@ visibility filters, in this order (a later filter wins):
 1. `mcp.enable(tags=<configured toolsets>, only=True)`: only the configured toolsets.
 2. `mcp.disable(tags={"write"})` when `BOOKSTACK_MCP_READ_ONLY=true`.
 3. `mcp.disable(tags={"destructive"})` unless deletes are possible (`Scope.grants_delete`): a
-   `BOOKSTACK_MCP_SCOPE` entry allows `delete`, or, without a scope,
-   `BOOKSTACK_MCP_ALLOW_DELETE=true`.
-4. While `BOOKSTACK_MCP_SCOPE` is set: `mcp.disable(names=...)` for `instance_wide` tools, and
-   `mcp.disable(tags={"write"})` when no entry allows writing.
+   grant entry allows `d` (`BOOKSTACK_MCP_GRANT`, or `delete` in its shorthand
+   `BOOKSTACK_MCP_SCOPE`), or, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE=true`.
+4. While a grant is set (`BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`):
+   `mcp.disable(names=...)` for `instance_wide` tools, and for the write tools that are not
+   destructive when no entry allows creating or updating (`Scope.grants_write`; step 3
+   decides for the destructive ones), and for the `hidden_by_shorthand` tools when the grant
+   comes from `BOOKSTACK_MCP_SCOPE` (`Scope.variable`).
 5. A `VersionGate` hides tools whose `needs` the BookStack version lacks.
 
 Tools reach the client, settings and system info through `Deps`, which the lifespan puts in
@@ -165,8 +168,18 @@ def build_server(
         instance_wide = {spec.name for spec in specs if spec.instance_wide}
         if instance_wide:
             mcp.disable(names=instance_wide)
+        if scope.variable == "BOOKSTACK_MCP_SCOPE":
+            # The shorthand's modes give c on shelves, which create_book would read as leave to
+            # create books there; BOOKSTACK_MCP_SCOPE never allowed that.
+            shorthand = {spec.name for spec in specs if spec.hidden_by_shorthand}
+            if shorthand:
+                mcp.disable(names=shorthand)
         if not scope.grants_write:
-            mcp.disable(tags={"write"})
+            # Only the tools that create or update: a destructive tool is a write tool too,
+            # but `grants_delete` above decides for it (`book:5=rd` lists delete_item alone).
+            creating = {spec.name for spec in specs if spec.write and not spec.destructive}
+            if creating:
+                mcp.disable(names=creating)
 
     mcp.add_transform(gate.transform)
     if gate.hidden:
