@@ -2,8 +2,8 @@
 
 The image job of the integration workflow writes the secret files as the README says and starts
 the example with `tests/image/compose.ci.yml` on top: Caddy serves `https://localhost` with a
-certificate from its own CA (so the checks skip verification, as `curl -k` would) and the server
-reaches the BookStack fixture through the host.
+certificate from its own CA (so the checks skip verification, as `curl -k` would), published on
+the host's port 18443, and the server reaches the BookStack fixture through the host.
 
 Skipped unless ``RUN_IMAGE=1``. ``BSMCP_COMPOSE_CONTAINER`` names the server's container
 (default ``bookstack-mcp-bookstack-mcp-1``). The last test stops it.
@@ -27,6 +27,8 @@ pytestmark = pytest.mark.skipif(
 
 CONTAINER = os.environ.get("BSMCP_COMPOSE_CONTAINER", "bookstack-mcp-bookstack-mcp-1")
 PUBLIC_URL = "https://localhost"
+CADDY = ("127.0.0.1", 18443)
+"""Where `tests/image/compose.ci.yml` publishes Caddy's port 443."""
 READY_TIMEOUT_S = 120.0
 STOP_WITHIN_S = 5.0
 BODY_LIMIT = 15_000_000
@@ -53,8 +55,15 @@ def docker(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def through_caddy() -> httpx2.Client:
-    """A client for Caddy's `https://localhost`, whose certificate comes from Caddy's own CA."""
-    return httpx2.Client(base_url=PUBLIC_URL, verify=False, trust_env=False, timeout=10)
+    """A client for Caddy's `https://localhost`, whose certificate comes from Caddy's own CA:
+    it connects to the published port, but names the host as a client of port 443 does."""
+    return httpx2.Client(
+        base_url=f"https://localhost:{CADDY[1]}",
+        headers={"Host": "localhost"},
+        verify=False,
+        trust_env=False,
+        timeout=10,
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -118,7 +127,7 @@ def test_a_body_over_15_mb_gets_413_from_caddy() -> None:
         f"Content-Length: {BODY_LIMIT + 1}\r\nConnection: close\r\n\r\n"
     )
     with (
-        socket.create_connection(("localhost", 443), timeout=10) as raw,
+        socket.create_connection(CADDY, timeout=10) as raw,
         context.wrap_socket(raw, server_hostname="localhost") as tls,
     ):
         tls.sendall(head.encode("ascii"))

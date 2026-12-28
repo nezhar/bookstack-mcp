@@ -523,7 +523,8 @@ def _around(
     For markdown, the lines the changes touch, but for those that hold an embedded image,
     whose data URI BookStack replaces with the upload's URL. For HTML, the text pieces and
     start tags ``pieces_around`` gives, though the start tags replaced only where libxml2
-    surely reads and builds ``after`` as written (``well_formed``, ``well_nested``): else the
+    surely reads and builds ``after`` as written (``well_formed``, ``well_nested``), but for
+    names with a stray quote, which make a tag differ from the one replaced either way: else the
     changed text may cut through tags and character references, and BookStack's parser may
     drop, close or mend the tags it leaves. All pieces are counted together, in one pass over
     each page. With ``tags``, for HTML edits that wrote tags, the text pieces replaced are
@@ -536,7 +537,7 @@ def _around(
     written = dict.fromkeys(
         _pieces_around(after, [(a, b) for a, b, _, _ in places], field, loose=loose)
     )
-    sure = html and well_formed(after) and well_nested(after)
+    sure = html and well_formed(after, stray_quotes=True) and well_nested(after)
     replaced = dict.fromkeys(
         piece
         for piece in _pieces_around(before, [(c, d) for _, _, c, d in places], field, loose=loose)

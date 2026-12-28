@@ -3,8 +3,9 @@
 #
 #   docker compose -f deploy/compose.yml -f tests/image/compose.ci.yml up -d --wait
 #
-# Caddy serves https://localhost with a certificate from its own CA, and the server reaches the
-# BookStack fixture through the host. The issuer is never asked: no check there sends a token.
+# Caddy serves https://localhost with a certificate from its own CA, published on the host's
+# port 18443 only, since a CI runner may have 443 in use; the server reaches the BookStack
+# fixture through the host. The issuer is never asked: no check there sends a token.
 # Paths are relative to deploy/, the first file's directory.
 services:
   bookstack-mcp:
@@ -16,5 +17,7 @@ services:
       - host.docker.internal:host-gateway
 
   caddy:
+    ports: !override
+      - "127.0.0.1:18443:443"
     volumes:
       - ../tests/image/Caddyfile:/etc/caddy/Caddyfile:ro
