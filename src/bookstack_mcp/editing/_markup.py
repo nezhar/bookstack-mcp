@@ -191,6 +191,14 @@ _PLAIN_TAG = re.compile(
     rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
     rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
 )
+# One where names without a value may have quotes right after them, as a cut through a value
+# leaves them (`<p gamma">`). Every libxml2 makes an attribute of such a name: up to 2.13
+# without the quotes, from 2.14 with them.
+_STRAY_QUOTE_TAG = re.compile(
+    rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+)"
+    rf"|[\"']+(?={_BLANK}|/?>)(?!{_BLANK}*=))?)*{_BLANK}*/?>"
+)
 # A start tag up to its id, where libxml2 reads that id as it is written: a name, then
 # attributes parted as in ``_PLAIN_TAG``, but none an id, a quoted value may hold a `<`, and
 # one without quotes runs on to a blank or the `>`, over `<`, quotes and all (not over any
@@ -330,13 +338,16 @@ def _pieces(text: str, loose: bool) -> tuple[list[tuple[str, bool] | None], list
 
 
 @functools.lru_cache(maxsize=2)
-def well_formed(text: str) -> bool:
+def well_formed(text: str, *, stray_quotes: bool = False) -> bool:
     """Whether libxml2 surely reads ``text`` as it is split here: its start tags are plain,
-    and no text holds markup left open or a `</` that starts no end tag."""
+    and no text holds markup left open or a `</` that starts no end tag. With
+    ``stray_quotes``, a tag may also hold names with quotes right after them, each of which
+    libxml2 makes an attribute of, though its versions name it differently."""
+    plain = _STRAY_QUOTE_TAG if stray_quotes else _PLAIN_TAG
     spans: list[tuple[int, int]] = []
     for token, (start, end) in zip(_tokens(text, spans), spans, strict=True):
         raw = text[start:end]
-        if isinstance(token, _Start) and _PLAIN_TAG.fullmatch(raw) is None:
+        if isinstance(token, _Start) and plain.fullmatch(raw) is None:
             return False
         if isinstance(token, _Text) and _unsure_text(raw):
             return False
@@ -441,10 +452,14 @@ def ids_around(text: str, places: list[tuple[int, int, int]]) -> frozenset[str]:
 
     Those reads together take no more of ``text`` than its length: past that, as where a tag
     read so runs on over many places, the places left are read as ``text`` reads as a whole.
+    So are they from a place on whose ``<`` can open no start tag: it may be in an
+    attribute's value, with the start tag that reaches into the place before it.
     """
     found: set[str] = set()
     left = len(text)  # characters the reads may still take
     for index, (begin, start, end) in enumerate(places):
+        if begin >= 0 and not text[begin + 1 : begin + 2].isalpha():
+            return frozenset(found | _ids_read_around(text, places[index:]))
         begin, reach = max(begin, 0), max(end, start + 1)
         # Read as if `text` ended at `limit`, past the two characters after `reach` where
         # markup that starts before it shows.
