@@ -387,7 +387,7 @@ model to httpx2 yourself.
 
 ## Supported BookStack versions
 
-BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12`, `version-v26.09.3` and `version-v26.05.5` tags of `lscr.io/linuxserver/bookstack`; the compose fixture defaults to the newest. `server.SUPPORTED_RELEASES` is the list in the code, and `tests/unit/test_supported_versions.py` checks that the README, this file and the integration matrix agree with it.
+BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12.1`, `version-v26.09.3` and `version-v26.05.5` tags of `lscr.io/linuxserver/bookstack`; the compose fixture defaults to the newest. `server.SUPPORTED_RELEASES` is the list in the code, and `tests/unit/test_supported_versions.py` checks that the README, this file and the integration matrix agree with it.
 
 ## Security rules
 

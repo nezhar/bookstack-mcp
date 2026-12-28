@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         bookstack-image-tag:
-          - version-v26.12
+          - version-v26.12.1
           - version-v26.09.3
           - version-v26.05.5
     env:
@@ -36,7 +36,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.16"
+          version: "0.14.0"
 
       - name: Install dependencies
         run: uv sync
@@ -84,7 +84,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.16"
+          version: "0.14.0"
 
       - name: Install dependencies
         run: uv sync
@@ -129,7 +129,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.16"
+          version: "0.14.0"
 
       - name: Install dependencies
         run: uv sync

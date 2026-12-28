@@ -1154,6 +1154,38 @@ def test_chained_html_edit_lost_that_cuts_a_start_tag_away_is_unverified() -> No
     assert not verify(lost, "html", checks).verified
 
 
+@pytest.mark.parametrize("value", ["<", "a < b", "</", "<!", "<?", "<1", "a <b", "</b"])
+def test_chained_html_edit_lost_in_an_id_after_a_value_with_a_lt_is_unverified(value: str) -> None:
+    # The last `<` before the second and third edits is in the value, not the tag's own.
+    before = '<p id="bkmrk-ab">Text</p><p id="bkmrk-end">end</p>'
+    edits = [
+        Edit('<p id="bkmrk-ab">', f'<p data-a="{value}" id="bkmrk-ab">'),
+        Edit('mrk-ab">', 'mrk-abQ">'),
+        Edit("mrk-abQ", "x"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    lost = apply_edits(before, edits[:2]).text
+    assert not verify(lost, "html", checks).verified
+
+
+# libxml2 makes an attribute of a name with a quote right after it: up to 2.13 without the
+# quote, from 2.14 with it.
+@pytest.mark.parametrize("stored_as", ["gamma", 'gamma=""', 'gamma"', 'gamma"=""'])
+def test_chained_html_edit_lost_that_leaves_a_name_with_a_quote_in_a_tag_is_unverified(
+    stored_as: str,
+) -> None:
+    before = '<h2 id="bkmrk-intro">Intro</h2><p id="bkmrk-setup-here-gamma">Setup here gamma</p>'
+    edits = [Edit("Intro", "Start"), Edit('id="bkmrk-setup-here-', "")]
+    assert _lost_edits_verified(before, edits, "html") == []
+    checks = checks_for_edits(before, apply_edits(before, edits).text, edits, "html")
+    # BookStack gives the paragraph the id it had, so only the attribute tells the pages apart.
+    page = '<h2 id="bkmrk-intro">Start</h2><p {}id="bkmrk-setup-here-gamma">Setup here gamma</p>'
+    assert verify(page.format(f"{stored_as} "), "html", checks).verified
+    assert not verify(page.format(""), "html", checks).verified
+
+
 # libxml2 up to 2.13 drops what follows a slash in a tag, up to the next space; 2.14 keeps it.
 @pytest.mark.parametrize("kept", ["", ' lass="x"'])
 def test_chained_html_edit_that_takes_a_start_tag_beside_one_libxml2_may_read_otherwise_verifies(
