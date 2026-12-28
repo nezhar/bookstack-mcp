@@ -44,6 +44,7 @@ from bookstack_mcp.ui.security import (
     run,
     same_token,
     set_cookie,
+    with_next,
 )
 
 if TYPE_CHECKING:
@@ -79,6 +80,12 @@ def _next(query: str) -> str:
         return urlencode(parse_qsl(query, keep_blank_values=True, max_num_fields=20))
     except ValueError:
         return ""
+
+
+def _onward(ui: Ui, back: str) -> str:
+    """Where a user goes once signed in with a password of their own: the consent page with
+    the query `back`, or their grants."""
+    return f"{AUTHORIZE_PATH}?{back}" if back and ui.oauth else HOME_PATH
 
 
 async def _login_form(
@@ -138,21 +145,25 @@ async def _sign_in(ui: Ui, request: Request) -> Response:
     await sessions.end(ui, request)  # a new session id at every sign-in
     cookie, _csrf = await sessions.start(ui, user)
     await ui.store.audit(user.id, "login", f"user:{user.id}")
-    home = f"{AUTHORIZE_PATH}?{back}" if back and ui.oauth else HOME_PATH
-    response = redirect(PASSWORD_PATH if user.must_change_password else home)
+    forced = user.must_change_password
+    response = redirect(with_next(PASSWORD_PATH, back) if forced else _onward(ui, back))
     max_age = ui.settings.ui_session_minutes * 60
     set_cookie(response, sessions.SESSION_COOKIE, cookie, settings=ui.settings, max_age=max_age)
     clear_cookie(response, LOGIN_COOKIE, settings=ui.settings)
     return response
 
 
-async def _password_form(ui: Ui, signed: Signed, *, message: str | None = None) -> Response:
+async def _password_form(
+    ui: Ui, signed: Signed, *, back: str, message: str | None = None
+) -> Response:
+    """The password page. `back` is the query of the consent page to go on to."""
     return render(
         ui,
         "password.html",
         signed=signed,
         title="Change password",
         forced=signed.user.must_change_password,
+        next=back,
         message=message,
     )
 
@@ -161,28 +172,33 @@ async def _change_password(ui: Ui, request: Request, signed: Signed) -> Response
     user: User = signed.user
     form = signed.form
     current, new, again = form.get("current", ""), form.get("new", ""), form.get("again", "")
+    back = _next(form.get("next", ""))
     address = _address(request)
     if not ui.throttle.reserve(user.username, address):
         outcome(request, "throttled")
-        return await _password_form(ui, signed, message="Too many failed attempts. Try later.")
+        return await _password_form(
+            ui, signed, back=back, message="Too many failed attempts. Try later."
+        )
     if not await verify_password(user.password_hash, current):
         outcome(request, "failed")
-        return await _password_form(ui, signed, message="The current password is wrong.")
+        return await _password_form(ui, signed, back=back, message="The current password is wrong.")
     ui.throttle.release(user.username, address)
     if new != again:
-        return await _password_form(ui, signed, message="The new passwords do not match.")
+        return await _password_form(
+            ui, signed, back=back, message="The new passwords do not match."
+        )
     try:
         check_password_policy(new, username=user.username)
     except PasswordProblem as problem:
-        return await _password_form(ui, signed, message=_sentence(str(problem)))
+        return await _password_form(ui, signed, back=back, message=_sentence(str(problem)))
     if await verify_password(user.password_hash, new):
         return await _password_form(
-            ui, signed, message="The new password must differ from the current one."
+            ui, signed, back=back, message="The new password must differ from the current one."
         )
     await ui.store.set_password(user.id, await hash_password(new), must_change_password=False)
     await ui.store.end_sessions(user.id, keep=signed.id_hash)
     await ui.store.audit(user.id, "password_changed", f"user:{user.id}")
-    return redirect(HOME_PATH)
+    return redirect(_onward(ui, back))
 
 
 def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
@@ -205,7 +221,8 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
     async def password(request: Request, signed: Signed) -> Response:
         if request.method == "POST":
             return await _change_password(ui, request, signed)
-        return await _password_form(ui, signed)
+        back = _next(request.query_params.get("next", ""))
+        return await _password_form(ui, signed, back=back)
 
     async def home(request: Request) -> Response:
         async def work() -> Response:

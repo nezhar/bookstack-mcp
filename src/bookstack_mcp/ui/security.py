@@ -218,12 +218,17 @@ def same_token(given: str, expected: str) -> bool:
     return hmac.compare_digest(given.encode(), expected.encode())
 
 
-def login_redirect(request: Request) -> Response:
-    """To the sign-in page, which comes back to the consent page with its query, the one page
-    a user reaches from outside; the query is only ever put after that page's own path."""
-    if request.method == "GET" and request.url.path == AUTHORIZE_PATH:
-        return redirect(f"{LOGIN_PATH}?{urlencode({'next': request.url.query})}")
-    return redirect(LOGIN_PATH)
+def with_next(path: str, back: str) -> str:
+    """`path`, the sign-in or password page, told to go on to the consent page with the query
+    `back` afterwards; the query is only ever put after that page's own path."""
+    return f"{path}?{urlencode({'next': back})}" if back else path
+
+
+def detour(request: Request, path: str) -> Response:
+    """To the sign-in or password page, which comes back to the consent page with its query,
+    the one page a user reaches from outside."""
+    asked = request.method == "GET" and request.url.path == AUTHORIZE_PATH
+    return redirect(with_next(path, request.url.query if asked else ""))
 
 
 def refuse_origin(ui: Ui, request: Request) -> Response:
@@ -334,14 +339,14 @@ def guarded(
             loaded = await sessions.load(ui, request)
             if loaded is None:
                 outcome(request, "refused")
-                return login_redirect(request)
+                return detour(request, LOGIN_PATH)
             session, user, id_hash = loaded
             outcome(request, "ok", user.id)
             if user.must_change_password and request.url.path not in (
                 PASSWORD_PATH,
                 LOGOUT_PATH,
             ):
-                return redirect(PASSWORD_PATH)
+                return detour(request, PASSWORD_PATH)
             signed = Signed(session, user, id_hash, {})
             if role == "admin" and user.role != "admin":
                 outcome(request, "refused")

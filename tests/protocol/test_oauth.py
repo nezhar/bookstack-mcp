@@ -6,12 +6,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import html
 import json
 import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 import httpx2
 import pytest
@@ -407,6 +408,48 @@ async def test_the_sign_in_page_only_leads_to_the_consent_page(ui: UiClient) -> 
     await with_grant(ui)
     response = await sign_in(ui, "https://evil.example/")
     assert response.headers["location"].startswith("/admin/authorize?https%3A%2F%2Fevil")
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+async def test_a_forced_password_change_leads_on_to_the_consent_page(
+    ui: UiClient, signed_in: bool
+) -> None:
+    grant_id = await with_grant(ui)
+    user = await ui.store.user_by_name("bob")
+    assert user is not None
+    await ui.store.set_password(user.id, user.password_hash, must_change_password=True)
+    client_id = (await register(ui)).json()["client_id"]
+    if signed_in:
+        await sign_in(ui)
+        forced = await ui.http.get("/admin/authorize", params=asking(client_id))
+    else:
+        asked = await ui.http.get("/admin/authorize", params=asking(client_id))
+        back = parse_qs(urlsplit(asked.headers["location"]).query)["next"][0]
+        forced = await sign_in(ui, back)
+    page = forced.headers["location"]
+    assert page.startswith("/admin/password?next=")
+
+    async def change(current: str) -> httpx2.Response:
+        shown = await ui.http.get(page)
+        found = re.search(r'name="next" value="([^"]*)"', shown.text)
+        assert found, shown.text
+        new = "my own password!"
+        fields = {"current": current, "new": new, "again": new, "next": html.unescape(found[1])}
+        return await ui.http.post(
+            "/admin/password",
+            data={**fields, "csrf": ui.csrf(shown)},
+            headers={"Origin": PUBLIC},
+        )
+
+    # A mistake keeps the request too.
+    assert 'name="next" value="response_type=code&amp;' in (await change("not it at all")).text
+    changed = await change(PASSWORD)
+    onward = urlsplit(changed.headers["location"])
+    assert onward.path == "/admin/authorize"
+    assert dict(parse_qsl(onward.query)) == asking(client_id)
+    assert (await ui.http.get(changed.headers["location"])).status_code == 200
+    approved = await decide(ui, asking(client_id), decision="approve", grant=str(grant_id))
+    assert "code" in answer(approved)
 
 
 async def test_a_wrong_host_name_is_explained(ui: UiClient) -> None:
