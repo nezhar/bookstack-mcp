@@ -188,7 +188,7 @@ async def test_login_needs_the_login_cookie_and_an_origin(ui: UiClient) -> None:
     assert no_origin.status_code == 403
     wrong_field = await ui.http.post(
         "/admin/login",
-        data={"username": "bob", "password": PASSWORD, "login": login[:-1] + "A"},
+        data={"username": "bob", "password": PASSWORD, "login": "x" + login},
         headers={"Origin": ORIGIN},
     )
     assert wrong_field.status_code == 403

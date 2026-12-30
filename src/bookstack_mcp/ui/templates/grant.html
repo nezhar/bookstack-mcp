@@ -3,8 +3,8 @@
 {% set section = "grants" %}
 {% block content %}
 {{ back("/admin/grants", "Back to my grants") }}
-<p class="flex flex-wrap items-center gap-x-3 gap-y-1">{{ state_badge(state) }}
-<span class="hint">{% if state == "issued" %}Token valid until {{ grant.expires_at | utc }}.{% elif state == "expired" %}Token expired on {{ grant.expires_at | utc }}.{% elif state == "revoked" %}Revoked on {{ grant.revoked_at | utc }}.{% else %}No token yet.{% endif %}
+<p class="flex flex-wrap items-center gap-x-3 gap-y-1">{{ state_badge(state, clients=connections | length) }}
+<span class="hint">{% if state == "issued" %}Token valid until {{ grant.expires_at | utc }}.{% elif state == "expired" %}Token expired on {{ grant.expires_at | utc }}.{% elif state == "revoked" %}Revoked on {{ grant.revoked_at | utc }}.{% elif oauth %}No manual token.{% else %}No token yet.{% endif %}
 {% if grant.last_used_at %}Last used {{ grant.last_used_at | utc }}.{% endif %}</span></p>
 {% for message in messages %}
 {% call note("error") %}{{ message }}{% endcall %}
@@ -26,19 +26,54 @@
 </div>
 {% endif %}
 {% else %}
-{% if state != "draft" %}
-{% call note() %}Changes apply to the token from its next request.{% endcall %}
+{% if state != "draft" or connections %}
+{% call note() %}Changes apply from the next request.{% endcall %}
 {% endif %}
 {% set holder = "A grant" %}
 {% include "_entries.html" %}
 {% include "_browse.html" %}
+{% if oauth %}
+<section class="card scroll-mt-4" id="clients">
+<div class="card-head">
+<h2>Connected clients</h2>
+<p class="hint">Clients signed in to this grant. They renew their tokens by themselves.</p>
+</div>
+{% if connections %}
+<div class="relative overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th scope="col">Client</th><th scope="col">Connected</th><th scope="col">Last used</th><th scope="col"><span class="sr-only">Disconnect</span></th></tr>
+</thead>
+<tbody>
+{% for connection in connections %}
+<tr>
+<td class="min-w-40 font-medium wrap-anywhere">{{ connection.client_name }}</td>
+<td class="hint whitespace-nowrap">{{ connection.created_at | utc }}</td>
+<td class="hint whitespace-nowrap">{% if connection.last_used_at %}{{ connection.last_used_at | utc }}{% else %}never{% endif %}</td>
+<td class="text-right"><form method="post" action="/admin/grants/{{ grant.id }}/disconnect">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="connection" value="{{ connection.id }}">
+<button type="submit" class="btn btn-small btn-danger" aria-label="Disconnect client {{ connection.id }}">Disconnect</button>
+</form></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<div class="card-body space-y-2{% if connections %} border-t border-line{% endif %}">
+<p>To connect {% if connections %}another{% else %}a{% endif %} client, add this server URL to it and sign in from there; it then asks which grant to use.</p>
+<code class="secret">{{ mcp_url }}</code>
+</div>
+</section>
+{% endif %}
 <div class="grid items-start gap-6 md:grid-cols-2">
 <section class="card">
-<h2 class="card-head">Token</h2>
+<h2 class="card-head">{% if oauth %}Manual token{% else %}Token{% endif %}</h2>
 <form method="post" action="/admin/grants/{{ grant.id }}/{% if state == 'draft' %}issue{% else %}rotate{% endif %}" class="card-body space-y-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="version" value="{{ grant.version }}">
-<p class="hint">{% if state == "draft" %}The token is shown once, right after you issue it.{% else %}Rotating ends the current token at once and shows a new one.{% endif %}</p>
+<p class="hint">{% if oauth %}For a client that cannot sign in: a fixed token to paste into it. {% endif %}{% if state == "draft" %}The token is shown once, right after you issue it.{% else %}Rotating ends the current token at once and shows a new one.{% endif %}</p>
 <div>
 <label class="label" for="days">Lifetime</label>
 <select class="field" id="days" name="days">
@@ -54,7 +89,7 @@
 <h2 class="card-head text-danger">Revoke</h2>
 <form method="post" action="/admin/grants/{{ grant.id }}/revoke" class="card-body space-y-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p class="hint">Revoking ends the token for good; the grant cannot be used or changed again.</p>
+<p class="hint">Revoking ends {% if oauth %}its token and disconnects its clients{% else %}the token{% endif %} for good; the grant cannot be used or changed again.</p>
 <button type="submit" class="btn btn-danger">Revoke grant</button>
 </form>
 </section>

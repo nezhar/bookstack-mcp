@@ -864,7 +864,7 @@ HTTP_ENV = {
 }
 
 
-def test_http_transport_refuses_to_start_without_issuer_and_public_url(
+def test_http_transport_refuses_to_start_without_a_public_url(
     env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
@@ -875,7 +875,7 @@ def test_http_transport_refuses_to_start_without_issuer_and_public_url(
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "BOOKSTACK_MCP_OAUTH_ISSUER and BOOKSTACK_MCP_PUBLIC_URL" in captured.err
+    assert "needs BOOKSTACK_MCP_PUBLIC_URL" in captured.err
     assert served == []
 
 
@@ -1016,7 +1016,7 @@ async def test_serve_writes_pending_last_uses_before_closing_the_store(
         order.append("close")
         await close(self)
 
-    async def slow_touch(self: Store, grant_id: int) -> None:
+    async def slow_touch(self: Store, grant_id: int, connection_id: int | None = None) -> None:
         await asyncio.sleep(0.05)
         order.append(f"touch {grant_id}")
 
@@ -1024,7 +1024,7 @@ async def test_serve_writes_pending_last_uses_before_closing_the_store(
         assert self.auth is not None
         verifier = self.auth.token_verifier
         assert isinstance(verifier, GrantTokenVerifier)
-        verifier._touch(7)  # a token accepted just before the server stops
+        verifier._touch(7, None)  # a token accepted just before the server stops
 
     monkeypatch.setattr(FastMCP, "run_http_async", stop_with_a_write_pending)
     monkeypatch.setattr(Store, "close", record_close)

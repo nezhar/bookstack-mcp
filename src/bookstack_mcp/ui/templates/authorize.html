@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% from "_ui.html" import note %}
+{% set section = "grants" %}
+{% block content %}
+<div class="max-w-xl space-y-6">
+{% if message %}
+{% call note("error") %}{{ message }}{% endcall %}
+{% endif %}
+<section class="card">
+<h2 class="card-head">{{ client }} wants to use BookStack as you allow</h2>
+<div class="card-body space-y-4">
+<p>The client chose this name itself. After you decide, your browser goes to <code class="wrap-anywhere">{{ origin }}</code>.</p>
+{% if local %}
+<p class="hint">That is a program on the computer your browser runs on, or in a container there. Approve only if you just started signing in from it.</p>
+{% else %}
+{% call note("warn") %}That is a website, not a program on your computer. Whoever runs it gets the access you approve: go on only if you know it and just started this from there.{% endcall %}
+{% endif %}
+<form method="post" action="/admin/authorize" class="space-y-4">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% for name, value in fields.items() %}
+<input type="hidden" name="{{ name }}" value="{{ value }}">
+{% endfor %}
+{% if grants %}
+<fieldset class="space-y-2">
+<legend class="label">Which grant may it use?</legend>
+{% for grant in grants %}
+<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-line px-4 py-2.5 hover:bg-sunken">
+<input class="mt-1" type="radio" name="grant" value="{{ grant.id }}" required{% if grants | length == 1 %} checked{% endif %}>
+<span class="min-w-0"><span class="block font-medium wrap-anywhere">{{ grant.name }}</span><span class="hint block text-xs">{{ grant.entries | length }} item{% if grant.entries | length != 1 %}s{% endif %}</span></span>
+</label>
+{% endfor %}
+</fieldset>
+<p class="hint">It stays connected, renewing its token by itself, until you disconnect it on the grant's page or it goes unused for 30 days.</p>
+{% else %}
+{% call note("warn") %}You have no grant that gives anything yet. <a class="link" href="/admin/grants">Create one</a> with at least one item, then open the client's sign-in link again.{% endcall %}
+{% endif %}
+<div class="flex gap-2">
+{% if grants %}
+<button type="submit" class="btn btn-primary" name="decision" value="approve">Approve</button>
+{% endif %}
+<button type="submit" class="btn" name="decision" value="deny" formnovalidate>Deny</button>
+</div>
+</form>
+</div>
+</section>
+</div>
+{% endblock %}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import sqlite3
 import stat
@@ -10,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from bookstack_mcp.accounts.connections import Connections
 from bookstack_mcp.accounts.migrations import MIGRATIONS
 from bookstack_mcp.accounts.store import (
     MAX_ENTRIES,
@@ -295,7 +298,7 @@ async def test_failed_commit_is_rolled_back(store: Store) -> None:
     def work(conn: sqlite3.Connection) -> bool:
         conn.execute("PRAGMA foreign_keys=ON")
         try:
-            with store._tx(conn, "test"):
+            with store.transaction(conn, "test"):
                 conn.execute("PRAGMA defer_foreign_keys=ON")
                 conn.execute(
                     "INSERT INTO allowances (user_id, entries, updated_at) VALUES (99, '', 0)"
@@ -304,7 +307,7 @@ async def test_failed_commit_is_rolled_back(store: Store) -> None:
             pass
         return conn.in_transaction
 
-    assert await store._run(work) is False
+    assert await store.run(work) is False
 
 
 async def test_only_the_username_conflict_is_taken(store: Store) -> None:
@@ -315,7 +318,7 @@ async def test_only_the_username_conflict_is_taken(store: Store) -> None:
         )
 
     with pytest.raises(sqlite3.IntegrityError):
-        await store._run(work)
+        await store.run(work)
     with pytest.raises(StoreError) as info:
         await store.create_user("x", "h", role="bogus", must_change_password=False)  # type: ignore[arg-type]
     assert "taken" not in str(info.value)
@@ -349,7 +352,7 @@ async def test_grant_labels_are_read_only(store: Store) -> None:
 
 
 async def test_foreign_keys_are_on_and_tables_are_strict(store: Store, tmp_path: Path) -> None:
-    assert await store._run(lambda c: c.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+    assert await store.run(lambda c: c.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
 
     def work(conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -358,7 +361,7 @@ async def test_foreign_keys_are_on_and_tables_are_strict(store: Store, tmp_path:
         )
 
     with pytest.raises(sqlite3.IntegrityError):
-        await store._run(work)
+        await store.run(work)
 
 
 async def test_allowance_is_read_and_overwritten(store: Store) -> None:
@@ -421,11 +424,11 @@ def test_statements_on_one_line_and_triggers() -> None:
 
 async def test_foreign_key_failures_name_the_operation(store: Store) -> None:
     def work(conn: sqlite3.Connection) -> None:
-        with store._tx(conn, "some operation"):
+        with store.transaction(conn, "some operation"):
             conn.execute("INSERT INTO allowances (user_id, entries, updated_at) VALUES (99, '', 0)")
 
     with pytest.raises(StoreError, match="some operation was refused") as info:
-        await store._run(work)
+        await store.run(work)
     assert "no such user" not in str(info.value)
 
 
@@ -543,6 +546,42 @@ async def test_migration_2_gives_old_grants_a_version(tmp_path: Path) -> None:
     try:
         grant = await store.grant(1)
         assert grant is not None and grant.version == 1
+    finally:
+        await store.close()
+
+
+async def test_migration_4_keeps_accounts_and_tokens_and_takes_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "old.sqlite3"
+    with monkeypatch.context() as old:
+        old.setattr("bookstack_mcp.accounts.migrations.MIGRATIONS", MIGRATIONS[:3])
+        store = await Store.open(path)
+        assert store.schema_version == 3
+        user = await store.create_user("alice", "h", role="admin", must_change_password=False)
+        grant = await store.create_grant(user.id, "laptop")
+        await store.set_grant_entries(grant.id, parse_grant("book:1=r"), {})
+        await store.issue_token(grant.id, b"t" * 32, expires_at=store.now() + 3600)
+        await store.close()
+    store = await Store.open(path)
+    try:
+        assert store.schema_version == 4
+        active = await store.active_grant(b"t" * 32)
+        assert active is not None and active.grant_id == grant.id
+        connections = Connections(store)
+        client = await connections.register_client("c", ["http://localhost:1/cb"])
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(b"v" * 43).digest())
+        code = await connections.new_code(
+            client_id=client.id,
+            grant_id=grant.id,
+            owner_id=user.id,
+            redirect_uri="http://localhost:1/cb",
+            challenge=challenge.rstrip(b"=").decode(),
+        )
+        pair = await connections.exchange_code(
+            code, client_id=client.id, redirect_uri="http://localhost:1/cb", verifier="v" * 43
+        )
+        assert pair.grant_id == grant.id
     finally:
         await store.close()
 
@@ -718,7 +757,7 @@ async def test_grant_changes_write_their_audit_row_in_the_same_transaction(
     open_grant = await store.create_grant(carol.id, "h")
     await store.set_grant_entries(open_grant.id, entries, {})
     before = await store.grant(open_grant.id)
-    monkeypatch.setattr(Store, "_audit_in", staticmethod(failing))
+    monkeypatch.setattr(Store, "audit_in", staticmethod(failing))
     with pytest.raises(sqlite3.OperationalError):
         await store.create_grant(carol.id, "i", audited=True)
     with pytest.raises(sqlite3.OperationalError):

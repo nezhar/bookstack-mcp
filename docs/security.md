@@ -10,25 +10,25 @@ The [deployment checklist](#deployment-checklist) at the end lists what to set u
 
 - **The BookStack API token.** It belongs to one BookStack user, the service account, and every request the server sends acts as that user. Over HTTP everyone who signs in shares it. Whoever holds the token can do anything that user may do through BookStack's API, without the server's limits.
 - **BookStack content:** shelves, books, chapters, pages and their revisions, attachments, images and comments, including content the people using the server should not see or change.
-- **Keycloak access tokens** of the people who sign in over HTTP.
-- **The accounts store** (`BOOKSTACK_MCP_DB_PATH`, over HTTP only): a SQLite file holding password hashes (argon2id), the SHA-256 of every grant token and of every UI session id, the users' allowances, the grants' entries and the audit log. A copy of it holds no usable secret, but whoever can write the file can make users, allowances and grants, and so tokens for the service account's access.
-- **Grant tokens** (`bsmcp_gt_...`) and **UI sessions:** bearer secrets of the people who issued or opened them, valid until they expire or are revoked.
+- **Access tokens** of the people who sign in over HTTP: the built-in sign-in's own, or Keycloak's.
+- **The accounts store** (`BOOKSTACK_MCP_DB_PATH`, over HTTP only): a SQLite file holding password hashes (argon2id), the SHA-256 of every grant token, OAuth token and code and of every UI session id, the users' allowances, the grants' entries and the audit log. A copy of it holds no usable secret, but whoever can write the file can make users, allowances and grants, and so tokens for the service account's access.
+- **Grant tokens** (`bsmcp_gt_...`), **OAuth access and refresh tokens** (`bsmcp_at_...`, `bsmcp_rt_...`) and **UI sessions:** bearer secrets of the people who issued or opened them, valid until they expire or are revoked.
 - **The network the server runs in.** Hosts the server can reach, such as cloud metadata services or internal applications, that a URL from a model could aim at.
 - **BookStack's capacity:** its API rate limit for the service account, its CPU and storage.
 
 **Actors**
 
-- **People who use the server**, through an MCP client: over stdio the person who configured it, over HTTP everyone who can sign in to the Keycloak realm. Trusted with what the service account may do, within the server's settings.
+- **People who use the server**, through an MCP client: over stdio the person who configured it, over HTTP everyone with an account on the server, or who can sign in to the Keycloak realm. Trusted with what the service account may do, within the server's settings.
 - **UI users and admins** (with the accounts store): a signed-in user may issue grant tokens for themselves within their allowance; an admin also manages users and allowances, revokes any grant and reads the audit log. Both are trusted with no more than their allowance (an admin: the server's own limits) and can be steered by phishing, cross-site requests or a stolen cookie or token.
 - **Whoever administers the host:** can read and change the store file and run `bookstack-mcp admin`. Trusted.
 - **The model.** It acts for the person but reads content written by others, so it may follow instructions planted there (prompt injection). The server treats every tool call as possibly steered: its limits hold whatever the model sends.
 - **Page authors:** anyone who can write content the server reads (pages, names, tags, comments, attachments, images, revision notes). Untrusted.
-- **MCP clients** and their registration with Keycloak; other web pages open in a user's browser.
+- **MCP clients** and their registration with this server or Keycloak: anyone who reaches the server may register a client under any name; other web pages open in a user's browser.
 - **Hosts behind a URL** given to an image upload, and anyone who controls their DNS.
 - **Upstream:** Python packages, GitHub Actions, container images and their maintainers.
 - **Keycloak realm administrators,** and anyone who may change the realm's users, clients or keys. They can issue tokens the server accepts, so over HTTP they hold the service account's access. Trusted.
 
-**Transports.** Over stdio the MCP client starts the server as the user, with the token from the client's configuration, and talks to it over the process's pipes: there is no network listener, so no other program and no web page can call it, and DNS rebinding does not apply. Settings the client's configuration leaves unset come from a file only when `BOOKSTACK_MCP_ENV_FILE` names it, never from a `.env` file in the server's working directory (see 10). Over HTTP one server serves everyone who may sign in to a Keycloak realm, as one BookStack account.
+**Transports.** Over stdio the MCP client starts the server as the user, with the token from the client's configuration, and talks to it over the process's pipes: there is no network listener, so no other program and no web page can call it, and DNS rebinding does not apply. Settings the client's configuration leaves unset come from a file only when `BOOKSTACK_MCP_ENV_FILE` names it, never from a `.env` file in the server's working directory (see 10). Over HTTP one server serves everyone who may sign in, with an account of the server or through a Keycloak realm, as one BookStack account.
 
 ## Threats and controls
 
@@ -116,7 +116,7 @@ A model can be steered by text it reads. What it can do then is bounded, from th
 - Code: `src/bookstack_mcp/config.py`, `Settings` (`_read_secret_files`, `_check_secret`) and `_describe`; `src/bookstack_mcp/client/http.py`, `BookStackClient.__repr__`.
 - Tests: `tests/unit/test_config.py::test_defaults`, `tests/unit/test_config.py::test_secret_file_is_read`, `tests/unit/test_config.py::test_secret_and_file_both_set_is_an_error`, `tests/unit/test_config.py::test_unreadable_secret_file_is_an_error`, `tests/unit/test_config.py::test_empty_secret_file_is_an_error`, `tests/unit/test_config.py::test_blank_secret_is_rejected`, `tests/unit/test_config.py::test_error_messages_never_contain_the_secret`, `tests/unit/test_client_requests.py::test_repr_hides_token`.
 
-**Logs never hold a token.** Logs are JSON lines on stderr, and an extra field not on the allowlist is written as `<redacted>`. Request paths lose their query strings, exceptions are logged by type only, and the HTTP libraries' and uvicorn's own loggers, which log request URLs, are held at warning; uvicorn's access log is off. Keycloak tokens appear in no log line, also when they are refused; nor do grant tokens or their hashes, accepted or refused. Over stdio, stdout carries JSON-RPC only.
+**Logs never hold a token.** Logs are JSON lines on stderr, and an extra field not on the allowlist is written as `<redacted>`. Request paths lose their query strings, exceptions are logged by type only, and the HTTP libraries' and uvicorn's own loggers, which log request URLs, are held at warning; uvicorn's access log is off. Keycloak tokens appear in no log line, also when they are refused; nor do grant tokens, OAuth tokens and codes or their hashes, accepted or refused. Over stdio, stdout carries JSON-RPC only.
 
 - Code: `src/bookstack_mcp/logs.py`, `JsonFormatter`, `ALLOWED_FIELDS`, `setup_logging`; `src/bookstack_mcp/http_transport.py`, `run_http`.
 - Tests: `tests/unit/test_logs.py::test_redacts_extras_outside_the_allowlist`, `tests/unit/test_logs.py::test_path_loses_its_query_string`, `tests/unit/test_logs.py::test_exceptions_have_type_only`, `tests/unit/test_logs.py::test_http_library_loggers_are_quieted`, `tests/unit/test_client_requests.py::test_one_log_line_per_request`, `tests/unit/test_client_errors.py::test_errors_are_logged_without_body`, `tests/unit/test_main.py::test_serve_over_http_with_oauth_and_health` (access log off), `tests/unit/test_main.py::test_serve_logs_the_scope_as_ids_and_modes_only`, `tests/protocol/test_http.py::test_tokens_that_are_no_usable_access_token_get_401`, `tests/protocol/test_http.py::test_valid_token_lists_and_calls_tools_logging_who_called`, `tests/unit/test_tokens.py::test_refusals_never_log_the_token`, `tests/protocol/test_grant_tokens.py::test_a_call_logs_the_grant_and_its_owner_never_the_token`, `tests/unit/test_no_stdout.py::test_importing_and_configuring_writes_nothing_to_stdout`, `tests/integration/test_stdio.py::test_stdout_carries_only_json_rpc`.
@@ -128,7 +128,7 @@ A model can be steered by text it reads. What it can do then is bounded, from th
 
 ### Unauthorised HTTP callers
 
-**Keycloak access tokens, or grant tokens.** Every request but `/health`, the OAuth metadata and the web UI under `/admin` (which takes its own session cookie and never a bearer token, see [accounts, grants and the web UI](#accounts-grants-and-the-web-ui)) needs a bearer token: a grant token (below), or a Keycloak access token that is:
+**Every request needs a token.** Every request but `/health`, the OAuth metadata and endpoints and the web UI under `/admin` (which takes its own session cookie and never a bearer token, see [accounts, grants and the web UI](#accounts-grants-and-the-web-ui)) needs a bearer token: a grant token or an access token of the built-in sign-in (both below) or, with `BOOKSTACK_MCP_OAUTH_ISSUER` set, a Keycloak access token that is:
 
 - signed with RS256 by one of the realm's signing keys, fetched from its JWKS (keys published for encryption do not count, nor do unsigned tokens or other algorithms);
 - issued by `BOOKSTACK_MCP_OAUTH_ISSUER`, for the audience (the public URL, or `BOOKSTACK_MCP_OAUTH_AUDIENCE`), with `openid` and the scopes in `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`;
@@ -149,10 +149,10 @@ Anything else gets a 401 before a tool runs, so BookStack gets no request.
 - Code: `src/bookstack_mcp/tools/_base.py`, `request_deps`, `get_deps`; `src/bookstack_mcp/server.py`, `scope_hidden`, `GrantVisibility`, `build_server`; `src/bookstack_mcp/accounts/tokens.py`, `request_grant`; `src/bookstack_mcp/accounts/grants.py`, `layers_for`; `src/bookstack_mcp/scope.py`, `Scope.narrowed`, `Scope.per_request`, `_SERVER_REFUSES`; `src/bookstack_mcp/resources.py`, `instance`.
 - Tests: `tests/protocol/test_grant_tokens.py::test_tools_list_follows_the_grant`, `tests/protocol/test_grant_tokens.py::test_the_allowance_caps_the_grant`, `tests/protocol/test_grant_tokens.py::test_the_env_grant_caps_a_grant_token`, `tests/protocol/test_grant_tokens.py::test_a_hidden_tool_is_refused_like_an_unknown_one`, `tests/protocol/test_grant_tokens.py::test_tool_checks_use_the_intersection`, `tests/protocol/test_grant_tokens.py::test_a_grant_narrower_than_the_env_refuses_a_call_outside_it`, `tests/protocol/test_grant_tokens.py::test_a_lower_allowance_applies_at_the_next_request`, `tests/protocol/test_grant_tokens.py::test_an_edited_grant_applies_at_the_next_call`, `tests/protocol/test_grant_tokens.py::test_a_grant_request_whose_scope_cannot_be_built_is_refused`, `tests/protocol/test_grant_tokens.py::test_keycloak_requests_keep_the_env_grant`, `tests/protocol/test_grant_tokens.py::test_keycloak_resources_keep_the_env_grant`, `tests/protocol/test_grant_tokens.py::test_resources_honour_the_grant`, `tests/protocol/test_grant_tokens.py::test_a_prompt_names_only_the_requests_tools`, `tests/protocol/test_grant_tokens.py::test_interleaved_requests_keep_their_own_scope`, `tests/protocol/test_grant_tokens.py::test_the_call_log_names_user_and_grant`, `tests/protocol/test_grant_tokens.py::test_deletes_follow_the_grant_within_allow_delete`, `tests/protocol/test_grant_tokens.py::test_without_allow_delete_no_grant_lists_delete_item`, `tests/protocol/test_grant_tokens.py::test_read_only_mode_holds_for_grant_tokens`, `tests/protocol/test_grant_tokens.py::test_the_instance_resource_reports_what_applies_to_the_request`, `tests/protocol/test_grant_tokens.py::test_a_refusal_by_the_server_names_none_of_its_settings`, `tests/unit/test_grant_layers.py::test_a_narrowed_scope_never_names_the_env_settings`, `tests/unit/test_tokens.py::test_request_grant_fails_closed`, `tests/protocol/test_server.py::test_scope_hidden_matches_build_server_for_the_env_grant`.
 
-**https for the issuer and the public URL.** Off loopback both must use https: over plain http, anyone on the path could answer the JWKS request with a key of their own and sign tokens for any user. HTTP mode refuses to start without them.
+**https for the issuer and the public URL.** Off loopback both must use https: over plain http, anyone on the path could answer the JWKS request with a key of their own and sign tokens for any user, or read the tokens sent to the server. A public URL under `.localhost` may use plain http, since browsers and OAuth clients take such names for the local machine; an issuer may not, as a container network can give the name to another container. HTTP mode refuses to start without a public URL and either the accounts store or an issuer, and refuses an audience or required scopes without an issuer, which would check nothing.
 
 - Code: `src/bookstack_mcp/config.py`, `Settings._check_tls`, `Settings._check_http_transport`.
-- Tests: `tests/unit/test_config.py::test_plain_http_is_allowed_on_loopback_only`, `tests/unit/test_config.py::test_bad_http_transport_settings_are_named`, `tests/unit/test_config.py::test_http_transport_needs_an_issuer_and_a_public_url`, `tests/unit/test_main.py::test_http_transport_refuses_to_start_without_issuer_and_public_url`.
+- Tests: `tests/unit/test_config.py::test_plain_http_is_allowed_on_loopback_only`, `tests/unit/test_config.py::test_bad_http_transport_settings_are_named`, `tests/unit/test_config.py::test_http_transport_needs_a_public_url_and_a_way_to_sign_in`, `tests/unit/test_config.py::test_keycloak_settings_without_an_issuer_are_refused`, `tests/unit/test_config.py::test_plain_http_on_a_localhost_subdomain_is_for_the_public_url_only`, `tests/unit/test_main.py::test_http_transport_refuses_to_start_without_a_public_url`.
 
 **Host and Origin checks.** The `Host` header must name the public URL's host, a host in `BOOKSTACK_MCP_ALLOWED_HOSTS`, a loopback address or the address the request came in on (421 otherwise). An `Origin` header, where a request has one, must be the public URL, the request's own origin (its scheme with the `Host` it names), or, when `Host` is a loopback address, any loopback origin (403 otherwise). This stops DNS rebinding and other web pages in the user's browser from calling the server. Sessions are stateless, so there is no session id to steal.
 
@@ -169,44 +169,47 @@ Anything else gets a 401 before a tool runs, so BookStack gets no request.
 - Code: `deploy/compose.yml`, `deploy/Caddyfile`.
 - Tests: `tests/image/test_compose.py::test_health_through_caddy`, `tests/image/test_compose.py::test_mcp_without_a_token_gets_401_through_caddy`, `tests/image/test_compose.py::test_redirect_keeps_https_as_the_server_trusts_caddy`, `tests/image/test_compose.py::test_a_body_over_15_mb_gets_413_from_caddy`.
 
-**Dynamic client registration only with consent.** The server issues no tokens and registers no clients; Keycloak does. Its "Consent Required" and "Trusted Hosts" registration policies decide whether a self-registered client can get a token for a user, and with it the shared account (see [the realm](#the-keycloak-realm)). There is no automated test for this: it is Keycloak's configuration. The release checklist checks the maintainers' realm by hand; every deployment has to check its own.
+**The built-in sign-in gives a client nothing without a signed-in person's approval.** Without `BOOKSTACK_MCP_OAUTH_ISSUER` the server is its own OAuth server. Any client may register itself, under a name it picks, and gets no secret: registering gives no access. The consent page (`/admin/authorize`) needs a UI session, and approving needs the Origin and CSRF checks of every other form. It says that the client chose its name, shows where the browser goes next, and warns when that is a website. The person picks one of their own grants that gives something; another user's, a revoked or an empty one is refused. A redirect address must be `http://localhost` or `http://127.0.0.1` with a port, or `https://` on a plain host, without user name or fragment, and must match a registered one exactly, the port of a loopback address aside. A request naming an unknown client, another address, no PKCE `S256` challenge or another resource ends on an error page here and never redirects. The page's CSP lets its form go on to that client's origin only; every other page keeps `form-action 'self'`. Registration is held to 30 an hour per client address and 1000 clients nobody has approved, which are dropped after a day.
 
-**Local development is not a shared deployment.** The root `compose.yaml` bundles Keycloak
-in development mode with a public test-only login. Its imported realm has a pre-registered
-public client requiring PKCE (`S256`), loopback-only redirects and an explicit MCP audience;
-password grants and implicit flow are off. The test user holds `offline_access`, which MCP
-clients such as Claude Code request, so its refresh tokens outlive the Keycloak session
-(until Keycloak's container is recreated, as its data is not kept). The containers share a network namespace so
-the browser and server can use the same loopback issuer without disabling TLS or issuer
-checks. Ports 8000 and 8080 are published on host loopback only; other containers on the
-Compose network can still reach the listeners. Any local process or anyone knowing the
-test login who can reach those ports may obtain access to the configured BookStack account.
-Use restricted test credentials or read-only mode, never expose the ports, and use
-`deploy/compose.yml` with a properly administered realm for shared deployments.
+- Code: `src/bookstack_mcp/oauth.py`, `parse_authorize`, `redirect_origin`, `redirect_allowed`, `answer_url`, `add_oauth_routes`, `REGISTRATIONS_PER_HOUR`; `src/bookstack_mcp/ui/authorize_views.py`, `_authorize`, `_usable`; `src/bookstack_mcp/accounts/connections.py`, `Connections.register_client`, `MAX_UNUSED_CLIENTS`, `UNUSED_CLIENT_S`.
+- Tests: `tests/protocol/test_oauth.py::test_registering_gives_a_public_client`, `tests/protocol/test_oauth.py::test_other_redirect_uris_are_refused`, `tests/protocol/test_oauth.py::test_broken_registrations_are_refused`, `tests/protocol/test_oauth.py::test_registrations_are_limited`, `tests/protocol/test_oauth.py::test_unapproved_clients_are_bounded`, `tests/protocol/test_oauth.py::test_the_consent_page_may_post_on_to_the_client_only`, `tests/protocol/test_oauth.py::test_denying_gives_no_code`, `tests/protocol/test_oauth.py::test_bad_requests_stay_here`, `tests/protocol/test_oauth.py::test_approving_needs_the_csrf_token_and_origin`, `tests/protocol/test_oauth.py::test_only_own_usable_grants_can_be_picked`, `tests/protocol/test_oauth.py::test_the_port_of_a_loopback_uri_may_change`, `tests/protocol/test_oauth.py::test_the_sign_in_page_only_leads_to_the_consent_page`.
 
-- Code: `compose.yaml`, `deploy/local/bookstack-mcp-realm.json`.
-- Configuration tests: `tests/unit/test_local_compose.py::test_local_compose_shares_loopback_without_publishing_to_the_lan`, `tests/unit/test_local_compose.py::test_local_compose_keeps_the_server_hardened`, `tests/unit/test_local_compose.py::test_local_realm_has_a_pkce_client_and_only_loopback_redirects`. These inspect configuration, not a running Keycloak.
+**Its codes and tokens are short-lived, kept as hashes and bound to their client.** A code works once, within 60 seconds, for the client, redirect address and PKCE verifier it was made for; a failed exchange uses it up, and a code coming back after it worked ends the connection it made. An access token lasts an hour and is looked up in the store by its SHA-256 at every request, like a grant token, with the grant's rights as they are then. A refresh token is replaced at every use and expires after 30 days without one. A replaced one still works for 30 seconds, for clients that refresh twice at once or lose an answer; after that its use means a copy is about, so the whole connection ends and the audit log says `client_token_reused`. Disconnecting the client, revoking the grant, disabling its owner or the client's own revocation ends every token of the connection at the next request. With a Keycloak issuer these tokens are not accepted at all.
+
+- Code: `src/bookstack_mcp/accounts/connections.py`, `Connections.exchange_code`, `Connections.refresh`, `Connections.active`, `Connections.disconnect`, `Connections.revoke`, `Connections.prune`, `CODE_S`, `ACCESS_S`, `REFRESH_S`, `REUSE_GRACE_S`; `src/bookstack_mcp/accounts/tokens.py`, `GrantTokenVerifier`; `src/bookstack_mcp/ui/grant_views.py`, `_disconnect`.
+- Tests: `tests/protocol/test_oauth.py::test_the_whole_flow_gives_the_grants_rights`, `tests/protocol/test_oauth.py::test_a_code_works_once_and_reuse_ends_the_connection`, `tests/protocol/test_oauth.py::test_a_failed_exchange_uses_the_code_up`, `tests/protocol/test_oauth.py::test_another_client_cannot_use_the_code_or_refresh_token`, `tests/protocol/test_oauth.py::test_codes_expire`, `tests/protocol/test_oauth.py::test_access_tokens_expire_and_refresh_replaces_them`, `tests/protocol/test_oauth.py::test_a_replaced_refresh_token_ends_the_connection_after_the_grace`, `tests/protocol/test_oauth.py::test_use_keeps_a_connection_and_disuse_ends_it`, `tests/protocol/test_oauth.py::test_editing_the_grant_applies_at_once`, `tests/protocol/test_oauth.py::test_what_ends_a_connection`, `tests/protocol/test_oauth.py::test_nobody_disconnects_another_grants_client`, `tests/protocol/test_oauth.py::test_the_store_and_the_log_hold_no_secrets`, `tests/protocol/test_oauth.py::test_a_keycloak_server_takes_no_connection_tokens`.
+
+**With Keycloak, dynamic client registration only with consent.** Then the server issues no tokens and registers no clients; Keycloak does. Its "Consent Required" and "Trusted Hosts" registration policies decide whether a self-registered client can get a token for a user, and with it the shared account (see [the realm](#the-keycloak-realm)). There is no automated test for this: it is Keycloak's configuration. The release checklist checks the maintainers' realm by hand; every deployment has to check its own.
+
+**Local development is not a shared deployment.** The root `compose.yaml` runs the server alone
+over plain HTTP, with the built-in sign-in and no account until an admin is created. Port 8000 is
+published on host loopback only; other containers on the Compose network can still reach the
+server, and could read or answer its traffic. Use restricted BookStack credentials or read-only
+mode, never expose the port, and use `deploy/compose.yml` for shared deployments.
+
+- Code: `compose.yaml`.
+- Configuration tests: `tests/unit/test_local_compose.py::test_local_compose_is_one_service_with_built_in_sign_in`, `tests/unit/test_local_compose.py::test_local_compose_publishes_loopback_only`, `tests/unit/test_local_compose.py::test_local_compose_keeps_the_server_hardened`. These inspect configuration, not a running stack.
 
 **The optional VibePod network expands who can reach development services.**
-`compose.vibepod.yaml` attaches the shared MCP/Keycloak namespace to the existing external
-network named by `VIBEPOD_NETWORK` (default `vibepod-network`), with `bookstack-mcp` and
-`bookstack-keycloak` aliases. Containers on that network can reach both services without
-the host's loopback port bindings. The MCP alias is added to the Host allowlist, but token,
-issuer, audience and TLS requirements are unchanged. The override does not solve OAuth
-loopback routing by itself. Since the realm's test login is public, use this
-only on a trusted local network with restricted BookStack credentials.
+`compose.vibepod.yaml` attaches the server to the existing external network named by
+`VIBEPOD_NETWORK` (default `vibepod-network`), with the aliases `bookstack-mcp` and
+`bookstack-mcp.localhost`. Containers on that network can reach the server without the host's
+loopback port binding, and one that takes the same alias could pose as it, so OAuth's plain HTTP
+exception for `.localhost` names is only as safe as the network is. `bookstack-mcp` is added to
+the Host allowlist; token checks are unchanged. Use this only on a trusted local network with
+restricted BookStack credentials.
 
-`deploy/local/vibepod_forward.py` runs inside the agent container, so the advertised
-`localhost` URLs reach MCP and Keycloak from there. It listens on that container's loopback
-only and never reads or logs the bytes it relays. Anything in the agent container can use it,
-which is the point; it gives nothing outside that container new reach. The repository's
-`.claude/settings.json` starts it at Claude Code session start through
+`deploy/local/vibepod_forward.py` runs inside the agent container, so the public URL reaches the
+server also from programs that take `.localhost` names for loopback. It listens on that
+container's loopback only and never reads or logs the bytes it relays. Anything in the agent
+container can use it, which is the point; it gives nothing outside that container new reach. The
+repository's `.claude/settings.json` starts it at Claude Code session start through
 `deploy/local/vibepod-forward-hook.sh`, which does nothing unless it runs in a container
 (`/.dockerenv`) where `bookstack-mcp` resolves and `localhost:8000` is free, so on a
 developer machine it never binds a port or sends a request elsewhere.
 
 - Code: `compose.vibepod.yaml`, `deploy/local/vibepod_forward.py`, `deploy/local/vibepod-forward-hook.sh`, `.claude/settings.json`.
-- Configuration tests: `tests/unit/test_vibepod_compose.py::test_vibepod_overlay_attaches_the_shared_namespace_only`, `tests/unit/test_vibepod_compose.py::test_vibepod_merged_compose_preserves_oauth_and_loopback_ports`, `tests/unit/test_vibepod_forward.py`. These validate merged Compose configuration, the forwarder and its hook without a running Docker engine.
+- Configuration tests: `tests/unit/test_vibepod_compose.py::test_vibepod_overlay_gives_the_server_its_public_name_on_the_network`, `tests/unit/test_vibepod_compose.py::test_vibepod_merged_compose_keeps_loopback_ports_and_hardening`, `tests/unit/test_vibepod_forward.py`. These validate merged Compose configuration, the forwarder and its hook without a running Docker engine.
 
 ### Accounts, grants and the web UI
 
@@ -264,7 +267,7 @@ With the HTTP transport and `BOOKSTACK_MCP_DB_PATH`, the server serves a web UI 
 
 **13. The audit log holds no secrets.** Sign-ins, sign-outs, password changes, user, role, allowance and grant changes are written to the store's `audit` table, in the transaction of the change they record, from a fixed list of actions (`AUDIT_ACTIONS`; any other is refused). A row holds the time, the actor's id, the action, a target such as `grant:7` and a detail made of entries (`book:12=ru`) or roles only: never a password, token, cookie, session id, user name typed at sign-in or item name. Rows older than a year are removed at startup; the log is shown to admins only, 100 rows a page.
 
-- Code: `src/bookstack_mcp/accounts/store.py`, `Store.audit`, `Store._audit_in`, `AUDIT_ACTIONS`, `AUDIT_KEEP_S`, `Store.prune`; `src/bookstack_mcp/ui/entries.py`, `detail`; `src/bookstack_mcp/ui/admin_views.py`, `_audit`.
+- Code: `src/bookstack_mcp/accounts/store.py`, `Store.audit`, `Store.audit_in`, `AUDIT_ACTIONS`, `AUDIT_KEEP_S`, `Store.prune`; `src/bookstack_mcp/ui/entries.py`, `detail`; `src/bookstack_mcp/ui/admin_views.py`, `_audit`.
 - Tests: `tests/unit/test_store.py::test_audit_keeps_a_year`, `tests/unit/test_store.py::test_unknown_audit_action_is_refused`, `tests/unit/test_store.py::test_create_user_audits_in_the_same_transaction`, `tests/unit/test_store.py::test_user_changes_are_audited_in_their_transaction`, `tests/unit/test_store.py::test_grant_changes_write_their_audit_row_in_the_same_transaction`, `tests/protocol/test_ui_admin.py::test_audit_log_holds_no_secrets`, `tests/protocol/test_ui_grants.py::test_every_change_is_audited_without_names_or_tokens`, `tests/protocol/test_ui_auth.py::test_sign_in_and_out_are_audited`.
 
 **14. The admin commands never take a password from arguments or the environment.** `bookstack-mcp admin create`, `reset-password` and `list` work on the store from the host, with no network. A password is read from the terminal (asked twice, no echo) or the first line of stdin, at most `MAX_PASSWORD` characters, and is never printed or logged; there is no option for it, so it appears in no process list, shell history or environment. The commands need `BOOKSTACK_MCP_DB_PATH` and act as no signed-in user (`by=None`), which is why only someone with the host's access to the store file can use them.
@@ -274,7 +277,7 @@ With the HTTP transport and `BOOKSTACK_MCP_DB_PATH`, the server serves a web UI 
 
 ### Accountability under a shared account
 
-BookStack's audit log shows the service account for every change. The server logs one line for each tool call and resource read, with the tool, its outcome, a request id and the caller's `sub` (the Keycloak user) and `azp` (the client), also when the call is refused; for a grant token, `sub` is `user:<id>` (the grant's owner in the accounts store) and `azp` is `grant:<id>`. Claims are cleaned of control and other invisible characters, so a crafted `sub` cannot forge or hide a log line. To trace a change in BookStack to a person, match its time in the audit log with the server's log. These lines are logged at INFO: `BOOKSTACK_MCP_LOG_LEVEL=WARNING` or higher drops them, and with them the link from a change to a person.
+BookStack's audit log shows the service account for every change. The server logs one line for each tool call and resource read, with the tool, its outcome, a request id and the caller's `sub` (the Keycloak user) and `azp` (the client), also when the call is refused; for a grant token, `sub` is `user:<id>` (the grant's owner in the accounts store) and `azp` is `grant:<id>`, or `grant:<id>/connection:<id>` for a client that signed in. Claims are cleaned of control and other invisible characters, so a crafted `sub` cannot forge or hide a log line. To trace a change in BookStack to a person, match its time in the audit log with the server's log. These lines are logged at INFO: `BOOKSTACK_MCP_LOG_LEVEL=WARNING` or higher drops them, and with them the link from a change to a person.
 
 - Code: `src/bookstack_mcp/tools/_base.py`, `caller`, `tool_call`; `src/bookstack_mcp/resources.py`, `resource_call`; `src/bookstack_mcp/logs.py`, `printable`.
 - Tests: `tests/protocol/test_http.py::test_valid_token_lists_and_calls_tools_logging_who_called`, `tests/protocol/test_http.py::test_resource_reads_log_who_read`, `tests/protocol/test_http.py::test_a_refused_call_still_names_who_made_it`, `tests/protocol/test_http.py::test_caller_claims_reach_the_log_as_one_printable_line`, `tests/protocol/test_grant_tokens.py::test_a_call_logs_the_grant_and_its_owner_never_the_token`, `tests/protocol/test_grant_tokens.py::test_the_call_log_names_user_and_grant`, `tests/unit/test_logs.py::test_printable_drops_what_could_split_or_hide_a_line`, `tests/protocol/test_server.py::test_one_log_line_per_call_with_request_id`, `tests/protocol/test_resources.py::test_one_log_line_per_read_without_the_uri_values`.
@@ -325,12 +328,13 @@ What the controls above leave open, and who has to handle it:
 
 - **One account for everyone.** Over HTTP everyone who can sign in may do whatever the service account and the server's settings allow, and BookStack's audit log shows one user. Give the account only what every user of the server may do, and keep the server's logs, at INFO, as long as the audit log.
 - **The UI's sign-in limits can lock a user out, and reset on restart.** Anyone who can reach `/admin` and knows a user name can keep that user from signing in by failing 5 times every 15 minutes; the limits live in one process's memory, so a restart clears them and several replicas would each keep their own. Put `/admin` behind the proxy's own access rules where that matters.
-- **Keycloak decides who signs in.** Who may sign in, which clients may register and whether users must consent are realm settings with no test here, and the realm's administrators can issue tokens the server accepts.
+- **People can approve the wrong client.** Anyone can register a client named like a known one and send its sign-in link to a user. The consent page shows where the browser goes and warns about websites, but a person who approves anyway hands over that grant until they disconnect the client. Keep grants narrow, and look at "Connected clients" now and then.
+- **With Keycloak, the realm decides who signs in.** Who may sign in, which clients may register and whether users must consent are realm settings with no test here, and the realm's administrators can issue tokens the server accepts.
 - **A steered model can use every right it has.** Where `d` is granted it can delete; where `u` is granted it can overwrite pages. Recovery relies on the recycle bin, revisions and backups: keep `RECYCLE_BIN_LIFETIME` above 0, set `REVISION_LIMIT=false`, and back BookStack up.
 - **Some writes cannot be undone in BookStack.** `update_image` replaces the stored file in place: no earlier version is kept, and the new image shows at once on every page that embeds it, pages outside the grant included, as the grant checks only the page the image belongs to (`uploaded_to`). `update_item` changes (names, descriptions and tags of books, chapters and shelves, a shelf's books) leave no revision, and a page's revisions hold none of its tags, its priority or its place. Revisions past `REVISION_LIMIT` are dropped (see 6). Only a backup brings these back; leave the `files` and `structure` toolsets off where they are not needed.
 - **Written content is not checked, and it travels.** Text the model writes can carry instructions aimed at the next reader, human or model, and BookStack's notifications and webhooks pass the service account's changes on to watchers and webhook targets.
 - **The grant's entries are visible to every client.** The `bookstack://instance` resource lists them as `kind:id=rights`, so a client learns the ids of the items with an entry, carve-outs with empty rights included, though nothing else about them. Keep that in mind before carving out an item whose mere id is sensitive.
-- **Tokens are not revoked at the server.** It checks signature and expiry, not Keycloak's sessions, so a user disabled in Keycloak keeps access until the access token expires. Keep the access token lifespan short.
+- **Keycloak tokens are not revoked at the server.** It checks signature and expiry, not Keycloak's sessions, so a user disabled in Keycloak keeps access until the access token expires. Keep the access token lifespan short.
 - **Grant tokens are bearer secrets valid for up to a year.** Whoever holds one acts under its grant until it expires or is revoked; the server cannot tell who sends it. Issue short lifetimes, rotate, revoke what is not used (`last_used_at` shows when a grant last was, to the minute), and keep the store file (mode 0600) where only the server can read it.
 - **Request bodies are not capped by the server.** A signed-in user can send a very large request body, which the server reads into memory before a tool's own limits apply. Cap the body size at the proxy, as the compose example's Caddy does (see [HTTP behind TLS](#http-behind-tls)).
 - **JSON answers are bounded in bytes, not memory.** BookStack renders a page's includes into the page's answer, so an answer may reach `BOOKSTACK_MCP_MAX_JSON_BYTES` (64 MiB by default) however small the page, and parsing it takes about twice that; an answer of 8 MiB without page content can take some 200 MB while parsed, when it holds many small objects. The server reads the whole answer before anything is cut: `BOOKSTACK_MCP_MAX_READ_CHARS` limits only what reaches the model. Give the server memory for several such answers at once, or lower the setting.
@@ -400,7 +404,7 @@ Never grant `settings-manage`, `users-manage`, `user-roles-manage`, `restriction
 - `FORWARDED_ALLOW_IPS` names the proxy's address only.
 - The proxy caps request bodies at about four thirds of `BOOKSTACK_MCP_MAX_UPLOAD_BYTES` plus 1 MB (base64). For the default, the compose example's Caddyfile sets `request_body { max_size 15MB }`, and its nginx note `client_max_body_size 15m;`; raise the cap with the setting. The proxy can also limit requests per client.
 - MCP answers come as server-sent events: no response buffering at the proxy, and a read timeout of at least 300 seconds.
-- Outgoing traffic from the server: BookStack and Keycloak, and the public internet only when URL fetching is on.
+- Outgoing traffic from the server: BookStack, Keycloak if used, and the public internet only when URL fetching is on.
 
 ### The accounts store and the web UI
 
@@ -409,10 +413,12 @@ Only when `BOOKSTACK_MCP_DB_PATH` is set (HTTP):
 - Keep the store file on a local volume of the server alone (a Docker named volume mounted at `/data`, not a network share), readable by the server's user only (mode 0600; the directory 0700), and back it up (`sqlite3 store.sqlite3 ".backup copy.sqlite3"`) as carefully as the BookStack token: it holds password hashes and token hashes, and whoever can write it can create grants.
 - Create the first admin with `bookstack-mcp admin create --username alice` (password from the prompt or stdin), then keep the admin group small; an admin has no allowance, so give people the user role and an allowance of their own.
 - Serve `/admin` only through the TLS proxy at the public URL (cookies are `Secure` and the Origin check names it); the sign-in limits live in memory, so restart resets them.
-- Set `BOOKSTACK_MCP_UI_SESSION_MINUTES` to the shortest sessions people accept (absolute expiry, no idle timeout), and issue grant tokens with short lifetimes; rotate or revoke tokens that may have leaked, and disable users who leave.
+- Set `BOOKSTACK_MCP_UI_SESSION_MINUTES` to the shortest sessions people accept (absolute expiry, no idle timeout), let clients sign in rather than issuing tokens by hand, and issue grant tokens with short lifetimes; rotate or revoke tokens that may have leaked, and disable users who leave.
 - A grant can delete only where `BOOKSTACK_MCP_ALLOW_DELETE=true` or the env grant has `d` allows it.
 
 ### The Keycloak realm
+
+Only when `BOOKSTACK_MCP_OAUTH_ISSUER` is set:
 
 - **Who may sign in.** A realm of its own for the server, or sign-in restricted to the server's clients: everyone who can sign in gets the service account's access.
 - **Audience.** A client scope with an audience mapper for the public URL (or `BOOKSTACK_MCP_OAUTH_AUDIENCE`), so that tokens for other applications are refused here. As an optional scope, name it in `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES`.

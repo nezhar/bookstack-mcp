@@ -85,6 +85,10 @@ def _grant_path(grant_id: int) -> str:
     return f"{GRANTS_PATH}/{grant_id}"
 
 
+def _mcp_url(ui: Ui) -> str:
+    return f"{(ui.settings.public_url or '').rstrip('/')}/mcp"
+
+
 async def _grant(ui: Ui, request: Request, signed: Signed, *, admin_too: bool = False) -> Grant:
     """The grant the path names, if it is the signed-in user's own (or, `admin_too`, any
     grant for an admin); else 404, the same as for a grant that does not exist."""
@@ -102,6 +106,7 @@ async def _grant(ui: Ui, request: Request, signed: Signed, *, admin_too: bool = 
 async def _list(ui: Ui, signed: Signed, *, message: str | None = None, name: str = "") -> Response:
     now = ui.store.now()
     grants = await ui.store.grants_of(signed.user.id)
+    connected = await ui.connections.counts() if ui.oauth else {}
     rows = [
         {
             "id": grant.id,
@@ -110,6 +115,7 @@ async def _list(ui: Ui, signed: Signed, *, message: str | None = None, name: str
             "expires_at": grant.expires_at,
             "entries": len(grant.entries),
             "last_used_at": grant.last_used_at,
+            "clients": connected.get(grant.id, 0),
         }
         for grant in reversed(grants)
     ]
@@ -119,6 +125,7 @@ async def _list(ui: Ui, signed: Signed, *, message: str | None = None, name: str
         signed=signed,
         title="My grants",
         grants=rows,
+        oauth=ui.oauth,
         message=message,
         typed_name=name,
     )
@@ -167,6 +174,9 @@ async def _editor(
         added={entry_key(entry.kind, entry.id) for entry in grant.entries},
         editor_path=_grant_path(grant.id),
         editor_version=grant.version,
+        oauth=ui.oauth,
+        connections=await ui.connections.of_grant(grant.id) if ui.oauth else [],
+        mcp_url=_mcp_url(ui),
     )
 
 
@@ -323,7 +333,6 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
         return await _reload(ui, signed, grant, TOKEN_STALE)
     except StoreError:  # revoked meanwhile
         return await _reload(ui, signed, grant, REVOKED)
-    public = (ui.settings.public_url or "").rstrip("/")
     # 200 with the token in the body, never a redirect: shown this once (`run` sends
     # `Cache-Control: no-store`), never stored nor logged.
     return render(
@@ -335,8 +344,15 @@ async def _token(ui: Ui, request: Request, signed: Signed, *, rotate: bool) -> R
         token=token,
         expires_at=expires_at,
         rotated=rotate,
-        mcp_url=f"{public}/mcp",
+        mcp_url=_mcp_url(ui),
     )
+
+
+async def _disconnect(ui: Ui, request: Request, signed: Signed) -> Response:
+    grant = await _grant(ui, request, signed)
+    connection_id = parse_id(signed.form.get("connection", ""))
+    await ui.connections.disconnect(connection_id, grant_id=grant.id, by=signed.user.id)
+    return redirect(f"{_grant_path(grant.id)}#clients")
 
 
 async def _revoke(ui: Ui, request: Request, signed: Signed) -> Response:
@@ -372,6 +388,9 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
     async def revoke(request: Request, signed: Signed) -> Response:
         return await _revoke(ui, request, signed)
 
+    async def disconnect(request: Request, signed: Signed) -> Response:
+        return await _disconnect(ui, request, signed)
+
     one = f"{GRANTS_PATH}/{{grant_id}}"
     return [
         (GRANTS_PATH, ["GET"], guarded(ui, grants, action="grants")),
@@ -382,4 +401,5 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
         (f"{one}/issue", ["POST"], guarded(ui, issue, action="grant_issue")),
         (f"{one}/rotate", ["POST"], guarded(ui, rotate, action="grant_rotate")),
         (f"{one}/revoke", ["POST"], guarded(ui, revoke, action="grant_revoke")),
+        (f"{one}/disconnect", ["POST"], guarded(ui, disconnect, action="grant_disconnect")),
     ]

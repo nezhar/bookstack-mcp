@@ -24,6 +24,7 @@ from typing import NoReturn
 
 from bookstack_mcp import __version__
 from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
+from bookstack_mcp.accounts.connections import Connections
 from bookstack_mcp.accounts.store import Store, StoreError, inspect_store
 from bookstack_mcp.accounts.throttle import LoginThrottle
 from bookstack_mcp.client import (
@@ -50,6 +51,7 @@ from bookstack_mcp.http_transport import (
     run_http,
 )
 from bookstack_mcp.logs import setup_logging
+from bookstack_mcp.oauth import add_oauth_routes, issuer
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
 from bookstack_mcp.ui.app import Ui, add_ui_routes, make_templates
@@ -360,6 +362,7 @@ async def serve(settings: Settings) -> None:
     store = await Store.open(settings.db_path)
     try:
         await store.prune()
+        await Connections(store).prune()
         logger.info("accounts store opened", extra={"count": len(await store.users())})
         if await store.enabled_admins() == 0:
             logger.warning("no admin account yet: run bookstack-mcp admin create")
@@ -386,6 +389,8 @@ async def _serve(settings: Settings, store: Store | None) -> None:
             # The web UI under /admin: only over HTTP with the store.
             ui = Ui(settings, store, client, scope, LoginThrottle(), make_templates())
             add_ui_routes(mcp, ui)
+            if settings.oauth_issuer is None:
+                add_oauth_routes(mcp, settings, Connections(store))
         extra: dict[str, object] = {
             "version": system.version,
             "toolsets": sorted(settings.toolsets),
@@ -401,7 +406,7 @@ async def _serve(settings: Settings, store: Store | None) -> None:
         extra |= {
             "listen": f"{settings.host}:{settings.port}",
             "public_url": f"{settings.public_url}{MCP_PATH}",
-            "issuer": settings.oauth_issuer,
+            "issuer": settings.oauth_issuer or issuer(settings),
         }
         # The health check has a client of its own, so a busy server's rate limit cannot
         # hold it up and it cannot use up the tools' share. Its own limit fits its interval:
@@ -482,7 +487,7 @@ async def check(settings: Settings) -> int:
     out(f"BookStack URL: {settings.url}")
     if settings.transport == "http":
         out(f"Transport: http at {settings.public_url}{MCP_PATH}")
-        out(f"OAuth issuer: {settings.oauth_issuer}")
+        out(f"OAuth issuer: {settings.oauth_issuer or 'this server (accounts under /admin)'}")
     out(f"Toolsets: {', '.join(sorted(settings.toolsets))}")
     out(f"Read-only: {'yes' if settings.read_only else 'no'}")
     if scope.active:

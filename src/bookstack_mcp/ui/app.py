@@ -18,6 +18,7 @@ from typing import Any
 import jinja2
 from fastmcp import FastMCP
 
+from bookstack_mcp.accounts.connections import Connections
 from bookstack_mcp.accounts.store import Store
 from bookstack_mcp.accounts.throttle import LoginThrottle, ReadLimit
 from bookstack_mcp.client import BookStackClient
@@ -42,6 +43,15 @@ class Ui:
     templates: jinja2.Environment
     reads: ReadLimit = field(default_factory=ReadLimit)
     """The grant pages' BookStack reads per user."""
+
+    @property
+    def connections(self) -> Connections:
+        return Connections(self.store)
+
+    @property
+    def oauth(self) -> bool:
+        """Whether clients sign in here (the built-in OAuth server) rather than at Keycloak."""
+        return self.settings.oauth_issuer is None
 
 
 def stylesheet_bytes() -> bytes:
@@ -79,7 +89,7 @@ def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
     through `security.guarded`, the others through `security.run`. Only for the HTTP transport
     with the accounts store. The catch-all for unknown `/admin` paths comes last, so register
     new routes in here, before it."""
-    from bookstack_mcp.ui import admin_views, auth_views, grant_views
+    from bookstack_mcp.ui import admin_views, auth_views, authorize_views, grant_views
     from bookstack_mcp.ui.security import not_found, public_origin
 
     if ui.settings.transport != "http" or ui.settings.db_path is None:
@@ -94,6 +104,7 @@ def add_ui_routes(mcp: FastMCP[Any], ui: Ui) -> None:
         *auth_views.routes(ui),
         *grant_views.routes(ui),
         *admin_views.routes(ui),
+        *(authorize_views.routes(ui) if ui.oauth else ()),
     ]:
         mcp.custom_route(path, methods=methods, include_in_schema=False)(endpoint)
     mcp.custom_route(f"{UI_PREFIX}/{{rest:path}}", methods=_ANY_METHOD, include_in_schema=False)(

@@ -54,7 +54,7 @@ uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 
 The commands on this page use the `v0.1.0` tag. Until that tag exists, use `@main` in its place.
 
-The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, and from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it (see [`.env.example`](.env.example)); a `.env` file in the working directory is not read on its own, and one that sets settings the environment leaves unset stops the server until you name it or remove them. To share one server among several people, run it over HTTP with sign-in through Keycloak instead: see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak).
+The server speaks MCP over stdio, so you normally let your MCP client start it, as below. It reads its settings from environment variables, and from a file in `.env` format only when `BOOKSTACK_MCP_ENV_FILE` names it (see [`.env.example`](.env.example)); a `.env` file in the working directory is not read on its own, and one that sets settings the environment leaves unset stops the server until you name it or remove them. To share one server among several people, run it over HTTP with sign-in instead: see [Serving over HTTP](#serving-over-http).
 
 ### 3. Add it to Claude Desktop
 
@@ -130,15 +130,15 @@ Earlier versions read `.env` in the working directory on their own. So that sett
 | `BOOKSTACK_MCP_VERIFY_TLS` | `true` | `false` skips TLS certificate checks, unless `BOOKSTACK_MCP_CA_BUNDLE` is set. Prefer `BOOKSTACK_MCP_CA_BUNDLE` for a private CA. |
 | `BOOKSTACK_MCP_CA_BUNDLE` | unset | Path of a PEM file with the CA certificates to trust for BookStack, or of a directory of CA certificates named by subject hash (as `openssl rehash` names them). When set, certificates are always checked against it, whatever `BOOKSTACK_MCP_VERIFY_TLS` says. |
 | `BOOKSTACK_MCP_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Logs are JSON lines on stderr and never contain page content or secrets. |
-| `BOOKSTACK_MCP_TRANSPORT` | `stdio` | `stdio`, or `http` for streamable HTTP with OAuth (see [Serving over HTTP with Keycloak](#serving-over-http-with-keycloak)). With `http` the server refuses to start without `BOOKSTACK_MCP_OAUTH_ISSUER` and `BOOKSTACK_MCP_PUBLIC_URL`; there is no HTTP mode without sign-in. |
+| `BOOKSTACK_MCP_TRANSPORT` | `stdio` | `stdio`, or `http` for streamable HTTP with OAuth (see [Serving over HTTP](#serving-over-http)). With `http` the server refuses to start without `BOOKSTACK_MCP_PUBLIC_URL` and either `BOOKSTACK_MCP_DB_PATH` (built-in sign-in) or `BOOKSTACK_MCP_OAUTH_ISSUER` (Keycloak); there is no HTTP mode without sign-in. |
 | `BOOKSTACK_MCP_HOST` | `127.0.0.1` | Address the HTTP transport listens on; `0.0.0.0` for every interface, as in a container. |
 | `BOOKSTACK_MCP_PORT` | `8000` | Port the HTTP transport listens on (1 to 65535). |
-| `BOOKSTACK_MCP_PUBLIC_URL` | unset | The HTTP transport's public base URL, as clients reach it, without a path, such as `https://mcp.example.com`. MCP is served at `/mcp` under it. It names the server in the OAuth metadata, is the default token audience, and its host is allowed in the `Host` header. `https://` is required unless the host is `localhost`, in `127.0.0.0/8` or `::1`. |
-| `BOOKSTACK_MCP_OAUTH_ISSUER` | unset | The Keycloak realm URL, such as `https://keycloak.example.com/realms/example`, exactly as the realm's tokens name it in `iss`. The server checks tokens against the realm's keys at `/protocol/openid-connect/certs` under it. `https://` is required unless the host is `localhost`, in `127.0.0.0/8` or `::1`: over plain HTTP, whoever is on the path could hand the server keys of their own and sign tokens for any user. |
-| `BOOKSTACK_MCP_OAUTH_AUDIENCE` | the public URL | The audience (`aud`) every access token must carry. |
-| `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES` | unset | Comma-separated scopes every access token needs, besides `openid`. |
+| `BOOKSTACK_MCP_PUBLIC_URL` | unset | The HTTP transport's public base URL, as clients reach it, without a path, such as `https://mcp.example.com`. MCP is served at `/mcp` under it. It names the server in the OAuth metadata, is the default token audience, and its host is allowed in the `Host` header. The web UI and the built-in sign-in work under this URL only. `https://` is required unless the host is `localhost`, a name under `.localhost`, in `127.0.0.0/8` or `::1`. |
+| `BOOKSTACK_MCP_OAUTH_ISSUER` | unset | Unset, the server signs people in itself, with the accounts in `BOOKSTACK_MCP_DB_PATH`. Set, people sign in through Keycloak instead and the built-in sign-in is off: the Keycloak realm URL, such as `https://keycloak.example.com/realms/example`, exactly as the realm's tokens name it in `iss`. The server checks tokens against the realm's keys at `/protocol/openid-connect/certs` under it. `https://` is required unless the host is `localhost`, in `127.0.0.0/8` or `::1`: over plain HTTP, whoever is on the path could hand the server keys of their own and sign tokens for any user. |
+| `BOOKSTACK_MCP_OAUTH_AUDIENCE` | the public URL | The audience (`aud`) every Keycloak access token must carry. Refused without `BOOKSTACK_MCP_OAUTH_ISSUER`. |
+| `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES` | unset | Comma-separated scopes every Keycloak access token needs, besides `openid`. Refused without `BOOKSTACK_MCP_OAUTH_ISSUER`. |
 | `BOOKSTACK_MCP_ALLOWED_HOSTS` | unset | Comma-separated host names, besides the public URL's, that requests may name in their `Host` header, such as the name a health check or a proxy uses. A `*` may only stand for the whole first label before at least two more: `*.internal.example` allows every subdomain of `internal.example`. `localhost`, `127.0.0.1`, `::1` and the address a request came in on are always allowed. |
-| `BOOKSTACK_MCP_DB_PATH` | unset | Absolute path of the SQLite file for accounts, allowances, grants, sessions and the audit log, on a local filesystem. With `BOOKSTACK_MCP_TRANSPORT=http` it turns on the web UI at `/admin` and grant tokens; over stdio it is ignored with a warning. The admin commands need it. |
+| `BOOKSTACK_MCP_DB_PATH` | unset | Absolute path of the SQLite file for accounts, allowances, grants, sessions and the audit log, on a local filesystem. With `BOOKSTACK_MCP_TRANSPORT=http` it turns on the web UI at `/admin`, grant tokens and, unless `BOOKSTACK_MCP_OAUTH_ISSUER` is set, the built-in OAuth sign-in; over stdio it is ignored with a warning. The admin commands need it. |
 | `BOOKSTACK_MCP_UI_SESSION_MINUTES` | `480` | How long a UI sign-in lasts, in minutes (5 to 1440). |
 
 Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds in all for BookStack's version and the shelves in `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway and assumes BookStack 26.05, so what needs a newer release, such as a `changelog` or a search in one book or chapter, is off until BookStack answers. It keeps asking in the background for up to a minute, also while BookStack cannot be reached yet; once BookStack answers, the server works with the real version and tells the MCP client that its list of tools changed (the 2026-07-28 protocol delivers that notice over `subscriptions/listen`, which the server does not offer yet, so clients on that protocol see the change when they next list the tools). Should BookStack not answer within that minute either, the server keeps 26.05 until it is restarted. A shelf not read by then covers no books until a later check reads it.
@@ -202,9 +202,12 @@ What a client of the server sees:
 
 The grant is a second limit inside this server, on top of BookStack's permissions, not instead of them. Still give the API user only the permissions it needs (see [Prepare BookStack](#1-prepare-bookstack)): the token can reach everything its user can, whatever this setting says.
 
-## Serving over HTTP with Keycloak
+## Serving over HTTP
 
-Over stdio each user runs a server of their own. Over HTTP one server serves everyone who may sign in to a Keycloak realm, at `{BOOKSTACK_MCP_PUBLIC_URL}/mcp` (streamable HTTP, stateless). The server is an OAuth resource server: MCP clients send the user to Keycloak to sign in and then send the access token Keycloak gives them. The server checks each token and never issues tokens or sees passwords.
+Over stdio each user runs a server of their own. Over HTTP one server serves everyone who may sign in, at `{BOOKSTACK_MCP_PUBLIC_URL}/mcp` (streamable HTTP, stateless). MCP clients sign people in with OAuth, in one of two ways:
+
+- **Built in (the default).** People sign in with an account of this server, made in its web UI, and choose which of their [grants](#accounts-grants-and-grant-tokens) the client may use. It needs only `BOOKSTACK_MCP_DB_PATH`. See [How the built-in sign-in works](#how-the-built-in-sign-in-works).
+- **Keycloak.** With `BOOKSTACK_MCP_OAUTH_ISSUER` set, clients send people to that Keycloak realm; the server only checks the access tokens Keycloak gives them, and never issues any itself. Everyone who can sign in to the realm gets all the server allows. See [Set up the Keycloak realm](#set-up-the-keycloak-realm).
 
 ### Run it
 
@@ -212,17 +215,27 @@ Over stdio each user runs a server of their own. Over HTTP one server serves eve
 BOOKSTACK_URL=https://docs.example.com BOOKSTACK_TOKEN_ID=… BOOKSTACK_TOKEN_SECRET=… \
 BOOKSTACK_MCP_TRANSPORT=http \
 BOOKSTACK_MCP_PUBLIC_URL=https://mcp.example.com \
-BOOKSTACK_MCP_OAUTH_ISSUER=https://keycloak.example.com/realms/example \
+BOOKSTACK_MCP_DB_PATH=/var/lib/bookstack-mcp/store.sqlite3 \
   uvx --from git+https://github.com/nezhar/bookstack-mcp@v0.1.0 bookstack-mcp
 ```
 
-To run it in Docker instead, see [Deploy with Docker](#deploy-with-docker).
+Create the first admin as described in [Accounts, grants and grant tokens](#accounts-grants-and-grant-tokens). For sign-in through Keycloak, add `BOOKSTACK_MCP_OAUTH_ISSUER=https://keycloak.example.com/realms/example`. To run it in Docker instead, see [Deploy with Docker](#deploy-with-docker).
 
 The server speaks plain HTTP on `BOOKSTACK_MCP_HOST` and `BOOKSTACK_MCP_PORT` (`127.0.0.1:8000`). Put a reverse proxy in front of it that terminates TLS for the public URL and passes the `Host` header on, or name the host the proxy sends in `BOOKSTACK_MCP_ALLOWED_HOSTS`. Serve it at the root of a host name of its own: the OAuth metadata lives at `/.well-known/oauth-protected-resource/mcp` on that host. The server trusts `X-Forwarded-Proto` and `X-Forwarded-For` only from the addresses in `FORWARDED_ALLOW_IPS` (uvicorn's setting, `127.0.0.1,::1` by default); when the proxy runs elsewhere, set it to the proxy's address. Otherwise the one redirect the server sends, from `/mcp/` to `/mcp` (307), points at `http://`; clients should use the URL without a trailing slash either way.
 
 `GET /health` answers without a token: `200 {"status": "ok"}` when BookStack answered `/api/system` at the last check, `503 {"status": "unavailable"}` otherwise. It asks BookStack at most once every 10 seconds, however often it is called, and says nothing else. Those requests count towards BookStack's `API_REQUESTS_PER_MIN` for the token's user, but not towards `BOOKSTACK_MCP_REQUESTS_PER_MINUTE`.
 
-In your MCP client, add the server by its URL, such as `https://mcp.example.com/mcp`. A client without a token gets a 401 pointing at the server's metadata, which names the realm; the client then registers itself with Keycloak (or uses a client you created for it), signs the user in and retries with the token.
+In your MCP client, add the server by its URL, such as `https://mcp.example.com/mcp`. A client without a token gets a 401 pointing at the server's metadata, which names where to sign in (this server, or the Keycloak realm); the client registers itself there (or, with Keycloak, uses a client you created for it), signs the user in and retries with the token.
+
+### How the built-in sign-in works
+
+1. Add the server to the client by its URL alone, for example `claude mcp add --transport http bookstack https://mcp.example.com/mcp`, and start signing in (in Claude Code: `/mcp`, then Authenticate).
+2. The browser opens the server's own sign-in page. Sign in with your `/admin` account, pick one of your grants and approve.
+3. The browser goes back to the client, which is now connected. If the client runs in a container, that last page does not load: copy its address from the address bar into the client, which asks for it.
+
+The client gets an access token for an hour and renews it by itself, so nobody issues or copies tokens. A connection ends when you disconnect the client on the grant's page (under "Connected clients"), revoke the grant, or leave the client unused for 30 days; a disabled account's connections stop at once. What the client may do follows the grant: an edit applies at its next request.
+
+Clients may send people back only to a program on their own computer (`http://localhost` or `http://127.0.0.1`) or to an `https://` address, and must use PKCE (`S256`). For a client without OAuth, issue a grant token by hand.
 
 ### Set up the Keycloak realm
 
@@ -233,72 +246,58 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 
 ### Local Docker testing
 
-The root [`compose.yaml`](compose.yaml) builds the MCP server and starts a local Keycloak
-with a preconfigured development realm. You only need an **existing BookStack instance**
-and its API credentials. No external Keycloak, Caddy or database setup is needed.
+The root [`compose.yaml`](compose.yaml) builds and starts one container that serves MCP, the
+web UI and the sign-in. You only need an **existing BookStack instance** and its API
+credentials; no Keycloak, Caddy or database setup is needed.
 
-Requires Docker Compose 2.24.0 or later. **Local testing only:** the realm has a public
-test login and uses plain HTTP. Do not expose this stack or use it as a shared deployment.
-The login grants access to the configured BookStack service account, including its writes;
-use a restricted test account or set `BOOKSTACK_MCP_READ_ONLY=true` in `.env`.
+Requires Docker Compose 2.24.0 or later. **Local testing only:** the stack uses plain HTTP. Do
+not expose it or use it as a shared deployment, and prefer a restricted BookStack account or
+set `BOOKSTACK_MCP_READ_ONLY=true` in `.env`.
 
 1. Export `BOOKSTACK_URL`, `BOOKSTACK_TOKEN_ID` and `BOOKSTACK_TOKEN_SECRET` for your existing
    instance, or copy [`deploy/local/.env.example`](deploy/local/.env.example) to `.env`
    in the repository root (git-ignored) and fill in those values.
-2. From the repository root:
+2. From the repository root, start the stack and create the first admin (the password comes
+   from a prompt):
 
    ```sh
    docker compose up --build -d
-   ```
-
-   The server waits for Keycloak's readiness check before starting; the first start can
-   take a minute or two.
-3. In an MCP client that supports a pre-registered OAuth client, set:
-   - Server: `http://localhost:8000/mcp`
-   - Client ID: `bookstack-mcp-local` (public client, no client secret)
-   - Flow: authorization code with PKCE (`S256`), scope `openid`
-   - Redirect: the client's HTTP callback on `localhost` or `127.0.0.1`
-
-   Sign in as **`local`**, password **`local-dev-only`**, and approve the consent screen.
-   The realm is `http://localhost:8080/realms/bookstack-mcp`; its audience mapper already
-   includes `http://localhost:8000`. Anonymous dynamic client registration is not configured:
-   use the supplied client ID rather than automatic registration.
-   The user may get offline tokens, which Claude Code asks for (`offline_access`).
-4. For the web UI at `http://localhost:8000/admin`, create its first admin (the password
-   comes from a prompt) and sign in with that account, not with the Keycloak login:
-
-   ```sh
    docker compose run --rm bookstack-mcp admin create --username alice
    ```
 
-   Accounts and grants stay in the `store` volume; `docker compose down -v` deletes them.
+3. Open `http://bookstack-mcp.localhost:8000/admin`, sign in, and create a grant with at least
+   one item. Browsers take every name under `.localhost` for your own machine, so there is no
+   hosts file to edit. `http://localhost:8000` serves the same pages but refuses their forms:
+   use the first address.
+4. Add `http://bookstack-mcp.localhost:8000/mcp` to your MCP client and sign in from it, for
+   example with `claude mcp add --transport http bookstack http://bookstack-mcp.localhost:8000/mcp`
+   and then `/mcp` in Claude Code. If your client cannot resolve the name, add
+   `127.0.0.1 bookstack-mcp.localhost` to `/etc/hosts`.
 
-Check readiness with `docker compose ps` and `curl --fail http://localhost:8000/health`,
+Accounts, grants and connections stay in the `store` volume; `docker compose down -v` deletes
+them.
+
+Check the server with `docker compose ps` and `curl --fail http://localhost:8000/health`,
 inspect logs with `docker compose logs`, and test the BookStack credentials with
-`docker compose run --rm bookstack-mcp check`. `/health` checks BookStack, not the OAuth
-login. Stop the stack with `docker compose down`. There is no persistent Keycloak volume:
-recreating its container resets its development data and invalidates existing logins.
-After changing exported settings or `.env`, run `docker compose up -d` again.
+`docker compose run --rm bookstack-mcp check`. `/health` checks BookStack, not the sign-in.
+Stop the stack with `docker compose down`. After changing exported settings or `.env`, run
+`docker compose up -d` again.
 
-For the three BookStack settings, `BOOKSTACK_MCP_OAUTH_ISSUER` and `BOOKSTACK_MCP_PUBLIC_URL`,
-exports take precedence over `.env`. The issuer and public URL default to the local values
-above; leave both unset for the bundled setup. Changing the public URL also needs a matching
-audience mapper in the imported realm. Compose passes additional `.env` settings into the
-MCP container only; to pass another exported setting, add an explicit mapping under its
-`environment`. The server does not read the host's `.env` file itself.
+For the three BookStack settings and `BOOKSTACK_MCP_PUBLIC_URL`, exports take precedence over
+`.env`. Compose passes additional `.env` settings into the container; to pass another exported
+setting, add an explicit mapping under its `environment`. A `BOOKSTACK_MCP_OAUTH_ISSUER` left in
+`.env` turns the built-in sign-in off, so remove it. The server does not read the host's `.env`
+file itself.
 
-Both containers share a network namespace so Keycloak's `localhost` issuer can be reached
-by the browser and by the server when it fetches signing keys. Only host loopback ports 8000
-and 8080 are published. BookStack must be reachable from that namespace:
-`localhost` there means these containers, not your host. For public HTTPS deployment and
+Only port 8000 is published, on the host's loopback. BookStack must be reachable from the
+container: `localhost` there means the container, not your host. For public HTTPS deployment and
 file-based token secrets, use the example below instead.
 
 #### Attach to VibePod's network
 
-[`compose.vibepod.yaml`](compose.vibepod.yaml) is an optional **network attachment**
-override. It leaves the default local setup unchanged and joins the shared MCP/Keycloak
-network namespace to an existing external Docker network. VibePod must run on the same
-Docker engine and be attached to that network.
+[`compose.vibepod.yaml`](compose.vibepod.yaml) is an optional override that joins the server to
+an existing external Docker network, so agents in VibePod containers reach it. VibePod must run
+on the same Docker engine and be attached to that network.
 
 | Compose variable | Default | Meaning |
 | --- | --- | --- |
@@ -319,48 +318,40 @@ VIBEPOD_NETWORK=my-vibepod-network \
 ```
 
 Use the same two `-f` options for subsequent `up`, `logs`, `ps` and `down` commands.
-Compose will not create or remove the external network. Within containers on it:
+Compose will not create or remove the external network.
 
-- MCP is reachable at `http://bookstack-mcp:8000/mcp`.
-- Keycloak is reachable at `http://bookstack-keycloak:8080`.
-- Test reachability with `curl --fail http://bookstack-mcp:8000/health`.
-
-The override allows the `bookstack-mcp` Host header, preserving any additional hosts in
-`BOOKSTACK_MCP_ALLOWED_HOSTS`. Host port bindings remain loopback-only. Both services are
-reachable by other containers on the external network, including Keycloak's public test
-login, so use this only with trusted local containers and restricted BookStack credentials.
-
-**Signing in from inside VibePod needs the loopback forwarder.** The OAuth metadata
-advertises `http://localhost:8000/mcp` and the issuer
-`http://localhost:8080/realms/bookstack-mcp`, and MCP clients check that the server's URL
-matches it, but `localhost` inside a VibePod container is that container.
-A loopback forwarder ([`deploy/local/vibepod_forward.py`](deploy/local/vibepod_forward.py))
-inside the agent container fixes that: it listens on the container's `127.0.0.1:8000` and
-`127.0.0.1:8080` and relays to `bookstack-mcp:8000` and `bookstack-keycloak:8080`.
-Claude Code starts it by itself: the repository's [`.claude/settings.json`](.claude/settings.json)
-runs [`deploy/local/vibepod-forward-hook.sh`](deploy/local/vibepod-forward-hook.sh) at session
-start, which starts the forwarder in the background only inside a container where
-`bookstack-mcp` resolves and nothing listens on `localhost:8000` yet; anywhere else it does
-nothing. Other clients, or a session started before the stack, run it by hand from the
-repository's root inside the agent container (it needs `python3`):
+**One URL works everywhere:** `http://bookstack-mcp.localhost:8000/mcp`. In your browser the name
+means your own machine, where the port is published; on the Docker network it is an alias of the
+server. In the agent:
 
 ```sh
-python3 -I deploy/local/vibepod_forward.py 8000=bookstack-mcp:8000 8080=bookstack-keycloak:8080 &
+claude mcp add --transport http bookstack http://bookstack-mcp.localhost:8000/mcp
 ```
 
-Inside the agent, configure the MCP server as `http://localhost:8000/mcp`, not
-`http://bookstack-mcp:8000/mcp`, with the realm's client id, since the local realm allows no
-dynamic registration (for Claude Code:
-`claude mcp add --transport http --client-id bookstack-mcp-local bookstack http://localhost:8000/mcp`). Claude Code connects at startup, possibly before the hook's
-forwarder is up: if the server shows as failed, reconnect it with `/mcp`. The browser on the
-host reaches Keycloak at its own `localhost:8080`; the client's callback
-(`http://localhost:<port>/callback?...`) does not load there, so paste that URL from the
-address bar back into the client (Claude Code asks for it). VibePod's strict network mode
-keeps the agent off `vibepod-network`, so the forwarder cannot reach the stack there.
-Do not replace the issuer with `http://bookstack-keycloak:8080/...` or the public URL with
-`http://bookstack-mcp:8000`: the server deliberately requires HTTPS off loopback.
-A successful `/health` check proves BookStack connectivity, not that OAuth sign-in works.
-Token, issuer, audience and TLS checks remain enabled.
+Then `/mcp`, Authenticate, and open the link in the host's browser. After you approve, the browser
+goes to `http://localhost:<port>/callback?...`, which does not load because the client listens in
+its container: paste that address into Claude Code, which asks for it. This is needed once per
+connection. `http://bookstack-mcp:8000/mcp` works only with a grant token as a bearer token:
+OAuth clients refuse to send tokens over plain HTTP to a name that is not local.
+
+Some programs take names under `.localhost` for their own machine without asking Docker. For
+those, a small forwarder ([`deploy/local/vibepod_forward.py`](deploy/local/vibepod_forward.py))
+listens on the agent container's `127.0.0.1:8000` and relays to `bookstack-mcp:8000`. Claude Code
+starts it by itself in this repository: [`.claude/settings.json`](.claude/settings.json) runs
+[`deploy/local/vibepod-forward-hook.sh`](deploy/local/vibepod-forward-hook.sh) at session start,
+which does nothing outside a container, where `bookstack-mcp` does not resolve, or where something
+already listens on port 8000. If the server was not up yet, reconnect with `/mcp`. Elsewhere, run
+it by hand from the repository's root inside the agent container (it needs `python3`):
+
+```sh
+python3 -I deploy/local/vibepod_forward.py 8000=bookstack-mcp:8000 &
+```
+
+The override adds `bookstack-mcp` to the allowed `Host` names, keeping those in
+`BOOKSTACK_MCP_ALLOWED_HOSTS`. Host port bindings remain loopback-only. Other containers on the
+network can reach the server and see its plain HTTP traffic, so use it only with containers you
+trust and restricted BookStack credentials. VibePod's strict network mode keeps the agent off
+`vibepod-network`, so it cannot reach the stack.
 
 ### Deploy with Docker
 
@@ -399,16 +390,17 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 
 ### Security model
 
-- OAuth decides who may use the server; BookStack sees one account. Every request acts as the BookStack user of `BOOKSTACK_TOKEN_ID`, whoever signed in, so give that user only what every user of the server may do, and use `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE` (with `d` or `delete` entries only where everyone who can sign in may delete), `BOOKSTACK_MCP_READ_ONLY` and, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE`, which apply to every request as over stdio. BookStack's audit log shows that one user; the server's log line for each tool call and resource read names the token's `sub` (the Keycloak user) and `azp` (the client), never the token, so actions can be traced to a person.
+- OAuth decides who may use the server; BookStack sees one account. Every request acts as the BookStack user of `BOOKSTACK_TOKEN_ID`, whoever signed in, so give that user only what every user of the server may do, and use `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE` (with `d` or `delete` entries only where everyone who can sign in may delete), `BOOKSTACK_MCP_READ_ONLY` and, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE`, which apply to every request as over stdio. BookStack's audit log shows that one user; the server's log line for each tool call and resource read names the token's `sub` (the Keycloak user, or `user:<id>` for an account of this server) and `azp` (the client, or `grant:<id>`, followed by `/connection:<id>` for a client that signed in), never the token, so actions can be traced to a person.
 - A request cannot pick another BookStack: the BookStack URL and token come from the server's environment only, never from request headers.
-- Each token must be an access token (`typ` `Bearer`, not an ID or refresh token) signed by one of the realm's signing keys (RS256; keys published for encryption do not count), issued by `BOOKSTACK_MCP_OAUTH_ISSUER`, for the audience and with the required scopes, name its user (`sub`), and carry an expiry (`exp`) that has not passed and no `nbf` more than 30 seconds ahead; anything else gets a 401, and the log a warning naming the client and the reason. The realm's keys are fetched from Keycloak when a token first needs them and again for a key the server does not know, with the system's CA certificates (or those named by `SSL_CERT_FILE` or `SSL_CERT_DIR`; `BOOKSTACK_MCP_CA_BUNDLE` applies to BookStack only).
+- With the built-in sign-in, the server keeps only hashes of the tokens it issues and looks each one up at every request. A sign-in code works once, within a minute; a refresh token is replaced each time it is used, and an old one coming back later than 30 seconds after ends the connection, since someone else may hold a copy.
+- With Keycloak, each token must be an access token (`typ` `Bearer`, not an ID or refresh token) signed by one of the realm's signing keys (RS256; keys published for encryption do not count), issued by `BOOKSTACK_MCP_OAUTH_ISSUER`, for the audience and with the required scopes, name its user (`sub`), and carry an expiry (`exp`) that has not passed and no `nbf` more than 30 seconds ahead; anything else gets a 401, and the log a warning naming the client and the reason. The realm's keys are fetched from Keycloak when a token first needs them and again for a key the server does not know, with the system's CA certificates (or those named by `SSL_CERT_FILE` or `SSL_CERT_DIR`; `BOOKSTACK_MCP_CA_BUNDLE` applies to BookStack only).
 - The `Host` header must name the public URL's host, a host in `BOOKSTACK_MCP_ALLOWED_HOSTS`, a loopback address or the address the request came in on (with `BOOKSTACK_MCP_HOST=0.0.0.0`, any of the machine's addresses) (421 otherwise), and an `Origin` header the public URL, the request's own origin, or with a loopback `Host` any loopback origin (403 otherwise), against DNS rebinding and other web pages calling the server from a browser.
 - `/health` and the OAuth metadata answer without a token and reveal nothing about BookStack beyond whether it answers.
 - In the web UI (`/admin`, with `BOOKSTACK_MCP_DB_PATH`), an admin has no allowance: their grants are bounded by the server's own limits only. Making a user an admin therefore lets that user's existing grants give their full entries at once; making an admin a user again bounds their grants by the allowance row they had before, if any, or gives them nothing. Check a user's grants under "All grants" before changing their role.
 
 ## Accounts, grants and grant tokens
 
-Besides Keycloak, the HTTP server can issue its own bearer tokens, grant tokens, to people it has accounts for. Each token carries a grant of its own, a list of shelf, book, chapter and page entries as in [Limiting the server with a grant](#limiting-the-server-with-a-grant), that can only be narrower than what the server allows. The accounts, allowances, grants and the audit log live in one SQLite file, and people manage them in a small web UI at `{BOOKSTACK_MCP_PUBLIC_URL}/admin`. Everything stays off until `BOOKSTACK_MCP_DB_PATH` is set; over stdio it does nothing.
+The HTTP server can keep accounts of its own. People with an account make grants and use them from MCP clients, either by [signing in from the client](#how-the-built-in-sign-in-works) or with a bearer token issued by hand, a grant token, which also works beside Keycloak. Each grant is a list of shelf, book, chapter and page entries as in [Limiting the server with a grant](#limiting-the-server-with-a-grant), that can only be narrower than what the server allows. The accounts, allowances, grants and the audit log live in one SQLite file, and people manage them in a small web UI at `{BOOKSTACK_MCP_PUBLIC_URL}/admin`. Everything stays off until `BOOKSTACK_MCP_DB_PATH` is set; over stdio it does nothing.
 
 1. **Turn it on.** Set `BOOKSTACK_MCP_DB_PATH` to the absolute path of the store file, on a local filesystem (not a network share) in a directory that exists. The server creates the file, readable by its user only (mode 0600), and refuses one that others may read. `bookstack-mcp check` reports the file without creating, migrating or writing it, and leaves no side files; it reads the main file only, so while the server runs it may show data from before the last checkpoint.
 2. **Create the first admin** on the host, with the same settings:
@@ -420,15 +412,15 @@ Besides Keycloak, the HTTP server can issue its own bearer tokens, grant tokens,
    The password comes from a prompt (or the first line of stdin), never from an argument or the environment. `admin reset-password --username alice` sets a new one and `admin list` shows the users.
 3. **Sign in** at `https://mcp.example.com/admin`. Admins create users there: the new user's one-time password is shown once, and the user must choose their own at the first sign-in. A user name gets 5 failed sign-ins, and a client address 20, within 15 minutes before further attempts fail; the limits are kept in memory, so a restart clears them. A sign-in lasts `BOOKSTACK_MCP_UI_SESSION_MINUTES` (480 by default) from the moment of sign-in, with no extension while it is used, and ends earlier when a user is disabled or signs out.
 4. **Set allowances.** A user can grant only what their allowance, set by an admin under Users, allows (the same entries as a grant, narrower than the server's own `BOOKSTACK_MCP_GRANT`). A new user with no allowance can grant nothing. An admin has no allowance, so their grants are bounded only by the server's own limits: making a user an admin drops the allowance's effect, as the [security model](#security-model) says.
-5. **Issue a grant.** Under Grants a user makes a grant, adds items to it, sets their rights (`r`, `c`, `u`, `d`) and issues a token with a lifetime of 7, 30, 90 or 365 days. Items are chosen in a picker that browses BookStack one level at a time, without JavaScript, and shows only what the user may grant; a carve-out (empty rights) hides an item inside one the grant allows. The token, `bsmcp_gt_` followed by 43 characters, is shown once, in the answer to issuing it: copy it then, since the server keeps only its SHA-256. Rotating a token replaces it; revoking it ends it at the next request.
-6. **Use the token** in an MCP client as a bearer token:
+5. **Make a grant.** Under Grants a user makes a grant, adds items to it and sets their rights (`r`, `c`, `u`, `d`). Items are chosen in a picker that browses BookStack one level at a time, without JavaScript, and shows only what the user may grant; a carve-out (empty rights) hides an item inside one the grant allows. With the built-in sign-in that is all: clients ask for the grant when they sign in.
+6. **Issue a token by hand** only for clients without OAuth, or beside Keycloak, with a lifetime of 7, 30, 90 or 365 days. The token, `bsmcp_gt_` followed by 43 characters, is shown once, in the answer to issuing it: copy it then, since the server keeps only its SHA-256. Rotating a token replaces it; revoking the grant ends it, and every client connected to it, at the next request. Use it in an MCP client as a bearer token:
 
    ```sh
    claude mcp add --transport http bookstack https://mcp.example.com/mcp \
      --header "Authorization: Bearer bsmcp_gt_..."
    ```
 
-What a request with a grant token may do is the intersection of three limits, worked out for every request: the grant's entries, the allowance of the user who issued it and the server's own `BOOKSTACK_MCP_GRANT`, `BOOKSTACK_MCP_SCOPE` and `BOOKSTACK_MCP_READ_ONLY`. A lowered allowance or an edited grant applies at the next request; a token whose grant is revoked or expired, or whose owner is disabled, gets a 401 at the next request. The tool list shows only the tools the request may use, and one that is hidden is refused like an unknown tool. Deletes need `d` in the grant and `BOOKSTACK_MCP_ALLOW_DELETE=true` or an entry with `d` in the server's own grant before any grant can delete. BookStack still sees only the service account: the grant token decides what this server allows, not who BookStack thinks it is.
+What a request under a grant may do is the intersection of three limits, worked out for every request: the grant's entries, the allowance of the user who issued it and the server's own `BOOKSTACK_MCP_GRANT`, `BOOKSTACK_MCP_SCOPE` and `BOOKSTACK_MCP_READ_ONLY`. A lowered allowance or an edited grant applies at the next request; a token whose grant is revoked, that is expired, or whose owner is disabled, gets a 401 at the next request. The tool list shows only the tools the request may use, and one that is hidden is refused like an unknown tool. Deletes need `d` in the grant and `BOOKSTACK_MCP_ALLOW_DELETE=true` or an entry with `d` in the server's own grant before any grant can delete. BookStack still sees only the service account: the grant decides what this server allows, not who BookStack thinks it is.
 
 Back up the store like a secret: it holds password hashes and the hashes of tokens and sessions, and whoever can write it can create grants. A consistent copy while the server runs: `sqlite3 store.sqlite3 ".backup copy.sqlite3"`. The `/admin` pages use a session cookie of their own and never a bearer token, send no script and cannot be framed; see [docs/security.md](docs/security.md).
 

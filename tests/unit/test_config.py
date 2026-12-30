@@ -766,16 +766,47 @@ def test_allowed_hosts_take_names_addresses_and_one_leading_wildcard(
 
 
 @pytest.mark.usefixtures("base_env")
-def test_http_transport_needs_an_issuer_and_a_public_url(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_http_transport_needs_a_public_url_and_a_way_to_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
-    error = load_error()
-    assert "BOOKSTACK_MCP_OAUTH_ISSUER and BOOKSTACK_MCP_PUBLIC_URL" in error
-    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team")
-    error = load_error()
-    assert "needs BOOKSTACK_MCP_PUBLIC_URL" in error
-    assert "OAUTH_ISSUER" not in error
+    assert "needs BOOKSTACK_MCP_PUBLIC_URL" in load_error()
     monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
+    error = load_error()
+    assert "BOOKSTACK_MCP_DB_PATH" in error and "BOOKSTACK_MCP_OAUTH_ISSUER" in error
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team")
     assert Settings.load().transport == "http"
+    monkeypatch.delenv("BOOKSTACK_MCP_OAUTH_ISSUER")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", "/data/store.sqlite3")
+    assert Settings.load().oauth_issuer is None
+
+
+@pytest.mark.usefixtures("base_env")
+@pytest.mark.parametrize(
+    "var", ["BOOKSTACK_MCP_OAUTH_AUDIENCE", "BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES"]
+)
+def test_keycloak_settings_without_an_issuer_are_refused(
+    monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    """They would do nothing, and whoever set them expects a check that is not made."""
+    monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", "/data/store.sqlite3")
+    monkeypatch.setenv(var, "x")
+    error = load_error()
+    assert var in error and "BOOKSTACK_MCP_OAUTH_ISSUER" in error
+
+
+@pytest.mark.usefixtures("http_env")
+def test_plain_http_on_a_localhost_subdomain_is_for_the_public_url_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browsers and OAuth clients take `*.localhost` for loopback; a name server may not, and
+    the issuer's keys must not come from whoever answers for it."""
+    monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "http://bookstack-mcp.localhost:8000")
+    assert Settings.load().public_url == "http://bookstack-mcp.localhost:8000"
+    monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "http://keycloak.localhost/realms/team")
+    assert "BOOKSTACK_MCP_OAUTH_ISSUER" in load_error()
 
 
 @pytest.mark.usefixtures("http_env")

@@ -1,4 +1,4 @@
-"""VibePod networking is opt-in and preserves the local stack's OAuth checks."""
+"""VibePod networking is opt-in and changes nothing else in the local stack."""
 
 import json
 import os
@@ -12,16 +12,16 @@ import yaml
 ROOT = Path(__file__).parents[2]
 
 
-def test_vibepod_overlay_attaches_the_shared_namespace_only() -> None:
+def test_vibepod_overlay_gives_the_server_its_public_name_on_the_network() -> None:
     override = yaml.safe_load((ROOT / "compose.vibepod.yaml").read_text())
+    assert set(override["services"]) == {"bookstack-mcp"}
     server = override["services"]["bookstack-mcp"]
-    keycloak = override["services"]["keycloak"]
-    assert set(server) == {"environment"}
+    assert set(server) == {"environment", "networks"}
     assert set(server["environment"]) == {"BOOKSTACK_MCP_ALLOWED_HOSTS"}
-    assert set(keycloak["networks"]) == {"default", "vibepod"}
-    assert keycloak["networks"]["vibepod"]["aliases"] == [
+    assert set(server["networks"]) == {"default", "vibepod"}
+    assert server["networks"]["vibepod"]["aliases"] == [
         "bookstack-mcp",
-        "bookstack-keycloak",
+        "bookstack-mcp.localhost",
     ]
     assert override["networks"]["vibepod"] == {
         "external": True,
@@ -31,7 +31,7 @@ def test_vibepod_overlay_attaches_the_shared_namespace_only() -> None:
 
 @pytest.mark.parametrize("network", [None, "my-vibepod-network"])
 @pytest.mark.parametrize("allowed_hosts", [None, "proxy.example.test"])
-def test_vibepod_merged_compose_preserves_oauth_and_loopback_ports(
+def test_vibepod_merged_compose_keeps_loopback_ports_and_hardening(
     tmp_path: Path, network: str | None, allowed_hosts: str | None
 ) -> None:
     if docker := shutil.which("docker"):
@@ -74,20 +74,16 @@ def test_vibepod_merged_compose_preserves_oauth_and_loopback_ports(
     )
     config = json.loads(result.stdout)
     server = config["services"]["bookstack-mcp"]
-    keycloak = config["services"]["keycloak"]
-    assert server["network_mode"] == "service:keycloak"
-    assert "networks" not in server
-    assert "ports" not in server
     assert server["read_only"] is True
     assert server["environment"]["BOOKSTACK_MCP_TRANSPORT"] == "http"
-    assert server["environment"]["BOOKSTACK_MCP_OAUTH_ISSUER"] == (
-        "http://localhost:8080/realms/bookstack-mcp"
+    assert "BOOKSTACK_MCP_OAUTH_ISSUER" not in server["environment"]
+    assert server["environment"]["BOOKSTACK_MCP_PUBLIC_URL"] == (
+        "http://bookstack-mcp.localhost:8000"
     )
-    assert server["environment"]["BOOKSTACK_MCP_PUBLIC_URL"] == "http://localhost:8000"
     assert server["environment"]["BOOKSTACK_MCP_ALLOWED_HOSTS"] == (
         f"{allowed_hosts or 'localhost'},bookstack-mcp"
     )
-    assert set(keycloak["networks"]) == {"default", "vibepod"}
-    assert all(port["host_ip"] == "127.0.0.1" for port in keycloak["ports"])
+    assert set(server["networks"]) == {"default", "vibepod"}
+    assert all(port["host_ip"] == "127.0.0.1" for port in server["ports"])
     assert config["networks"]["vibepod"]["external"] is True
     assert config["networks"]["vibepod"]["name"] == (network or "vibepod-network")
