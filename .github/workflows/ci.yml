@@ -52,6 +52,15 @@ jobs:
             exit 1
           }
 
+      - name: Stylesheet is current
+        run: |
+          npm --prefix styles ci --ignore-scripts
+          npm --prefix styles run build
+          git diff --exit-code src/bookstack_mcp/ui/static/ui.css || {
+            echo "::error file=src/bookstack_mcp/ui/static/ui.css::ui.css is stale; run 'npm --prefix styles run build' and commit it"
+            exit 1
+          }
+
       - name: Tests (unit and protocol)
         run: uv run pytest tests/unit tests/protocol --cov=bookstack_mcp
 

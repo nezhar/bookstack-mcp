@@ -171,6 +171,43 @@ Anything else gets a 401 before a tool runs, so BookStack gets no request.
 
 **Dynamic client registration only with consent.** The server issues no tokens and registers no clients; Keycloak does. Its "Consent Required" and "Trusted Hosts" registration policies decide whether a self-registered client can get a token for a user, and with it the shared account (see [the realm](#the-keycloak-realm)). There is no automated test for this: it is Keycloak's configuration. The release checklist checks the maintainers' realm by hand; every deployment has to check its own.
 
+**Local development is not a shared deployment.** The root `compose.yaml` bundles Keycloak
+in development mode with a public test-only login. Its imported realm has a pre-registered
+public client requiring PKCE (`S256`), loopback-only redirects and an explicit MCP audience;
+password grants and implicit flow are off. The test user holds `offline_access`, which MCP
+clients such as Claude Code request, so its refresh tokens outlive the Keycloak session
+(until Keycloak's container is recreated, as its data is not kept). The containers share a network namespace so
+the browser and server can use the same loopback issuer without disabling TLS or issuer
+checks. Ports 8000 and 8080 are published on host loopback only; other containers on the
+Compose network can still reach the listeners. Any local process or anyone knowing the
+test login who can reach those ports may obtain access to the configured BookStack account.
+Use restricted test credentials or read-only mode, never expose the ports, and use
+`deploy/compose.yml` with a properly administered realm for shared deployments.
+
+- Code: `compose.yaml`, `deploy/local/bookstack-mcp-realm.json`.
+- Configuration tests: `tests/unit/test_local_compose.py::test_local_compose_shares_loopback_without_publishing_to_the_lan`, `tests/unit/test_local_compose.py::test_local_compose_keeps_the_server_hardened`, `tests/unit/test_local_compose.py::test_local_realm_has_a_pkce_client_and_only_loopback_redirects`. These inspect configuration, not a running Keycloak.
+
+**The optional VibePod network expands who can reach development services.**
+`compose.vibepod.yaml` attaches the shared MCP/Keycloak namespace to the existing external
+network named by `VIBEPOD_NETWORK` (default `vibepod-network`), with `bookstack-mcp` and
+`bookstack-keycloak` aliases. Containers on that network can reach both services without
+the host's loopback port bindings. The MCP alias is added to the Host allowlist, but token,
+issuer, audience and TLS requirements are unchanged. The override does not solve OAuth
+loopback routing by itself. Since the realm's test login is public, use this
+only on a trusted local network with restricted BookStack credentials.
+
+`deploy/local/vibepod_forward.py` runs inside the agent container, so the advertised
+`localhost` URLs reach MCP and Keycloak from there. It listens on that container's loopback
+only and never reads or logs the bytes it relays. Anything in the agent container can use it,
+which is the point; it gives nothing outside that container new reach. The repository's
+`.claude/settings.json` starts it at Claude Code session start through
+`deploy/local/vibepod-forward-hook.sh`, which does nothing unless it runs in a container
+(`/.dockerenv`) where `bookstack-mcp` resolves and `localhost:8000` is free, so on a
+developer machine it never binds a port or sends a request elsewhere.
+
+- Code: `compose.vibepod.yaml`, `deploy/local/vibepod_forward.py`, `deploy/local/vibepod-forward-hook.sh`, `.claude/settings.json`.
+- Configuration tests: `tests/unit/test_vibepod_compose.py::test_vibepod_overlay_attaches_the_shared_namespace_only`, `tests/unit/test_vibepod_compose.py::test_vibepod_merged_compose_preserves_oauth_and_loopback_ports`, `tests/unit/test_vibepod_forward.py`. These validate merged Compose configuration, the forwarder and its hook without a running Docker engine.
+
 ### Accounts, grants and the web UI
 
 With the HTTP transport and `BOOKSTACK_MCP_DB_PATH`, the server serves a web UI under `/admin` for accounts and grants; without both it serves none. Its pages are FastMCP custom routes on the same app as `/mcp`, behind the same Host and Origin checks.

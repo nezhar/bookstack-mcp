@@ -9,8 +9,10 @@ bearer tokens only, never the cookie.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import resources
 from typing import Any
 
 import jinja2
@@ -22,7 +24,7 @@ from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.scope import Scope
 
-__all__ = ["UI_PREFIX", "Ui", "add_ui_routes", "make_templates"]
+__all__ = ["UI_PREFIX", "Ui", "add_ui_routes", "make_templates", "stylesheet_bytes"]
 
 UI_PREFIX = "/admin"
 _ANY_METHOD = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
@@ -42,6 +44,11 @@ class Ui:
     """The grant pages' BookStack reads per user."""
 
 
+def stylesheet_bytes() -> bytes:
+    """The compiled stylesheet (source in `styles/`, see AGENTS.md)."""
+    return (resources.files("bookstack_mcp.ui") / "static" / "ui.css").read_bytes()
+
+
 def make_templates() -> jinja2.Environment:
     """The templates: everything escaped (names from BookStack and users are untrusted), and
     an undefined name is an error rather than empty text."""
@@ -50,6 +57,8 @@ def make_templates() -> jinja2.Environment:
         autoescape=True,
         undefined=jinja2.StrictUndefined,
     )
+    # In the stylesheet's URL, so a browser never pairs new pages with a cached old one.
+    env.globals["css_version"] = hashlib.sha256(stylesheet_bytes()).hexdigest()[:12]
     env.filters["utc"] = _utc
     env.filters["iso"] = _iso
     return env

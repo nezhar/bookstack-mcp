@@ -30,3 +30,6 @@ coverage.xml
 .idea/
 .vscode/
 .DS_Store
+
+# The stylesheet build (styles/)
+node_modules/

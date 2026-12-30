@@ -1,0 +1,69 @@
+# Local testing against an existing BookStack, with Keycloak included.
+# Export BookStack's URL and API credentials or set them in an optional .env file.
+# The imported realm contains a public test-only login: never expose this stack.
+services:
+  bookstack-mcp:
+    build: .
+    # The browser and server use the same localhost issuer, including its JWKS URL.
+    network_mode: service:keycloak
+    depends_on:
+      keycloak:
+        condition: service_healthy
+        restart: true
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    volumes:
+      # The accounts store of the web UI at /admin.
+      - store:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BOOKSTACK_URL: ${BOOKSTACK_URL:?Set BOOKSTACK_URL}
+      BOOKSTACK_TOKEN_ID: ${BOOKSTACK_TOKEN_ID:?Set BOOKSTACK_TOKEN_ID}
+      BOOKSTACK_TOKEN_SECRET: ${BOOKSTACK_TOKEN_SECRET:?Set BOOKSTACK_TOKEN_SECRET}
+      BOOKSTACK_MCP_OAUTH_ISSUER: ${BOOKSTACK_MCP_OAUTH_ISSUER:-http://localhost:8080/realms/bookstack-mcp}
+      BOOKSTACK_MCP_TRANSPORT: http
+      BOOKSTACK_MCP_HOST: 0.0.0.0
+      BOOKSTACK_MCP_PORT: "8000"
+      BOOKSTACK_MCP_PUBLIC_URL: ${BOOKSTACK_MCP_PUBLIC_URL:-http://localhost:8000}
+      # Turns on the web UI at /admin. Create its first admin with:
+      # docker compose run --rm bookstack-mcp admin create --username alice
+      BOOKSTACK_MCP_DB_PATH: /data/bookstack-mcp.sqlite3
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_HOSTNAME: http://localhost:8080
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./deploy/local/bookstack-mcp-realm.json:/opt/keycloak/data/import/bookstack-mcp-realm.json:ro
+    # Both services share this namespace; only loopback ports are published.
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      # The Keycloak image has bash, but no curl; only shell builtins are needed.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000;
+          printf 'GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3;
+          read -r status <&3;
+          [[ "$$status" == *" 200 "* ]]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 30
+
+volumes:
+  store:

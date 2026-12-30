@@ -3,6 +3,7 @@ inline style or event handler (the CSP allows neither)."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from importlib import resources
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import jinja2
 import pytest
 
-from bookstack_mcp.ui.app import make_templates
+from bookstack_mcp.ui.app import make_templates, stylesheet_bytes
 
 UI = Path(__file__).parents[2] / "src" / "bookstack_mcp" / "ui"
 
@@ -33,6 +34,20 @@ def test_ui_code_never_marks_text_safe() -> None:
     for path in UI.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"Markup|markupsafe|autoescape\s*=\s*False", text), path.name
+
+
+def test_the_stylesheet_loads_nothing_else() -> None:
+    """The CSP would block it (`style-src 'self'`, no `data:`)."""
+    css = stylesheet_bytes().decode()
+    assert not re.search(r"@import|url\(|data:", css)
+
+
+def test_pages_name_the_stylesheets_version() -> None:
+    """A new stylesheet gets a new URL: browsers keep the old one for an hour."""
+    version = hashlib.sha256(stylesheet_bytes()).hexdigest()[:12]
+    page = make_templates().get_template("error.html").render(user=None, title="x", message="y")
+    assert f'href="/admin/static/ui.css?v={version}"' in page
+    assert page.startswith("<!DOCTYPE html>")
 
 
 def test_autoescape_is_on() -> None:

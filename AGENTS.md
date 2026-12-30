@@ -31,6 +31,8 @@ Outside the package: `scripts/gen_tool_docs.py` generates `docs/tools.md`, the t
 from the server itself.
 `Dockerfile` builds the HTTP transport's image (non-root, read-only root filesystem);
 `deploy/` holds an example compose file that runs it behind Caddy.
+`styles/` holds the web UI's stylesheet source (`ui.css`, Tailwind CSS 4) and its build, the only
+use of Node here; the package ships only the compiled `src/bookstack_mcp/ui/static/ui.css`.
 
 Tests:
 
@@ -57,6 +59,8 @@ uv run bookstack-mcp                            # run the server over stdio
 BOOKSTACK_MCP_TRANSPORT=http uv run bookstack-mcp  # over HTTP; needs the OAuth settings (README)
 uv run bookstack-mcp check                      # test the configuration against BookStack
 uv run python scripts/gen_tool_docs.py          # regenerate docs/tools.md
+npm --prefix styles ci --ignore-scripts         # install Tailwind, once (needs Node)
+npm --prefix styles run build                   # rebuild the web UI's stylesheet
 docker build -t bookstack-mcp .                 # the HTTP transport's image (Dockerfile)
 ```
 
@@ -74,6 +78,7 @@ CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog se
 - Store access only through `Store` methods, with times from its clock (`Store.now`), never `time.time()` in a caller; the actor's rights are checked again inside the change's transaction.
 - UI templates never use `|safe` or `Markup`, and every page goes through `ui.security.guarded` (or `run` for the public ones).
 - Audit actions come from `AUDIT_ACTIONS`; a row's detail holds entries or roles only, never a name typed by a user, a password or a token.
+- After changing a class in `ui/templates/` or `styles/ui.css`, run `npm --prefix styles run build` and commit `src/bookstack_mcp/ui/static/ui.css`; CI fails when it is stale. Never edit that file by hand. Shared macros (icons, notes, badges) are in `templates/_ui.html`. The UI's CSP allows no script, inline style or `data:` URL: use `popover` and `<details>` for interaction and inline SVG for icons.
 - Every new setting goes into the README's configuration table and `.env.example`, with its default and meaning.
 
 ### Writing a tool

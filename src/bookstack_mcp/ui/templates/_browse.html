@@ -1,45 +1,64 @@
-<h3 id="browse">Browse BookStack</h3>
-<p>Only what you may grant is listed; anything else is left out.</p>
+{% from "_ui.html" import icon, note, rights_badges %}
+<section class="card scroll-mt-4" id="browse">
+<div class="card-head">
+<h2>Browse BookStack</h2>
+<p class="hint">Only what you may grant is listed; anything else is left out.</p>
+</div>
 {% if browse_message %}
-<p class="error" role="alert">{{ browse_message }}</p>
-<p><a href="{{ editor_path }}?browse=1#browse">Back to the library</a></p>
+<div class="card-body space-y-3">
+{% call note("error") %}{{ browse_message }}{% endcall %}
+<p><a class="btn" href="{{ editor_path }}?browse=1#browse">{{ icon("back") }}Back to the library</a></p>
+</div>
 {% elif level %}
-<h4>{{ level.title }}</h4>
+<div class="flex flex-wrap items-center gap-x-2 gap-y-1 px-5 py-3">
 {% if level.up is not none %}
-<p><a href="{{ editor_path }}?{{ level.up }}#browse">Up one level</a></p>
+<a class="link" href="{{ editor_path }}?browse=1#browse">Library</a>
+<span class="text-muted">{{ icon("next") }}</span>
 {% endif %}
-{% for note in level.notes %}
-<p class="notice">{{ note }}</p>
+<h3>{{ level.title }}</h3>
+{% if level.up is not none %}
+<a class="btn btn-small ml-auto" href="{{ editor_path }}?{{ level.up }}#browse">{{ icon("up") }}Up one level</a>
+{% endif %}
+</div>
+{% if level.notes %}
+<div class="space-y-2 px-5 pb-4">
+{% for text in level.notes %}
+{% call note() %}{{ text }}{% endcall %}
 {% endfor %}
+</div>
+{% endif %}
 {% if level.rows %}
-<table>
+<div class="relative overflow-x-auto border-t border-line">
+<table class="table">
 <thead>
-<tr><th scope="col">Item</th><th scope="col">Name</th><th scope="col">You may grant</th><th scope="col">Add</th></tr>
+<tr><th scope="col">Item</th><th scope="col">Name</th><th scope="col">You may grant</th><th scope="col"><span class="sr-only">Add</span></th></tr>
 </thead>
 <tbody>
 {% for row in level.rows %}
 <tr>
-<td>{{ row.kind | capitalize }} {{ row.id }}</td>
-<td>{% if row.opens %}<a href="{{ editor_path }}?{{ row.query }}#browse">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td>
-<td>{{ row.rights }}</td>
-<td>{% if (row.kind ~ ":" ~ row.id) in added %}Added{% else %}<form method="post" action="{{ editor_path }}/add">
+<td class="whitespace-nowrap"><span class="badge">{{ row.kind | capitalize }} {{ row.id }}</span></td>
+<td class="min-w-40 wrap-anywhere">{% if row.opens %}<a class="link" href="{{ editor_path }}?{{ row.query }}#browse">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td>
+<td>{{ rights_badges(row.rights) }}</td>
+<td class="text-right">{% if (row.kind ~ ":" ~ row.id) in added %}<span class="badge badge-ok">Added</span>{% else %}<form method="post" action="{{ editor_path }}/add">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="version" value="{{ editor_version }}">
 <input type="hidden" name="kind" value="{{ row.kind }}">
 <input type="hidden" name="id" value="{{ row.id }}">
 <input type="hidden" name="at" value="{{ level.query }}">
-<button type="submit" aria-label="Add {{ row.kind }} {{ row.id }}">Add</button>
+<button type="submit" class="btn btn-small" aria-label="Add {{ row.kind }} {{ row.id }}">Add</button>
 </form>{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody>
 </table>
+</div>
 {% else %}
-<p>Nothing here you may grant.</p>
+<p class="hint border-t border-line px-5 py-8 text-center">Nothing here you may grant.</p>
 {% endif %}
 {% if level.more is not none %}
-<p><a href="{{ editor_path }}?browse=1&amp;offset={{ level.more }}#browse">Next page</a></p>
+<p class="border-t border-line px-5 py-3 text-right"><a class="btn" href="{{ editor_path }}?browse=1&amp;offset={{ level.more }}#browse">Next page{{ icon("next") }}</a></p>
 {% endif %}
 {% else %}
-<p><a href="{{ editor_path }}?browse=1#browse">Browse the library</a></p>
+<p class="card-body"><a class="btn" href="{{ editor_path }}?browse=1#browse">{{ icon("book") }}Browse the library</a></p>
 {% endif %}
+</section>

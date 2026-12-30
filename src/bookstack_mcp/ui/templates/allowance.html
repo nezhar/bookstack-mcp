@@ -1,16 +1,17 @@
 {% extends "base.html" %}
+{% from "_ui.html" import back, note %}
+{% set section = "users" %}
 {% block content %}
-<p><a href="/admin/users">Back to the users</a></p>
+{{ back("/admin/users", "Back to the users") }}
 {% for message in messages %}
-<p class="error" role="alert">{{ message }}</p>
+{% call note("error") %}{{ message }}{% endcall %}
 {% endfor %}
 {% if target.role == "admin" %}
-<p class="notice">Admins have no allowance: they may grant whatever the server allows. Make {{ target.username }} a user first to give them one.</p>
+{% call note() %}Admins have no allowance: they may grant whatever the server allows. Make {{ target.username }} a user first to give them one.{% endcall %}
 {% else %}
-<p>The allowance is the most {{ target.username }}'s grants can give: a grant's token gets only what both its grant and this allowance allow. Changes apply to their tokens from the next request.</p>
-<h2>Items</h2>
+<p class="hint max-w-2xl">The allowance is the most {{ target.username }}'s grants can give: a grant's token gets only what both its grant and this allowance allow. Changes apply to their tokens from the next request.</p>
+{% set holder = "An allowance" %}
 {% include "_entries.html" %}
-<p>An allowance holds at most {{ max_entries }} items.</p>
 {% include "_browse.html" %}
 {% endif %}
 {% endblock %}

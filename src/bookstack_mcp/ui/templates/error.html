@@ -1,5 +1,6 @@
 {% extends "base.html" %}
+{% from "_ui.html" import back, note %}
 {% block content %}
-<p class="error" role="alert">{{ message }}</p>
-<p><a href="/admin/grants">Back to the start page</a></p>
+{% call note("error") %}{{ message }}{% endcall %}
+{{ back("/admin/grants", "Back to the start page") }}
 {% endblock %}

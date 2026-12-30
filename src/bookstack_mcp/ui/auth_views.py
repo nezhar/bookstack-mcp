@@ -8,7 +8,6 @@ no session yet to hold a CSRF token. Never log a user name, password or any toke
 from __future__ import annotations
 
 import secrets
-from importlib import resources
 from typing import TYPE_CHECKING
 
 from starlette.exceptions import HTTPException
@@ -25,6 +24,7 @@ from bookstack_mcp.accounts.passwords import (
 )
 from bookstack_mcp.accounts.store import User
 from bookstack_mcp.ui import sessions
+from bookstack_mcp.ui.app import stylesheet_bytes
 from bookstack_mcp.ui.security import (
     LOGIN_PATH,
     LOGOUT_PATH,
@@ -173,7 +173,7 @@ async def _change_password(ui: Ui, request: Request, signed: Signed) -> Response
 
 
 def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
-    css = (resources.files("bookstack_mcp.ui") / "static" / "ui.css").read_bytes()
+    css = stylesheet_bytes()
 
     async def login_page(request: Request) -> Response:
         return await run(ui, request, "login_page", lambda: _login_form(ui))

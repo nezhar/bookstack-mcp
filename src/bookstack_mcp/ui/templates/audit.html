@@ -1,28 +1,34 @@
 {% extends "base.html" %}
+{% from "_ui.html" import icon %}
+{% set section = "audit" %}
 {% block content %}
-<p>Newest first, {{ page_size }} per page. Rows are kept for a year. Details hold entries, a role or a count only.</p>
+<p class="hint max-w-2xl">Newest first, {{ page_size }} per page. Rows are kept for a year. Details hold entries, a role or a count only.</p>
 {% if rows %}
-<table>
+<div class="card overflow-x-auto">
+<table class="table">
 <thead>
 <tr><th scope="col">Time (UTC)</th><th scope="col">Actor</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">Detail</th></tr>
 </thead>
 <tbody>
 {% for row in rows %}
 <tr>
-<td>{{ row.at | iso }}</td>
-<td>{% if row.actor_name is not none %}{{ row.actor_name }}{% elif row.actor_id is not none %}user {{ row.actor_id }}{% else %}-{% endif %}</td>
-<td>{{ row.action }}</td>
+<td class="hint whitespace-nowrap tabular-nums">{{ row.at | iso }}</td>
+<td class="font-medium">{% if row.actor_name is not none %}{{ row.actor_name }}{% elif row.actor_id is not none %}user {{ row.actor_id }}{% else %}-{% endif %}</td>
+<td><span class="badge font-mono">{{ row.action }}</span></td>
 <td>{{ row.target }}</td>
-<td>{{ row.detail }}</td>
+<td class="hint min-w-40 wrap-anywhere">{{ row.detail }}</td>
 </tr>
 {% endfor %}
 </tbody>
 </table>
+</div>
 {% else %}
-<p>No entries here.</p>
+<div class="card border-dashed px-5 py-10 text-center shadow-none"><p class="font-medium">No entries here.</p></div>
 {% endif %}
-<p>
-{% if previous is not none %}<a href="/admin/audit?offset={{ previous }}">Newer</a>{% endif %}
-{% if next is not none %}<a href="/admin/audit?offset={{ next }}">Older</a>{% endif %}
-</p>
+{% if previous is not none or next is not none %}
+<nav aria-label="Pages" class="flex gap-2">
+{% if previous is not none %}<a class="btn" href="/admin/audit?offset={{ previous }}">{{ icon("back") }}Newer</a>{% endif %}
+{% if next is not none %}<a class="btn ml-auto" href="/admin/audit?offset={{ next }}">Older{{ icon("next") }}</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

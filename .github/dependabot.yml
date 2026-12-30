@@ -1,5 +1,6 @@
 # Keeps the pinned digests and versions current: the base images in the Dockerfile, Caddy in the
-# compose example, and the actions in the workflows.
+# compose example, Keycloak in the local stack, Tailwind for the web UI's stylesheet, and the
+# actions in the workflows.
 version: 2
 updates:
   - package-ecosystem: docker
@@ -14,7 +15,15 @@ updates:
     directory: /deploy
     schedule:
       interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /styles
     schedule:
       interval: weekly
