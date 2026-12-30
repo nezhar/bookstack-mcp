@@ -33,12 +33,15 @@ def cookie_hash(request: Request) -> bytes | None:
     return _hash(value) if _ID.fullmatch(value) else None
 
 
-async def start(ui: Ui, user: User) -> tuple[str, str]:
-    """A new session for `user`: returns the cookie value and the session's CSRF token."""
+async def start(ui: Ui, user: User, *, password_hash: str) -> tuple[str, str] | None:
+    """A new session for `user`: returns the cookie value and the session's CSRF token, or
+    `None` when `password_hash`, which the sign-in was checked against, is no longer theirs."""
     cookie, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     expires_at = ui.store.now() + ui.settings.ui_session_minutes * 60
-    await ui.store.create_session(_hash(cookie), user.id, csrf, expires_at)
-    return cookie, csrf
+    started = await ui.store.create_session(
+        _hash(cookie), user.id, csrf, expires_at, password_hash=password_hash
+    )
+    return (cookie, csrf) if started else None
 
 
 async def load(ui: Ui, request: Request) -> tuple[Session, User, bytes] | None:

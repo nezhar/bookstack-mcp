@@ -11,6 +11,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from bookstack_mcp.accounts.passwords import hash_password, verify_password
 from bookstack_mcp.http_transport import MCP_PATH
 from bookstack_mcp.ui import auth_views
 
@@ -458,6 +459,75 @@ async def test_concurrent_password_guesses_cannot_pass_the_throttle(
     responses = await asyncio.gather(*(attempt() for _ in range(12)))
     assert all(r.status_code == 200 for r in responses)
     assert counting.calls == 5
+
+
+async def _reset(ui: UiClient) -> None:
+    """What an admin's reset of bob's password does, here while a request of bob's runs."""
+    bob = await ui.store.user_by_name("bob")
+    assert bob is not None
+    new = await hash_password("reset by an admin")
+    await ui.store.reset_password(bob.id, new, by=None, must_change_password=True)
+
+
+async def _reset_stands(ui: UiClient) -> None:
+    bob = await ui.store.user_by_name("bob")
+    assert bob is not None and bob.must_change_password
+    assert await verify_password(bob.password_hash, "reset by an admin")
+    assert (await ui.http.get("/admin/grants")).headers["location"] == "/admin/login"
+
+
+async def test_a_password_change_does_not_undo_a_reset_made_meanwhile(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await make_user(ui.store, "bob", PASSWORD)
+    await ui.login("bob", PASSWORD)
+
+    async def slow(password: str) -> str:
+        await _reset(ui)
+        return await hash_password(password)
+
+    monkeypatch.setattr(auth_views, "hash_password", slow)
+    new = "my own password!"
+    response = await ui.post(
+        "/admin/password",
+        {"current": PASSWORD, "new": new, "again": new},
+        from_page="/admin/password",
+    )
+    assert response.headers["location"] == "/admin/login"
+    await _reset_stands(ui)
+    assert "password_changed" not in [
+        row.action for row in await ui.store.audit_rows(offset=0, count=100)
+    ]
+
+
+@pytest.mark.parametrize("rehash", [False, True])
+async def test_a_sign_in_with_a_password_reset_meanwhile_fails(
+    ui: UiClient, monkeypatch: pytest.MonkeyPatch, rehash: bool
+) -> None:
+    await make_user(ui.store, "bob", PASSWORD)
+
+    async def slow(hashed: str | None, password: str) -> bool:
+        ok = await verify_password(hashed, password)
+        await _reset(ui)
+        return ok
+
+    monkeypatch.setattr(auth_views, "verify_password", slow)
+    monkeypatch.setattr(auth_views, "needs_rehash", lambda _hashed: rehash)
+    response = await ui.login("bob", PASSWORD)
+    assert response.status_code == 200 and "Sign-in failed." in response.text
+    assert "bsmcp_session" not in response.cookies
+    await _reset_stands(ui)
+    actions = [row.action for row in await ui.store.audit_rows(offset=0, count=100)]
+    assert "login_failed" in actions and "login" not in actions
+
+
+async def test_a_sign_in_renews_an_old_hash(ui: UiClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = await make_user(ui.store, "bob", PASSWORD, must_change=True)
+    monkeypatch.setattr(auth_views, "needs_rehash", lambda _hashed: True)
+    assert (await ui.login("bob", PASSWORD)).headers["location"] == "/admin/password"
+    after = await ui.store.user(before.id)
+    assert after is not None and after.password_hash != before.password_hash
+    assert after.must_change_password and await verify_password(after.password_hash, PASSWORD)
 
 
 async def test_a_successful_sign_in_gives_back_its_attempt(ui: UiClient) -> None:

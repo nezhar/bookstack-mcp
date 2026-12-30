@@ -97,10 +97,6 @@ async def test_users(store: Store) -> None:
     assert "hash-a" not in repr(alice)
     with pytest.raises(StoreError, match="taken"):
         await store.create_user("alice", "x", role="user", must_change_password=False)
-    await store.set_password(bob.id, "hash-b2", must_change_password=False)
-    changed = await store.user(bob.id)
-    assert changed is not None and changed.password_hash == "hash-b2"  # noqa: S105
-    assert not changed.must_change_password
     await store.set_role(bob.id, "admin")
     assert await store.enabled_admins() == 2
 
@@ -179,14 +175,51 @@ async def test_open_grant_count_and_lists(store: Store) -> None:
     assert len(await store.all_grants()) == 3
 
 
+async def test_a_password_change_holds_only_for_the_hash_and_session_it_was_checked_with(
+    store: Store, clock: Clock
+) -> None:
+    bob = await store.create_user("bob", "h1", role="user", must_change_password=True)
+    mine, other = b"\x09" * 32, b"\x0a" * 32
+    for id_hash in (mine, other):
+        await store.create_session(id_hash, bob.id, "csrf", clock.now + 10)
+    assert not await store.change_password(bob.id, "h2", was="stale", session=mine)
+    assert not await store.change_password(bob.id, "h2", was="h1", session=b"\x0b" * 32)
+    assert await store.user(bob.id) == bob
+    assert await store.session(other) is not None
+
+    assert await store.change_password(bob.id, "h2", was="h1", session=mine)
+    changed = await store.user(bob.id)
+    assert changed is not None and changed.password_hash == "h2"  # noqa: S105
+    assert not changed.must_change_password
+    assert await store.session(mine) is not None and await store.session(other) is None
+    actions = [row.action for row in await store.audit_rows(offset=0, count=10)]
+    assert actions.count("password_changed") == 1
+
+    clock.now += 10  # the session is over
+    assert not await store.change_password(bob.id, "h3", was="h2", session=mine)
+
+
+async def test_a_sign_in_holds_only_for_the_hash_it_was_checked_with(store: Store) -> None:
+    bob = await store.create_user("bob", "h1", role="user", must_change_password=True)
+    assert not await store.renew_hash(bob.id, "h2", was="stale")
+    assert await store.renew_hash(bob.id, "h2", was="h1")
+    renewed = await store.user(bob.id)
+    assert renewed is not None and renewed.password_hash == "h2"  # noqa: S105
+    assert renewed.must_change_password
+    expires = store.now() + 60
+    old, new = b"\x01" * 32, b"\x02" * 32
+    assert not await store.create_session(old, bob.id, "csrf", expires, password_hash="h1")  # noqa: S106
+    assert await store.session(old) is None
+    assert await store.create_session(new, bob.id, "csrf", expires, password_hash="h2")  # noqa: S106
+    assert await store.session(new) is not None
+
+
 async def test_sessions_expire(store: Store, clock: Clock) -> None:
     bob = await store.create_user("bob", "h", role="user", must_change_password=False)
     await store.create_session(b"\x09" * 32, bob.id, "csrf-1", clock.now + 10)
     await store.create_session(b"\x0a" * 32, bob.id, "csrf-2", clock.now + 10)
     found = await store.session(b"\x09" * 32)
     assert found is not None and found[0].csrf == "csrf-1" and found[1].id == bob.id
-    await store.end_sessions(bob.id, keep=b"\x09" * 32)
-    assert await store.session(b"\x0a" * 32) is None
     clock.now += 10
     assert await store.session(b"\x09" * 32) is None
 

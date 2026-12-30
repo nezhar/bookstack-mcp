@@ -417,7 +417,7 @@ async def test_a_forced_password_change_leads_on_to_the_consent_page(
     grant_id = await with_grant(ui)
     user = await ui.store.user_by_name("bob")
     assert user is not None
-    await ui.store.set_password(user.id, user.password_hash, must_change_password=True)
+    await ui.store.reset_password(user.id, user.password_hash, by=None, must_change_password=True)
     client_id = (await register(ui)).json()["client_id"]
     if signed_in:
         await sign_in(ui)

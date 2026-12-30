@@ -130,20 +130,26 @@ async def _sign_in(ui: Ui, request: Request) -> Response:
     user = await ui.store.user_by_name(canonical) if canonical else None
     usable = user is not None and not user.disabled
     ok = await verify_password(user.password_hash if user and usable else None, password)
-    if not ok or user is None:
+
+    async def failed() -> Response:
         outcome(request, "failed", user.id if user else None)
         await ui.store.audit(None, "login_failed", f"user:{user.id}" if user else "")
         return await _login_form(ui, message=SIGN_IN_FAILED, back=back)
+
+    if not ok or user is None:
+        return await failed()
+    checked = user.password_hash
+    if needs_rehash(checked):
+        renewed = await hash_password(password)
+        if await ui.store.renew_hash(user.id, renewed, was=checked):
+            checked = renewed
+    started = await sessions.start(ui, user, password_hash=checked)
+    if started is None:  # the password was reset, or the user disabled, meanwhile
+        return await failed()
+    cookie, _csrf = started
     ui.throttle.release(key, address)
     outcome(request, "ok", user.id)
-    if needs_rehash(user.password_hash):
-        await ui.store.set_password(
-            user.id,
-            await hash_password(password),
-            must_change_password=user.must_change_password,
-        )
     await sessions.end(ui, request)  # a new session id at every sign-in
-    cookie, _csrf = await sessions.start(ui, user)
     await ui.store.audit(user.id, "login", f"user:{user.id}")
     forced = user.must_change_password
     response = redirect(with_next(PASSWORD_PATH, back) if forced else _onward(ui, back))
@@ -195,9 +201,12 @@ async def _change_password(ui: Ui, request: Request, signed: Signed) -> Response
         return await _password_form(
             ui, signed, back=back, message="The new password must differ from the current one."
         )
-    await ui.store.set_password(user.id, await hash_password(new), must_change_password=False)
-    await ui.store.end_sessions(user.id, keep=signed.id_hash)
-    await ui.store.audit(user.id, "password_changed", f"user:{user.id}")
+    changed = await ui.store.change_password(
+        user.id, await hash_password(new), was=user.password_hash, session=signed.id_hash
+    )
+    if not changed:  # an admin reset it, or it was changed elsewhere, meanwhile
+        outcome(request, "refused")
+        return redirect(with_next(LOGIN_PATH, back))
     return redirect(_onward(ui, back))
 
 
