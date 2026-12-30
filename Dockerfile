@@ -50,7 +50,12 @@ RUN stdlib="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
     && python -m compileall -q -j 0 "$stdlib" \
     && groupadd --gid 10001 bookstack-mcp \
     && useradd --no-log-init --uid 10001 --gid 10001 \
-       --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin bookstack-mcp
+       --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin bookstack-mcp \
+    && mkdir -m 0700 /data && chown 10001:10001 /data
+
+# The accounts store's directory (BOOKSTACK_MCP_DB_PATH=/data/...): mount a volume here; a new
+# named volume takes this owner and mode. The setting is not set in the image: the web UI stays
+# opt-in.
 
 # Owned by root: the server cannot change its own code, even on a writable filesystem.
 COPY --from=build /app/.venv /app/.venv

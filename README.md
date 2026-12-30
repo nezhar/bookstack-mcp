@@ -138,6 +138,8 @@ Earlier versions read `.env` in the working directory on their own. So that sett
 | `BOOKSTACK_MCP_OAUTH_AUDIENCE` | the public URL | The audience (`aud`) every access token must carry. |
 | `BOOKSTACK_MCP_OAUTH_REQUIRED_SCOPES` | unset | Comma-separated scopes every access token needs, besides `openid`. |
 | `BOOKSTACK_MCP_ALLOWED_HOSTS` | unset | Comma-separated host names, besides the public URL's, that requests may name in their `Host` header, such as the name a health check or a proxy uses. A `*` may only stand for the whole first label before at least two more: `*.internal.example` allows every subdomain of `internal.example`. `localhost`, `127.0.0.1`, `::1` and the address a request came in on are always allowed. |
+| `BOOKSTACK_MCP_DB_PATH` | unset | Absolute path of the SQLite file for accounts, allowances, grants, sessions and the audit log, on a local filesystem. With `BOOKSTACK_MCP_TRANSPORT=http` it turns on the web UI at `/admin` and grant tokens; over stdio it is ignored with a warning. The admin commands need it. |
+| `BOOKSTACK_MCP_UI_SESSION_MINUTES` | `480` | How long a UI sign-in lasts, in minutes (5 to 1440). |
 
 Tools that need a newer BookStack than the connected one are hidden automatically; `bookstack-mcp check` shows what is left. At startup the server waits at most 5 seconds in all for BookStack's version and the shelves in `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE`, so that a BookStack that does not answer cannot hold up the MCP client; it then starts anyway and assumes BookStack 26.05, so what needs a newer release, such as a `changelog` or a search in one book or chapter, is off until BookStack answers. It keeps asking in the background for up to a minute, also while BookStack cannot be reached yet; once BookStack answers, the server works with the real version and tells the MCP client that its list of tools changed (the 2026-07-28 protocol delivers that notice over `subscriptions/listen`, which the server does not offer yet, so clients on that protocol see the change when they next list the tools). Should BookStack not answer within that minute either, the server keeps 26.05 until it is restarted. A shelf not read by then covers no books until a later check reads it.
 
@@ -231,7 +233,7 @@ In your MCP client, add the server by its URL, such as `https://mcp.example.com/
 
 ### Deploy with Docker
 
-The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp`, and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
+The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on port 8000 as uid 10001, runs on a read-only root filesystem with a tmpfs at `/tmp` and a volume at `/data` for the [accounts store](#accounts-grants-and-grant-tokens), and checks its own `/health`. [`deploy/compose.yml`](deploy/compose.yml) runs it behind [Caddy](https://caddyserver.com/), which serves the public URL over HTTPS with a certificate it gets by itself; the server publishes no port of its own. Keycloak is not part of it.
 
 1. **BookStack.** Create the service account, its role and an API token as in [Prepare BookStack](#1-prepare-bookstack). Everyone who signs in acts as this one account (see the [security model](#security-model)).
 2. **Secrets.** Write the token ID and secret to files in `deploy/secrets/` (it is git-ignored) that only the container's user, uid 10001, may read. In bash or zsh, from the repository's root:
@@ -262,6 +264,8 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 
    `docker compose -f deploy/compose.yml ps` shows the server `healthy` once BookStack answers, and `docker compose -f deploy/compose.yml logs bookstack-mcp` shows its log. MCP clients then use `https://mcp.example.com/mcp`. Behind nginx instead of Caddy, see the comment in `deploy/compose.yml`.
 
+6. **First admin.** The compose file sets `BOOKSTACK_MCP_DB_PATH=/data/bookstack-mcp.sqlite3` on the `store` volume, so the web UI at `https://mcp.example.com/admin` is on. Create its first admin, with a password from the prompt: `docker compose -f deploy/compose.yml run --rm bookstack-mcp admin create --username alice`. Remove the setting, or keep the `/admin` path from the public, to run without accounts and grant tokens. Back the volume up (see [Accounts, grants and grant tokens](#accounts-grants-and-grant-tokens)).
+
 ### Security model
 
 - OAuth decides who may use the server; BookStack sees one account. Every request acts as the BookStack user of `BOOKSTACK_TOKEN_ID`, whoever signed in, so give that user only what every user of the server may do, and use `BOOKSTACK_MCP_GRANT` or `BOOKSTACK_MCP_SCOPE` (with `d` or `delete` entries only where everyone who can sign in may delete), `BOOKSTACK_MCP_READ_ONLY` and, without a grant, `BOOKSTACK_MCP_ALLOW_DELETE`, which apply to every request as over stdio. BookStack's audit log shows that one user; the server's log line for each tool call and resource read names the token's `sub` (the Keycloak user) and `azp` (the client), never the token, so actions can be traced to a person.
@@ -269,6 +273,33 @@ The [`Dockerfile`](Dockerfile) builds an image that serves the HTTP transport on
 - Each token must be an access token (`typ` `Bearer`, not an ID or refresh token) signed by one of the realm's signing keys (RS256; keys published for encryption do not count), issued by `BOOKSTACK_MCP_OAUTH_ISSUER`, for the audience and with the required scopes, name its user (`sub`), and carry an expiry (`exp`) that has not passed and no `nbf` more than 30 seconds ahead; anything else gets a 401, and the log a warning naming the client and the reason. The realm's keys are fetched from Keycloak when a token first needs them and again for a key the server does not know, with the system's CA certificates (or those named by `SSL_CERT_FILE` or `SSL_CERT_DIR`; `BOOKSTACK_MCP_CA_BUNDLE` applies to BookStack only).
 - The `Host` header must name the public URL's host, a host in `BOOKSTACK_MCP_ALLOWED_HOSTS`, a loopback address or the address the request came in on (with `BOOKSTACK_MCP_HOST=0.0.0.0`, any of the machine's addresses) (421 otherwise), and an `Origin` header the public URL, the request's own origin, or with a loopback `Host` any loopback origin (403 otherwise), against DNS rebinding and other web pages calling the server from a browser.
 - `/health` and the OAuth metadata answer without a token and reveal nothing about BookStack beyond whether it answers.
+- In the web UI (`/admin`, with `BOOKSTACK_MCP_DB_PATH`), an admin has no allowance: their grants are bounded by the server's own limits only. Making a user an admin therefore lets that user's existing grants give their full entries at once; making an admin a user again bounds their grants by the allowance row they had before, if any, or gives them nothing. Check a user's grants under "All grants" before changing their role.
+
+## Accounts, grants and grant tokens
+
+Besides Keycloak, the HTTP server can issue its own bearer tokens, grant tokens, to people it has accounts for. Each token carries a grant of its own, a list of shelf, book, chapter and page entries as in [Limiting the server with a grant](#limiting-the-server-with-a-grant), that can only be narrower than what the server allows. The accounts, allowances, grants and the audit log live in one SQLite file, and people manage them in a small web UI at `{BOOKSTACK_MCP_PUBLIC_URL}/admin`. Everything stays off until `BOOKSTACK_MCP_DB_PATH` is set; over stdio it does nothing.
+
+1. **Turn it on.** Set `BOOKSTACK_MCP_DB_PATH` to the absolute path of the store file, on a local filesystem (not a network share) in a directory that exists. The server creates the file, readable by its user only (mode 0600), and refuses one that others may read. `bookstack-mcp check` reports the file without creating, migrating or writing it, and leaves no side files; it reads the main file only, so while the server runs it may show data from before the last checkpoint.
+2. **Create the first admin** on the host, with the same settings:
+
+   ```sh
+   bookstack-mcp admin create --username alice
+   ```
+
+   The password comes from a prompt (or the first line of stdin), never from an argument or the environment. `admin reset-password --username alice` sets a new one and `admin list` shows the users.
+3. **Sign in** at `https://mcp.example.com/admin`. Admins create users there: the new user's one-time password is shown once, and the user must choose their own at the first sign-in. A user name gets 5 failed sign-ins, and a client address 20, within 15 minutes before further attempts fail; the limits are kept in memory, so a restart clears them. A sign-in lasts `BOOKSTACK_MCP_UI_SESSION_MINUTES` (480 by default) from the moment of sign-in, with no extension while it is used, and ends earlier when a user is disabled or signs out.
+4. **Set allowances.** A user can grant only what their allowance, set by an admin under Users, allows (the same entries as a grant, narrower than the server's own `BOOKSTACK_MCP_GRANT`). A new user with no allowance can grant nothing. An admin has no allowance, so their grants are bounded only by the server's own limits: making a user an admin drops the allowance's effect, as the [security model](#security-model) says.
+5. **Issue a grant.** Under Grants a user makes a grant, adds items to it, sets their rights (`r`, `c`, `u`, `d`) and issues a token with a lifetime of 7, 30, 90 or 365 days. Items are chosen in a picker that browses BookStack one level at a time, without JavaScript, and shows only what the user may grant; a carve-out (empty rights) hides an item inside one the grant allows. The token, `bsmcp_gt_` followed by 43 characters, is shown once, in the answer to issuing it: copy it then, since the server keeps only its SHA-256. Rotating a token replaces it; revoking it ends it at the next request.
+6. **Use the token** in an MCP client as a bearer token:
+
+   ```sh
+   claude mcp add --transport http bookstack https://mcp.example.com/mcp \
+     --header "Authorization: Bearer bsmcp_gt_..."
+   ```
+
+What a request with a grant token may do is the intersection of three limits, worked out for every request: the grant's entries, the allowance of the user who issued it and the server's own `BOOKSTACK_MCP_GRANT`, `BOOKSTACK_MCP_SCOPE` and `BOOKSTACK_MCP_READ_ONLY`. A lowered allowance or an edited grant applies at the next request; a token whose grant is revoked or expired, or whose owner is disabled, gets a 401 at the next request. The tool list shows only the tools the request may use, and one that is hidden is refused like an unknown tool. Deletes need `d` in the grant and `BOOKSTACK_MCP_ALLOW_DELETE=true` or an entry with `d` in the server's own grant before any grant can delete. BookStack still sees only the service account: the grant token decides what this server allows, not who BookStack thinks it is.
+
+Back up the store like a secret: it holds password hashes and the hashes of tokens and sessions, and whoever can write it can create grants. A consistent copy while the server runs: `sqlite3 store.sqlite3 ".backup copy.sqlite3"`. The `/admin` pages use a session cookie of their own and never a bearer token, send no script and cannot be framed; see [docs/security.md](docs/security.md).
 
 ## Troubleshooting
 

@@ -27,6 +27,8 @@ from fastmcp.utilities.json_schema import compress_schema
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel
 
+from bookstack_mcp.accounts.grants import layers_for
+from bookstack_mcp.accounts.tokens import request_grant
 from bookstack_mcp.client import BookStackClient, Features, Links, SystemInfo
 from bookstack_mcp.client.errors import BookStackError, BookStackValidationError
 from bookstack_mcp.config import Settings, Toolset
@@ -45,6 +47,7 @@ __all__ = [
     "caller",
     "get_deps",
     "quote_error",
+    "request_deps",
     "to_tool_error",
     "tool",
     "tool_call",
@@ -201,12 +204,29 @@ class Deps:
         return dataclasses.replace(self)
 
 
+def request_deps(deps: Deps) -> Deps:
+    """`deps` for the current request: with a grant token, its scope narrowed to the grant,
+    the issuer's allowance and the env ceiling (`accounts.grants.layers_for`); otherwise
+    `deps` itself (stdio, Keycloak tokens: the env grant).
+
+    The grant and allowance come from the request's token, read from the store when the
+    request was authenticated, so a change applies at the next request. Nothing here catches
+    an error: a grant request whose scope cannot be built fails, it never falls back to the
+    env grant.
+    """
+    active = request_grant()
+    if active is None:
+        return deps
+    return dataclasses.replace(deps, scope=deps.scope.narrowed(layers_for(active)))
+
+
 def get_deps() -> Deps:
-    """A snapshot (`Deps.snapshot`) of the running server's `Deps`, from its lifespan context."""
+    """A snapshot (`Deps.snapshot`) of the running server's `Deps`, from its lifespan context,
+    with the request's scope (`request_deps`)."""
     deps = get_context().lifespan_context.get(DEPS_KEY)
     if not isinstance(deps, Deps):
         raise RuntimeError("the server was not built with build_server()")
-    return deps.snapshot()
+    return request_deps(deps.snapshot())
 
 
 def CurrentDeps() -> Deps:

@@ -149,6 +149,8 @@ jobs:
           docker run -d --name bsmcp-image --network host \
             --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges:true \
             -v "$secrets:/run/secrets:ro" \
+            -v bsmcp-image-data:/data \
+            -e BOOKSTACK_MCP_DB_PATH=/data/bookstack-mcp.sqlite3 \
             -e BOOKSTACK_URL=http://localhost:6875 \
             -e BOOKSTACK_TOKEN_ID_FILE=/run/secrets/bookstack_token_id \
             -e BOOKSTACK_TOKEN_SECRET_FILE=/run/secrets/bookstack_token_secret \

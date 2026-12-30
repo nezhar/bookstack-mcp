@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="notice" role="alert">Copy this password now: it is shown only this once. Hand it to {{ target.username }} over a safe channel; they must change it at their first sign-in.</p>
+{% if created %}
+<p class="notice">Do not reload this page: the password is not shown again, and reloading only reports the name as taken. If it is lost, reset the password.</p>
+{% else %}
+<p class="notice">Do not reload this page: reloading creates a new password and signs {{ target.username }} out again, and the one shown here stops working.</p>
+{% endif %}
+<p>User: {{ target.username }} ({{ target.role }})</p>
+<p>One-time password: <code id="initial-password">{{ password }}</code></p>
+{% if target.role == "user" and created %}
+<p>{{ target.username }} can grant nothing yet: <a href="/admin/users/{{ target.id }}/allowance">set their allowance</a>.</p>
+{% endif %}
+<p><a href="/admin/users">Back to the users</a></p>
+{% endblock %}

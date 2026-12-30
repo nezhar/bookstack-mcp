@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/admin/users">Back to the users</a></p>
+{% for message in messages %}
+<p class="error" role="alert">{{ message }}</p>
+{% endfor %}
+{% if target.role == "admin" %}
+<p class="notice">Admins have no allowance: they may grant whatever the server allows. Make {{ target.username }} a user first to give them one.</p>
+{% else %}
+<p>The allowance is the most {{ target.username }}'s grants can give: a grant's token gets only what both its grant and this allowance allow. Changes apply to their tokens from the next request.</p>
+<h2>Items</h2>
+{% include "_entries.html" %}
+<p>An allowance holds at most {{ max_entries }} items.</p>
+{% include "_browse.html" %}
+{% endif %}
+{% endblock %}

@@ -3,6 +3,7 @@
 - `bookstack-mcp` runs the MCP server over stdio, or over streamable HTTP with OAuth when
   `BOOKSTACK_MCP_TRANSPORT=http` (see `http_transport`).
 - `bookstack-mcp check` tests the configuration against BookStack and exits.
+- `bookstack-mcp admin create|reset-password|list` manages the accounts of the web UI.
 - `bookstack-mcp --version` prints the version.
 
 stdout carries MCP messages only: everything else, help and errors included, goes to stderr.
@@ -17,10 +18,14 @@ import itertools
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NoReturn
 
 from bookstack_mcp import __version__
+from bookstack_mcp.accounts.cli import add_admin_parser, run_admin
+from bookstack_mcp.accounts.store import Store, StoreError, inspect_store
+from bookstack_mcp.accounts.throttle import LoginThrottle
 from bookstack_mcp.client import (
     BookStackClient,
     BookStackError,
@@ -41,11 +46,13 @@ from bookstack_mcp.http_transport import (
     MCP_PATH,
     Health,
     build_auth,
+    drain_grant_writes,
     run_http,
 )
 from bookstack_mcp.logs import setup_logging
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import OLDEST_SUPPORTED_VERSION, SUPPORTED_VERSIONS, build_server
+from bookstack_mcp.ui.app import Ui, add_ui_routes, make_templates
 
 logger = logging.getLogger("bookstack_mcp")
 
@@ -87,6 +94,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print the version and exit")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("check", help="test the configuration against BookStack and exit")
+    add_admin_parser(commands)
     return parser
 
 
@@ -102,10 +110,16 @@ def main(argv: list[str] | None = None) -> NoReturn:
         sys.exit(2)
     if args.command == "check":
         sys.exit(asyncio.run(check(settings)))
+    if args.command == "admin":
+        sys.exit(asyncio.run(run_admin(args, settings)))
     setup_logging(settings.log_level)
     for notice in settings.notices:
         logger.info(notice)
-    asyncio.run(serve(settings))
+    try:
+        asyncio.run(serve(settings))
+    except StoreError as exc:
+        logger.error(f"accounts store error: {exc}")
+        sys.exit(2)
     sys.exit(0)
 
 
@@ -332,6 +346,29 @@ async def startup_scope(
 
 
 async def serve(settings: Settings) -> None:
+    """Run the server until stopped. Over HTTP with `BOOKSTACK_MCP_DB_PATH`, the accounts store
+    is opened first (a `StoreError` stops startup) and closed on the way out; grant tokens are
+    checked against it, and the web UI is served under `/admin`."""
+    if settings.transport != "http" or settings.db_path is None:
+        if settings.db_path is not None:
+            logger.warning(
+                "BOOKSTACK_MCP_DB_PATH has no effect over stdio: accounts, grant tokens and "
+                "the web UI need BOOKSTACK_MCP_TRANSPORT=http"
+            )
+        await _serve(settings, None)
+        return
+    store = await Store.open(settings.db_path)
+    try:
+        await store.prune()
+        logger.info("accounts store opened", extra={"count": len(await store.users())})
+        if await store.enabled_admins() == 0:
+            logger.warning("no admin account yet: run bookstack-mcp admin create")
+        await _serve(settings, store)
+    finally:
+        await store.close()
+
+
+async def _serve(settings: Settings, store: Store | None) -> None:
     deadline = startup_deadline()  # one limit for all of startup's reads of BookStack
     timeout = min(settings.timeout_seconds, SYSTEM_TIMEOUT_S)
     probe = _Probe()
@@ -343,8 +380,12 @@ async def serve(settings: Settings) -> None:
         if system.version_assumed and not probe.settled:
             late = functools.partial(late_system, settings, client, startup=probe)
         http = settings.transport == "http"
-        auth = build_auth(settings) if http else None
+        auth = build_auth(settings, store=store) if http else None
         mcp = build_server(settings, client, system, scope=scope, late_system=late, auth=auth)
+        if http and store is not None:
+            # The web UI under /admin: only over HTTP with the store.
+            ui = Ui(settings, store, client, scope, LoginThrottle(), make_templates())
+            add_ui_routes(mcp, ui)
         extra: dict[str, object] = {
             "version": system.version,
             "toolsets": sorted(settings.toolsets),
@@ -373,7 +414,40 @@ async def serve(settings: Settings) -> None:
         )
         async with health_client as checker:
             logger.info("starting the MCP server over streamable HTTP", extra=extra)
-            await run_http(mcp, settings, Health(checker))
+            try:
+                await run_http(mcp, settings, Health(checker))
+            finally:
+                # Before `serve` closes the store: the last uses of tokens accepted last.
+                await drain_grant_writes(auth)
+
+
+async def _check_store(settings: Settings, out: Callable[[str], None]) -> bool:
+    """Report the accounts store without creating, migrating or writing it; returns whether
+    it failed."""
+    if settings.db_path is None:
+        return False
+    try:
+        found = await asyncio.to_thread(inspect_store, settings.db_path)
+    except StoreError as exc:
+        out(f"Check failed: accounts store: {exc}")
+        return True
+    prefix = f"Accounts store: {settings.db_path}"
+    if found.state == "missing":
+        out(f"{prefix} (store file not created yet; created at startup)")
+    elif found.state == "old":
+        out(
+            f"{prefix} (schema {found.version}; this version migrates to {found.target} at startup)"
+        )
+    else:
+        ending = (
+            f"{found.admins} enabled admin(s)"
+            if found.admins
+            else "no admin: run bookstack-mcp admin create"
+        )
+        out(f"{prefix} (schema {found.version}, {found.users} users, {ending})")
+    if settings.transport == "stdio":
+        out("Warning: BOOKSTACK_MCP_DB_PATH has no effect over stdio")
+    return False
 
 
 async def check(settings: Settings) -> int:
@@ -421,10 +495,11 @@ async def check(settings: Settings) -> int:
         out(f"Warning: {warning}")
     if settings.allow_delete and scope.active:
         out(f"Warning: {ALLOW_DELETE_IGNORED}.")
+    store_failed = await _check_store(settings, out)
     failed = [status for status in shelves.values() if status.error is not None]
     for status in failed:
         out(f"Check failed: shelf {status.shelf_id} in {settings.access_variable}: {status.error}")
-    return 1 if failed else 0
+    return 1 if failed or store_failed else 0
 
 
 if __name__ == "__main__":

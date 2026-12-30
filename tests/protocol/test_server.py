@@ -27,7 +27,14 @@ from bookstack_mcp.client import BookStackClient, SystemInfo
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.content.chunk import InvalidChunkRequest
 from bookstack_mcp.editing.errors import SectionNotFound
-from bookstack_mcp.server import INSTRUCTIONS, SERVER_NAME, ToolListAnnouncer, build_server
+from bookstack_mcp.scope import Scope
+from bookstack_mcp.server import (
+    INSTRUCTIONS,
+    SERVER_NAME,
+    ToolListAnnouncer,
+    build_server,
+    scope_hidden,
+)
 from bookstack_mcp.tools import CurrentDeps, Deps, discover_tools, tool, tool_call
 from bookstack_mcp.tools.create_page import create_page
 
@@ -918,3 +925,28 @@ async def test_a_grant_with_delete_but_no_create_or_update_lists_only_the_delete
     tools = await listed(make_server(tools=ALL, grant="book:5=r"))
     assert "delete_book" not in tools
     assert "rename_book" not in tools
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"grant": "book:1=r"},
+        {"grant": "book:1=rcu,shelf:2=rd"},
+        {"scope": "book:1=write"},
+        {"grant": "book:1=rcud", "read_only": True},
+        {},
+        {"allow_delete": True},
+    ],
+)
+async def test_scope_hidden_matches_build_server_for_the_env_grant(
+    make_server: MakeServer, bookstack_client: BookStackClient, settings: dict[str, Any]
+) -> None:
+    # One rule set: the names build_server hides for its scope are scope_hidden's, apart from
+    # those the toolsets, read-only mode and the version hide.
+    specs = discover_tools()
+    every = ",".join(t.value for t in Toolset)
+    server = make_server(tools=specs, toolsets=every, version="v26.12.0", **settings)
+    scope = Scope.from_settings(make_settings(toolsets=every, **settings), bookstack_client)
+    others = {s.name for s in specs if settings.get("read_only") and s.write}
+    expected = {s.name for s in specs} - scope_hidden(specs, scope) - others
+    assert set(await listed(server)) == expected

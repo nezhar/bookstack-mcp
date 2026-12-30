@@ -514,6 +514,12 @@ class Settings(BaseSettings):
         default=(), validation_alias="BOOKSTACK_MCP_ALLOWED_HOSTS"
     )
     """Host names besides the public URL's that requests may name in their `Host` header."""
+    db_path: Path | None = Field(default=None, validation_alias="BOOKSTACK_MCP_DB_PATH")
+    """The SQLite file of accounts, grants and sessions; `None`: no web UI, no grant tokens."""
+    ui_session_minutes: int = Field(
+        default=480, ge=5, le=1440, validation_alias="BOOKSTACK_MCP_UI_SESSION_MINUTES"
+    )
+    """How long a web UI sign-in lasts."""
 
     @classmethod
     def settings_customise_sources(
@@ -765,6 +771,13 @@ class Settings(BaseSettings):
                         "a * only as a whole first label before two more, as in "
                         "*.internal.example"
                     )
+        return value
+
+    @field_validator("db_path")
+    @classmethod
+    def _check_db_path(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("must be an absolute path, such as /data/bookstack-mcp.sqlite3")
         return value
 
     @model_validator(mode="after")

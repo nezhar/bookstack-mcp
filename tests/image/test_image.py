@@ -157,6 +157,40 @@ def test_docker_healthcheck_turns_healthy() -> None:
     pytest.fail(f"the HEALTHCHECK says {status.strip()!r} after {HEALTHY_TIMEOUT_S:g} s")
 
 
+def _store_path() -> str | None:
+    """`BOOKSTACK_MCP_DB_PATH` of the running container, which only some runs set."""
+    env = docker("inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER)
+    for line in env.stdout.splitlines():
+        if line.startswith("BOOKSTACK_MCP_DB_PATH="):
+            return line.partition("=")[2]
+    return None
+
+
+def _store_path_or_skip() -> str:
+    path = _store_path()
+    if path is None:
+        pytest.skip("the container runs without BOOKSTACK_MCP_DB_PATH")
+    return path
+
+
+def test_admin_login_page_answers() -> None:
+    _store_path_or_skip()
+    response = httpx2.get(f"{SERVER_URL}/admin/login", trust_env=False, timeout=10)
+
+    assert response.status_code == 200
+    assert "content-security-policy" in response.headers
+
+
+def test_the_store_is_created_in_data() -> None:
+    path = _store_path_or_skip()
+    assert path == "/data/bookstack-mcp.sqlite3"
+
+    info = docker("exec", CONTAINER, "stat", "-c", "%u %a", path)
+
+    assert info.returncode == 0, info.stderr
+    assert info.stdout.strip() == f"{UID} 600"
+
+
 def test_image_holds_the_package_but_no_dev_tools_compilers_or_uv_cache() -> None:
     """In a fresh container of the image, as root with Docker's default capabilities, so that
     nothing is hidden by file permissions. Printed only when something is wrong: a tool found,

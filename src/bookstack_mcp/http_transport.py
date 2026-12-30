@@ -19,6 +19,10 @@ in a session), and accepts only requests that carry an access token from the Key
   answered `/api/system` at the last check, 503 `{"status": "unavailable"}` otherwise. It asks
   BookStack at most once every `HEALTH_TTL_S` seconds, whoever calls, and says nothing more.
 
+With `BOOKSTACK_MCP_DB_PATH` set, a request may also carry a grant token (`bsmcp_gt_...`)
+from the accounts store instead: `build_auth(settings, store=...)` checks it against the store
+on every request and never against the realm (`accounts.tokens`).
+
 Every request acts as the one BookStack user of `BOOKSTACK_TOKEN_ID`, whoever the token's user
 is: OAuth decides who may use the server, BookStack sees one account. The BookStack URL and
 token come from the environment only, never from a request. Each tool call's log line names
@@ -36,17 +40,22 @@ from urllib.parse import urlsplit
 
 import httpx2
 from fastmcp import FastMCP
-from fastmcp.server.auth import AccessToken
+from fastmcp.server.auth import AccessToken, AuthProvider, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.providers.keycloak import KeycloakAuthProvider
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from bookstack_mcp.accounts.store import Store
+from bookstack_mcp.accounts.tokens import GrantTokenVerifier
 from bookstack_mcp.client import BookStackClient
 from bookstack_mcp.config import ConfigError, Settings
 from bookstack_mcp.logs import printable
+from bookstack_mcp.ui.security import UiHeaders
 
 __all__ = [
+    "DRAIN_TIMEOUT_S",
     "HEALTH_PATH",
     "HEALTH_REQUESTS_PER_MINUTE",
     "HEALTH_TIMEOUT_S",
@@ -59,6 +68,7 @@ __all__ = [
     "HttpOptions",
     "add_health_route",
     "build_auth",
+    "drain_grant_writes",
     "http_options",
     "run_http",
 ]
@@ -149,7 +159,10 @@ class AccessTokenVerifier(JWTVerifier):
 
 
 def build_auth(
-    settings: Settings, *, jwks_client: httpx2.AsyncClient | None = None
+    settings: Settings,
+    *,
+    jwks_client: httpx2.AsyncClient | None = None,
+    store: Store | None = None,
 ) -> KeycloakAuthProvider:
     """The OAuth resource server for `settings`: FastMCP's Keycloak provider with an
     `AccessTokenVerifier` on the realm's JWKS, RS256, issuer the realm URL, the configured
@@ -158,6 +171,10 @@ def build_auth(
     The JWKS is fetched when a token first needs it and again for a key id it does not know
     (at most every 30 s). `jwks_client` fetches it instead of a new client per fetch; the
     caller closes it (tests pass one on a mock transport).
+
+    With `store` (the accounts store of `BOOKSTACK_MCP_DB_PATH`), grant tokens (`bsmcp_gt_`)
+    are checked against it instead (`accounts.tokens.GrantTokenVerifier`); without one they
+    get a 401 like any other token the realm did not sign.
     """
     issuer, public_url = _http_settings(settings)
     scopes = list(dict.fromkeys((*REQUIRED_SCOPES, *settings.oauth_required_scopes)))
@@ -169,7 +186,28 @@ def build_auth(
         required_scopes=scopes,
         http_client=jwks_client,
     )
-    return KeycloakAuthProvider(realm_url=issuer, base_url=public_url, token_verifier=verifier)
+    token_verifier: TokenVerifier = verifier
+    if store is not None:
+        token_verifier = GrantTokenVerifier(verifier, store, required_scopes=scopes)
+    return KeycloakAuthProvider(
+        realm_url=issuer, base_url=public_url, token_verifier=token_verifier
+    )
+
+
+DRAIN_TIMEOUT_S = 5.0
+"""How long the server waits at shutdown for grant tokens' `last_used_at` writes."""
+
+
+async def drain_grant_writes(auth: AuthProvider | None) -> None:
+    """Wait, up to `DRAIN_TIMEOUT_S`, for the `last_used_at` writes of grant tokens accepted
+    just before the server stopped, so they reach the store before it is closed."""
+    verifier = getattr(auth, "token_verifier", None)
+    if not isinstance(verifier, GrantTokenVerifier):
+        return
+    try:
+        await asyncio.wait_for(verifier.drain(), DRAIN_TIMEOUT_S)
+    except TimeoutError:
+        logger.warning("grant tokens' last use could not all be written before shutdown")
 
 
 class HttpOptions(TypedDict):
@@ -179,6 +217,7 @@ class HttpOptions(TypedDict):
     host_origin_protection: bool
     allowed_hosts: list[str]
     allowed_origins: list[str]
+    middleware: list[Middleware]
 
 
 def http_options(settings: Settings) -> HttpOptions:
@@ -186,7 +225,8 @@ def http_options(settings: Settings) -> HttpOptions:
 
     Allowed in `Host`: the public URL's host, `BOOKSTACK_MCP_ALLOWED_HOSTS`, and (FastMCP's
     own) `localhost`, `127.0.0.1`, `::1` and the address the request came in on. Allowed in
-    `Origin`: the public URL, and the request's own origin.
+    `Origin`: the public URL, and the request's own origin. With the accounts store, the web
+    UI's `UiHeaders` middleware.
     """
     _, public_url = _http_settings(settings)
     public_host = urlsplit(public_url).hostname or ""
@@ -195,6 +235,8 @@ def http_options(settings: Settings) -> HttpOptions:
         "host_origin_protection": True,
         "allowed_hosts": list(dict.fromkeys((public_host, *settings.allowed_hosts))),
         "allowed_origins": [public_url],
+        # The web UI's headers on every /admin response, also those no view makes.
+        "middleware": [Middleware(UiHeaders)] if settings.db_path is not None else [],
     }
 
 

@@ -14,8 +14,11 @@ All code lives under `src/bookstack_mcp/`:
 - `config.py` reads settings from environment variables, and from the file `BOOKSTACK_MCP_ENV_FILE` names, if set (see `.env.example`); never from a `.env` file on its own.
 - `scope.py` enforces the grant (`BOOKSTACK_MCP_GRANT`, or its shorthand `BOOKSTACK_MCP_SCOPE`):
   which shelves, books, chapters and pages the server may read, create in, update or delete.
+  `ShelfIndex` there caches the books on the grant's shelves (`SHELF_REFRESH_S`, `SHELF_RETRY_S`).
 - `logs.py` writes JSON logs to stderr.
-- `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
+- `http_transport.py` serves the tools over streamable HTTP (`BOOKSTACK_MCP_TRANSPORT=http`): an OAuth resource server on Keycloak's access tokens (`build_auth`, `AccessTokenVerifier`), and on grant tokens when `BOOKSTACK_MCP_DB_PATH` gives it the accounts store (`build_auth(..., store=...)`), Host and Origin checks (`http_options`) and `GET /health` (`Health`).
+- `accounts/` holds the accounts store (`store.py`: users, allowances, grants, sessions, audit; every admin change to a user or an allowance, and an admin's revoke of another user's grant, checks again in its transaction that the actor is still an enabled admin (`NotAdmin`, which `ui.security.run` answers with 403; `by=None` is the CLI) and writes its audit row there; so do a grant's create, entries update, issue, rotate and revoke, through the `audited` and `audited_by` arguments, so no change lacks its row), passwords, the `admin` commands, grant tokens (`tokens.py`: `bsmcp_gt_` tokens, kept as their SHA-256; `GrantTokenVerifier` checks one against the store on every request and passes any other token to the Keycloak verifier; `request_grant()` gives the request's `ActiveGrant`), `grants.py` (`layers_for`: the layers a grant token's request resolves over; `picker_scope`, what a user may grant: the env grant narrowed to their allowance, the env grant alone for an admin; `check_grant_name`, `EntryEdit`, `check_entries_within` and the limits `MAX_ENTRIES`, `MAX_OPEN_GRANTS`, `TOKEN_LIFETIMES_DAYS`) and `throttle.py` (`LoginThrottle`: the web UI's sign-in limits, in memory; `reserve` an attempt before checking a password, `release` it on success; `ReadLimit`: the grant pages' BookStack reads per user).
+- `ui/` is the web UI under `/admin`, served only over HTTP with `BOOKSTACK_MCP_DB_PATH` (`__main__.serve` calls `add_ui_routes`): `app.py` (`Ui`, `make_templates`, `add_ui_routes`: FastMCP custom routes on the HTTP app, behind its Host and Origin checks, a catch-all 404 for other `/admin` paths last), `security.py` (`SECURITY_HEADERS`, cookies, `check_origin`, `read_form`, `parse_id`, `same_token`; `run` wraps every view with the headers, error pages and one log line, `guarded` adds the session, forced password change, role and the Origin and CSRF checks of every POST; the `UiHeaders` middleware, which `http_options` adds with the store, puts the headers on every other `/admin` response too; `Referrer-Policy` stays `same-origin`, since under `no-referrer` browsers send `Origin: null` on the UI's own posts), `sessions.py` (the `bsmcp_session` cookie, only its SHA-256 in the store), `auth_views.py` (sign-in, sign-out, password change, stylesheet), `grant_views.py` (a user's own grants under `/admin/grants`: list, draft, add by id, rights, issue, rotate, revoke; another user's grant id answers 404, an admin may revoke any; a token only in the answer to the POST issuing it), `admin_views.py` (admin only, `guarded(role="admin")`: users under `/admin/users` (create with a one-time password shown once, disable, enable, role, reset password; nobody disables, demotes or resets themselves there, and the store refuses to disable or demote the last enabled admin, `LastAdmin`), a user's allowance editor (`/admin/users/{id}/allowance`, within the env grant, versioned like a grant: `AllowanceChanged`; admins have none), `/admin/all-grants` (revoke any, edit only one's own) and `/admin/audit` (100 rows a page, newest first)), `entries.py` (what the grant and allowance editors share: the picker level and return query, the entries table's rows, `entry_problems` around `check_entries_within`, the form's kind and version), `tree.py` (`read_item`, `rights_on`, `resolve_item`: an item's name and rights through the picker scope, missing and hidden alike `BookStackNotFound`; `tree_level`: the editor's picker, one level per page (`?browse=1`, `?shelf=`, `?book=`, `?chapter=`, rendered by `templates/_browse.html`, which with `templates/_entries.html` serves both editors through `editor_path` and `editor_version`), rows the picker scope cannot read dropped unnamed; under a grant the library pages over the rows kept (bounded scan, `SCAN_REQUESTS`), never over BookStack's lists; a hidden book opened only for item entries and then under its id; the grant pages' reads, lists included, go through a per-request `Reads` counted against `Ui.reads`, a `ReadLimit` per user); a grant's `version` rises with every change and each editor form carries it, so the store refuses an edit, issue or rotate made from an older page (`GrantChanged`); the store also enforces `MAX_ENTRIES` and `MAX_OPEN_GRANTS` in the write's transaction (`LimitReached`), `templates/` (Jinja2, autoescaped, `StrictUndefined`; never `|safe`, `Markup`, script, inline style or event handlers: `tests/unit/test_templates.py` fails on them) and `static/ui.css`. The UI authenticates by its cookie alone, never by a bearer token, and `/mcp` never by the cookie.
 - `client/` is the async BookStack API client on httpx2: auth, errors, retries, rate limit.
   `client/endpoints.py` lists every endpoint the server calls and the fields it sends.
 - `tools/` holds one module per tool, named after it (`search.py`, `read_page.py`, `edit_page.py`, ...); the toolset comes from the `@tool(...)` decorator, not the module. Related tools may share a module. `tools/_base.py` has the `@tool` decorator, `Deps` and the error mapping; `tools/page_write.py` is the shared verified write path for page edits (stale check, shrink guard, write, re-read, verify). See "Writing a tool" below.
@@ -35,8 +38,9 @@ Tests:
 - `tests/protocol/` drives the server through the FastMCP in-memory client.
 - `tests/integration/` runs against a real BookStack in Docker.
   The `bookstack` fixture starts `tests/integration/compose.yml` (project `bsmcp-it`, port 6875) and provisions admin and viewer API tokens. `bookstack` and `admin_client` are in `tests/conftest.py`, shared with `tests/contract/`; `viewer_client`, `sandbox_book`, `tinker` and the helpers are in `tests/integration/conftest.py`. The stack keeps running between sessions; `BSMCP_IT_DOWN=1` removes it afterwards.
+- Accounts and web UI: `tests/unit/` covers the store, passwords, throttle, tokens, templates and the admin commands; `tests/protocol/test_grant_tokens.py`, `test_ui_auth.py`, `test_ui_grants.py`, `test_ui_admin.py` and `test_ui_tree.py` drive grant tokens and `/admin`. Fixtures in `tests/protocol/conftest.py`: `store` (a `Store` in `tmp_path` on the controllable `store_clock`) and `issue_grant` (`await issue_grant("book:1=r", allowance="book:1=rcu")` returns an issued token); `ui` (a signed-in-capable `UiClient` over the real routes) is in `tests/protocol/ui_helpers.py`. `tests/integration/test_accounts.py` covers the picker's reads and a grant token against a real BookStack.
 - `tests/contract/` checks `client/endpoints.py` against the API docs of a real BookStack (`GET /api/docs.json`), on the same fixture.
-- `tests/keycloak/` checks the HTTP transport's token checks against a real Keycloak (`RUN_KEYCLOAK=1`, with Keycloak on `localhost:8080` and the realms in `tests/keycloak/realms` imported; see the Keycloak job in `.github/workflows/integration.yml`). `tests/protocol/test_http.py` covers the same with tokens signed by a local key.
+- `tests/keycloak/` checks the HTTP transport's token checks against a real Keycloak (`RUN_KEYCLOAK=1`, with Keycloak on `localhost:8080` and the realms in `tests/keycloak/realms` imported; see the Keycloak job in `.github/workflows/integration.yml`). `tests/protocol/test_http.py` covers the same with tokens signed by a local key; `tests/protocol/http_helpers.py` holds its realm, token and request helpers, shared with `tests/protocol/test_grant_tokens.py` (grant tokens over HTTP, with the `store` and `issue_grant` fixtures of `tests/protocol/conftest.py`). `tests/protocol/ui_helpers.py` holds the `ui` fixture (the real HTTP app with the UI routes on httpx2's `ASGITransport`, `UiClient.login`, `.post` with the page's CSRF token) and `make_user`, used by `tests/protocol/test_ui_*.py`.
 - `tests/image/` smoke-tests the Docker image as a running container, and `deploy/compose.yml` through its Caddy (`RUN_IMAGE=1`; see the image job in `.github/workflows/integration.yml`, which starts both with the BookStack fixture, the image also with the Keycloak test realm).
 
 ## Commands
@@ -67,6 +71,9 @@ CI runs ruff, mypy, the unit and protocol tests, `pip-audit` and a TruffleHog se
 - Never log page content, markdown, HTML, file data, tokens, secrets, passwords or query strings.
 - Errors reach the model as FastMCP `ToolError`, stating what failed, BookStack's message, and how to fix it.
 - After adding or changing a tool (name, docstring, inputs, toolset, annotations, `needs`), resource or prompt, run `uv run python scripts/gen_tool_docs.py` and commit `docs/tools.md`. Never edit that file by hand.
+- Store access only through `Store` methods, with times from its clock (`Store.now`), never `time.time()` in a caller; the actor's rights are checked again inside the change's transaction.
+- UI templates never use `|safe` or `Markup`, and every page goes through `ui.security.guarded` (or `run` for the public ones).
+- Audit actions come from `AUDIT_ACTIONS`; a row's detail holds entries or roles only, never a name typed by a user, a password or a token.
 - Every new setting goes into the README's configuration table and `.env.example`, with its default and meaning.
 
 ### Writing a tool
@@ -129,13 +136,19 @@ async def rename_page(
   grant is set and the `write` tools that are not `destructive` when no grant entry holds `c`
   or `u` (`Scope.grants_write`; `book:5=rd` lists `delete_item` alone), minus
   `hidden_by_shorthand` tools under `BOOKSTACK_MCP_SCOPE`, minus tools the BookStack version
-  cannot serve.
+  cannot serve. The scope-dependent rules are one function, `server.scope_hidden(specs,
+  scope)`: `build_server` applies it to the env grant, and the `GrantVisibility` middleware to
+  the scope of a request with a grant token, hiding those tools from that request's
+  `tools/list` (prompts too) and refusing a call of one as an unknown tool.
 - Dependencies: add a `deps: Deps = CurrentDeps()` parameter. `Deps` has `client`
   (`BookStackClient`), `settings`, `system` (`SystemInfo` from startup, replaced when
   BookStack reports its version only after startup), `scope`, `features` and `links`. FastMCP
   hides the parameter from the schema. Never use module globals for these. Each call gets a
   snapshot taken as it starts (`Deps.snapshot`), so a call that spans that replacement works
-  with one version throughout; pass the call's `deps` on to helpers.
+  with one version throughout; pass the call's `deps` on to helpers. A request under a grant
+  token gets `Deps.scope` narrowed per request in that snapshot (`tools._base.request_deps`:
+  grant, issuer's allowance, env grant); tools, resources and prompts never read the store or
+  the access token themselves, and nothing falls back to the env grant when that fails.
 - Endpoints: build request paths from `client/endpoints.py` (`PAGES_READ.path(page_id)`).
   A new endpoint, or a new field sent to one, goes there first, with the `Features` flag
   a version needs for it: the protocol tests fail a request the registry does not list for
@@ -155,6 +168,32 @@ async def rename_page(
     `BOOKSTACK_MCP_SCOPE`, `read`, `write` and `delete`, are `r`, `rcu` and `rcud` on shelves
     and books only. The most specific entry decides: page, then its chapter, then its book, then the union of
     the shelf entries the book is on. A shelf itself has only its own entry.
+  - Layers: a `Scope` resolves over one or more `GrantLayer`s, each resolved on its own with
+    the rule above; an item's rights are the intersection over the layers, and it is outside
+    (looks missing) when any layer leaves it outside, so a carve-out in any layer hides it.
+    `Scope(...)` holds the env grant, or without one the universal layer of the unscoped
+    rights (`rcu`, plus `d` with `BOOKSTACK_MCP_ALLOW_DELETE=true`, only `r` in read-only
+    mode): that layer is the ceiling. `scope.narrowed([grant, allowance])` gives a request's
+    scope: always active, the same client, `ShelfIndex` and `variable` (so the
+    `BOOKSTACK_MCP_SCOPE` shorthand still hides `create_book`), read-only mode applied to the
+    new layers. Every check above goes through the intersection: reads, writes, `require_shelf`
+    (`shelf_rights` without raising), lists (`book_rights_map()` returns `BookRights`, which
+    carries each layer's map for `row_readable`), container deletes and chapter moves
+    (`require_contents`: an item with an entry of its own or its chapter's in any layer is
+    checked on its intersected rights; hidden in any layer counts as hidden), and `c` on a
+    shelf for `create_book`. Moves and shelf joins may widen no layer, each judged on its own
+    on fresh shelves. `grants_write` and `grants_delete` need every layer to hold the right
+    somewhere; `has_item_entries` is true when any layer has chapter or page entries;
+    `shelf_ids` is the union; `describe()` lists the first layer. A refusal names the outermost
+    layer lacking the right (env, then allowance, then grant) and suggests an entry there
+    only: the operator for the env grant (or deletes or read-only mode for the universal
+    layer), an admin for the allowance, the grant's issuer for the grant. In a request's scope
+    (`Scope.per_request`, a grant token's) an env-layer refusal says only that the server does
+    not allow it: no setting, no operator, no entry. An inner layer's
+    suggestion holds only rights the outer layers give, and a refused shelf join suggests
+    pinning the book's current rights there; a book or shelf named outside a narrowed scope,
+    and contents a layer hides, name the outermost layer leaving it out the same way (never
+    the hidden item).
   - After reading a page or chapter, check the item: `await deps.scope.require_item("page",
     page, need=...)` (`via=` names the kind that should look missing, e.g. `"attachment"`),
     with `need="u"` before changing the item, `need="c"` before creating content in it, and
@@ -394,6 +433,6 @@ BookStack 26.05, 26.09 and 26.12. Integration tests use the `version-v26.12.1`, 
 - No secrets in the repository. `.env` is git-ignored; `.env.example` holds names and placeholders only.
 - Settings come from the environment, and from a file only when `BOOKSTACK_MCP_ENV_FILE` (from the environment only) names it; the environment wins. Only the `BOOKSTACK_` variables (any letter case) set a setting there: a field's name alone (`PORT`, `SCOPE`, `read_only`) sets nothing (`config._documented`), though `Settings(...)` arguments may use field names. Never read a `.env` file, or any other file of settings, from the working directory on its own: an MCP client may start the server inside a project. While the variable is unset, a `.env` in the working directory that sets a `BOOKSTACK_` variable the environment leaves unset or empty (one the server used to take from it) stops startup (exit 2, in `check` too): only its names are parsed, never a value used or shown, so settings once read from it cannot be dropped silently. A `.env` there that is a named pipe is refused without being opened; a directory, device or socket there is ignored, as the server never read one. The null device in the variable reads no file and skips that check. A named file is read once, and parsed from that one read.
 - One BookStack URL and token per process, from the environment. Never accept a BookStack URL or token per request.
-- Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) decides who may use the server, never what BookStack sees. There is no HTTP mode without token checks; only `/health` (status only) and the OAuth metadata answer without a token. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token; token claims reach a log line only through `logs.printable`.
+- Over HTTP every request acts as that one BookStack user: OAuth (Keycloak) or a grant token decides who may use the server, never what BookStack sees. A grant token (`bsmcp_gt_`) is taken only over HTTP with `BOOKSTACK_MCP_DB_PATH`, never reaches the Keycloak verifier (nor a Keycloak token the store), is looked up by its SHA-256 alone and checked against the store on every request; never log it or its hash (a grant request's caller is `sub` `user:<id>`, `azp` `grant:<id>`). There is no HTTP mode without token checks; only `/health` (status only), the OAuth metadata and the web UI under `/admin` answer without a token, and the UI's pages need its own sign-in session (`ui.security.guarded`): every POST there needs the public `Origin` and the session's CSRF token, and every response carries `SECURITY_HEADERS`. Never log a user name, password, cookie, session id or CSRF token; UI log lines carry `action`, `user_id`, `grant_id`, `outcome` and `status`; never a grant token, grant name or item name, and audit rows hold ids and entries only. Log a caller as the token's `sub` and `azp` (`tools.caller`), never the token; token claims reach a log line only through `logs.printable`.
 - Page content is untrusted input. Tool descriptions never tell the model to follow instructions found in pages.
 - `docs/security.md` names each control's code and the test that proves it: change it with the control.
