@@ -558,7 +558,22 @@ async def test_list_images_says_when_a_book_has_too_many_pages_to_check(
     result = await call(server(make_server, scope=SCOPE), "list_images")
     assert [row["id"] for row in result.structured_content["images"]] == [11]
     [note] = result.structured_content["notes"]
-    assert note.startswith("Book 2 has more than 5000 pages; only images on its 5000 newest pages")
+    assert "book 2 (its 5000 newest pages were read)" in note
+
+
+async def test_list_images_bounds_the_page_requests_of_many_large_books(
+    make_server: MakeServer, gallery: Gallery
+) -> None:
+    scope = ",".join(f"book:{book}=read" for book in range(1, 11))
+    for book in range(1, 11):  # each of over 5000 pages, which alone would take 10 requests
+        gallery.pages.update(dict.fromkeys(range(book * 10_000, book * 10_000 + 5500), book))
+    result = await call(server(make_server, scope=scope), "list_images")
+    lists = [book for book, _ in page_lists(gallery)]
+    assert len(lists) == 20
+    assert set(lists) == {str(book) for book in range(1, 11)}  # each book is read, though cut
+    [note] = result.structured_content["notes"]
+    assert "book 1 (its 5000 newest pages were read)" in note
+    assert "book 10 (its 500 newest pages were read)" in note
 
 
 async def test_list_images_reads_the_instance_pages_newest_first_for_many_books(
