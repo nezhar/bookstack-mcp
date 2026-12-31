@@ -21,9 +21,8 @@ from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
 from bookstack_mcp.tools.page_revisions import PERMISSION_HINT
 
-from .conftest import ADMIN_EMAIL, BookStackInstance, Credentials, _expect, api
+from .conftest import ADMIN_EMAIL, UPDATER_EMAIL, BookStackInstance, Credentials, _expect, api
 from .test_create_page import INITIAL_REVISION, _version
-from .test_update_page import UPDATER_EMAIL, updater  # noqa: F401 - a fixture used below
 
 pytestmark = pytest.mark.integration
 
@@ -217,7 +216,7 @@ async def test_an_author_the_page_does_not_name_is_named_from_their_revision(
     admin_client: httpx2.Client,
     sandbox_book: int,
     admin_user: dict[str, Any],
-    updater: Credentials,  # noqa: F811 - the fixture imported above
+    updater: Credentials,
 ) -> None:
     _require_revisions(admin_client)
     page = _create(admin_client, "/pages", book_id=sandbox_book, name="Shared", markdown="Admin.")

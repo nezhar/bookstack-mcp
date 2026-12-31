@@ -150,19 +150,23 @@ def refusals(
 
 
 @asynccontextmanager
-async def serve(fake: FakeBookStack, **overrides: Any) -> AsyncIterator[ASGIServer]:
+async def serve(
+    fake: FakeBookStack, *, any_scope: bool = False, **overrides: Any
+) -> AsyncIterator[ASGIServer]:
     """The HTTP app as `bookstack-mcp` builds it, on the realm `ISSUER`; the realm's keys come
-    from Keycloak."""
+    from Keycloak. With `any_scope`, its verifier asks for no scopes, so that a token without
+    them reaches the checks after that one."""
     settings = make_settings(
         transport="http", public_url=PUBLIC_URL, oauth_issuer=ISSUER, **overrides
     )
+    auth = build_auth(settings)
+    if any_scope:
+        auth.token_verifier.required_scopes = []
     registry = RegistryCheck(fake.handler)
     async with BookStackClient(
         BASE_URL, "id", "secret", transport=httpx2.MockTransport(registry)
     ) as client:
-        mcp = build_server(
-            settings, client, system_info(), tools=[list_tags], auth=build_auth(settings)
-        )
+        mcp = build_server(settings, client, system_info(), tools=[list_tags], auth=auth)
         add_health_route(mcp, Health(client))
         async with asgi_server(mcp, path=MCP_PATH, **http_options(settings)) as server:
             yield server
@@ -277,6 +281,21 @@ async def test_id_and_refresh_tokens_are_refused(refusals: Callable[[], list[str
     )
     assert refresh_reason.startswith("Token validation failed: ")
     assert "JWKS" in refresh_reason
+
+
+async def test_id_token_is_refused_for_its_type(refusals: Callable[[], list[str]]) -> None:
+    """Its missing scopes aside, an ID token is refused as no access token."""
+    id_token = str(keycloak_tokens()["id_token"])
+
+    async with serve(FakeBookStack(), any_scope=True) as server:
+        response = await initialize(server, id_token)
+
+    assert response.status_code == 401
+    [reason] = refusals()
+    assert reason == (
+        f"Bearer token rejected for client {AGENT}: not an access token (typ 'ID', "
+        "expected 'Bearer')"
+    )
 
 
 async def test_token_without_a_required_scope_is_refused(

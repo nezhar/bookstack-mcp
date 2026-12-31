@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -18,23 +17,10 @@ from bookstack_mcp.server import build_server
 from bookstack_mcp.tools.create_page import NAME_MAX_CHARS
 from bookstack_mcp.tools.update_page import DEFAULT_CHANGELOG, update_page
 
-from .conftest import BookStackInstance, Credentials, _expect, _provision_token, api
+from .conftest import BookStackInstance, Credentials, _expect, api
 from .test_create_page import _has_changelog, _revision_summary
 
 pytestmark = pytest.mark.integration
-
-# A role that may update pages but not change the page editor ("editor-change").
-UPDATER = Credentials("bsmcp-it-updater-00000000000000", "bsmcp-it-updater-secret-0000000")
-UPDATER_EMAIL = "updater@example.test"
-UPDATER_ROLE = "MCP Updater without editor-change"
-UPDATER_PERMISSIONS = [
-    "access-api",
-    "bookshelf-view-all",
-    "book-view-all",
-    "chapter-view-all",
-    "page-view-all",
-    "page-update-all",
-]
 
 
 async def _server(bookstack: BookStackInstance, creds: Credentials) -> AsyncIterator[FastMCP[Any]]:
@@ -53,29 +39,6 @@ async def _server(bookstack: BookStackInstance, creds: Credentials) -> AsyncIter
 async def server(bookstack: BookStackInstance) -> AsyncIterator[FastMCP[Any]]:
     async for built in _server(bookstack, bookstack.admin):
         yield built
-
-
-@pytest.fixture(scope="module")
-def updater(admin_client: httpx2.Client) -> Credentials:
-    """A user whose role may update pages but lacks "editor-change", with an API token."""
-    roles = api(admin_client, "GET", "/roles", params={"filter[display_name]": UPDATER_ROLE})
-    found = _expect(roles, 200)["data"]
-    if found:
-        role_id = found[0]["id"]
-    else:
-        body = {"display_name": UPDATER_ROLE, "permissions": UPDATER_PERMISSIONS}
-        role_id = _expect(api(admin_client, "POST", "/roles", json=body), 200)["id"]
-    users = api(admin_client, "GET", "/users", params={"filter[email]": UPDATER_EMAIL})
-    if not _expect(users, 200)["data"]:
-        body = {
-            "name": "MCP Updater",
-            "email": UPDATER_EMAIL,
-            "password": secrets.token_urlsafe(18),
-            "roles": [role_id],
-        }
-        _expect(api(admin_client, "POST", "/users", json=body), 200)
-    _provision_token(UPDATER_EMAIL, UPDATER)
-    return UPDATER
 
 
 @pytest.fixture

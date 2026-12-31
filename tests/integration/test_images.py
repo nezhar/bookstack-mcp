@@ -6,7 +6,7 @@ import base64
 import struct
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -358,6 +358,25 @@ async def test_scope_reads(bookstack: BookStackInstance, library: Library) -> No
     for answer in (outside, outside_list, scoped, named):
         assert SECRET not in str(answer)
     assert inside == RED
+
+
+async def test_images_on_another_users_draft_are_left_out(
+    bookstack: BookStackInstance, library: Library, tinker: Callable[[str], str]
+) -> None:
+    # BookStack shows a draft page only to the user who made it, and its images to nobody else.
+    output = tinker(
+        f"$page = \\BookStack\\Entities\\Models\\Page::query()->findOrFail({library.read_page});"
+        "$page->draft = true; $page->created_by = \\BookStack\\Users\\Models\\User::query()"
+        "->where('email', '=', 'viewer@example.test')->firstOrFail()->id;"
+        "$page->owned_by = $page->created_by; $page->save(); echo 'drafted';"
+    )
+    assert "drafted" in output
+    async with _mcp(bookstack) as plain:
+        everything = await call(plain, "list_images", count=100)
+    async with _mcp(bookstack, scope=library.scope) as mcp:
+        scoped = await call(mcp, "list_images", count=100)
+    assert library.read_image not in {i["id"] for i in everything["images"]}
+    assert (scoped["images"], scoped["total"]) == ([], 0)
 
 
 async def test_scope_writes(

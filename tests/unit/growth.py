@@ -16,6 +16,8 @@ from collections.abc import Callable
 BASE_SECONDS = 0.002  # long enough to measure well, short enough to stay in the cache
 GROWTH = 8
 ALLOWED = 24  # times longer, for input GROWTH times as large
+ATTEMPTS = 8  # rounds of runs
+PAUSE_S = 0.1  # before the second round, and as much more before each later one
 
 
 def seconds[T](check: Callable[[T], object], data: T) -> float:
@@ -49,16 +51,19 @@ def assert_linear[T](
             size *= 2
             small = make(size)
         large = make(size * GROWTH)
-        # A run can be slow on a busy machine; one of a few attempts within bounds will do.
-        ratios = []
-        for _ in range(5):
-            ratio = seconds(check, large) / max(fastest(check, small), 1e-9)
-            if ratio < ALLOWED:
+        # Other work on the machine only ever adds to a run's time, so the fastest of all runs
+        # so far is the best measure of each size; more runs bring both closer to the truth.
+        # The runs come in rounds apart, so that one slow spell does not hold them all.
+        fast_small = fast_large = float("inf")
+        for attempt in range(ATTEMPTS):
+            time.sleep(PAUSE_S * attempt)
+            fast_small = min(fast_small, fastest(check, small))
+            fast_large = min(fast_large, seconds(check, large))
+            if fast_large < ALLOWED * fast_small:
                 return
-            ratios.append(ratio)
         raise AssertionError(
-            f"input {GROWTH} times as large ({size} to {size * GROWTH}) took at least "
-            f"{min(ratios):.0f} times as long, not about {GROWTH}"
+            f"input {GROWTH} times as large ({size} to {size * GROWTH}) took "
+            f"{fast_large / max(fast_small, 1e-9):.0f} times as long, not about {GROWTH}"
         )
     finally:
         gc.enable()
