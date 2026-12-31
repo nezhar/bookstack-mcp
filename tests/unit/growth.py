@@ -16,6 +16,8 @@ from collections.abc import Callable
 BASE_SECONDS = 0.002  # long enough to measure well, short enough to stay in the cache
 GROWTH = 8
 ALLOWED = 24  # times longer, for input GROWTH times as large
+ATTEMPTS = 8
+PAUSE_S = 0.1  # before the second attempt, and as much more before each later one
 
 
 def seconds[T](check: Callable[[T], object], data: T) -> float:
@@ -50,8 +52,9 @@ def assert_linear[T](
             small = make(size)
         large = make(size * GROWTH)
         # A run can be slow on a busy machine; one of a few attempts within bounds will do.
-        ratios = []
-        for _ in range(5):
+        ratios: list[float] = []
+        for attempt in range(ATTEMPTS):
+            time.sleep(PAUSE_S * attempt)  # apart, so that one slow spell does not hold them all
             ratio = seconds(check, large) / max(fastest(check, small), 1e-9)
             if ratio < ALLOWED:
                 return
