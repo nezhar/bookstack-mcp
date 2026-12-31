@@ -69,6 +69,25 @@ jobs:
           uv export --locked --format requirements-txt --no-hashes > /tmp/req.txt
           uv run pip-audit -r /tmp/req.txt
 
+  windows:
+    name: Env file on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+
+      - name: Install dependencies
+        run: uv sync
+
+      # What Windows does otherwise: the null device (`nul`), and a `.env` that is no file.
+      - name: Tests (settings and env files)
+        run: uv run pytest tests/unit/test_config.py tests/unit/test_fastmcp_env_file.py
+
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest
