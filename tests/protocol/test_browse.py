@@ -10,8 +10,9 @@ import pytest
 from fastmcp import Client
 
 from bookstack_mcp.client import BookStackClient
+from bookstack_mcp.client.http import escape_like
 from bookstack_mcp.server import build_server
-from bookstack_mcp.tools.browse import browse, escape_like
+from bookstack_mcp.tools.browse import browse
 
 from .conftest import (
     BASE_URL,

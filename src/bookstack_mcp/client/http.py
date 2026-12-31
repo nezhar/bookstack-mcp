@@ -185,6 +185,11 @@ def encode_params(params: Mapping[str, ParamValue] | None) -> dict[str, str]:
     return {k: encode_value(v) for k, v in params.items() if v is not None}
 
 
+def escape_like(term: str) -> str:
+    """Escape `term` for a SQL LIKE pattern: backslash, `%` and `_` get a backslash."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def list_params(
     *,
     count: int | None = None,

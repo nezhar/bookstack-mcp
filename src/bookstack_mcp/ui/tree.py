@@ -32,11 +32,14 @@ __all__ = [
     "TooManyReads",
     "TreeLevel",
     "TreeRow",
+    "item_name",
     "level_query",
+    "positive_id",
     "read_item",
     "resolve_item",
     "rights_on",
     "tree_level",
+    "tree_row",
 ]
 
 NAME_MAX = 200
@@ -60,7 +63,8 @@ Read = Callable[[GrantKind, int], Awaitable[Mapping[str, Any]]]
 """Reads an item from BookStack (`read_item`, or a caller's counted and cached version)."""
 
 
-def _name(item: Mapping[str, Any]) -> str:
+def item_name(item: Mapping[str, Any]) -> str:
+    """The item's name, cut to `NAME_MAX` characters; empty without one."""
     name = item.get("name")
     return name[:NAME_MAX] if isinstance(name, str) else ""
 
@@ -115,7 +119,7 @@ async def resolve_item(
         rights = await rights_on(scope, kind, item_id, item)
         if rights is None:
             raise not_found(kind)
-    return _name(item), rights
+    return item_name(item), rights
 
 
 class TooManyReads(Exception):
@@ -148,10 +152,20 @@ class Reads:
             raise found
         return found
 
-    async def list_page(self, path: str, *, offset: int, count: int = PAGE_SIZE) -> ListPage:
-        """One page of list `path`, `count` rows sorted by name."""
+    async def list_page(
+        self,
+        path: str,
+        *,
+        offset: int,
+        count: int = PAGE_SIZE,
+        sort: str = "name",
+        filters: Mapping[str, str | bool] | None = None,
+    ) -> ListPage:
+        """One page of list `path`: `count` rows matching `filters`, by `sort`."""
         self._spend()
-        return await self._client.list_page(path, count=count, offset=offset, sort="name")
+        return await self._client.list_page(
+            path, count=count, offset=offset, sort=sort, filters=filters
+        )
 
 
 @dataclass(frozen=True)
@@ -211,16 +225,16 @@ def _dicts(value: object) -> list[dict[str, Any]]:
     return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
-def _id(value: object) -> int | None:
+def positive_id(value: object) -> int | None:
     """A positive integer id (never a boolean), else `None`."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _row_id(row: Mapping[str, Any]) -> int | None:
-    return _id(row.get("id"))
+    return positive_id(row.get("id"))
 
 
-async def _row(
+async def tree_row(
     scope: Scope, kind: GrantKind, row: Mapping[str, Any], item: Mapping[str, Any] | None = None
 ) -> TreeRow | None:
     """`row` as a `TreeRow`, `None` when the scope cannot read it (or it is a draft)."""
@@ -230,7 +244,7 @@ async def _row(
     rights = await rights_on(scope, kind, item_id, item if item is not None else row)
     if rights is None:
         return None
-    return TreeRow(kind, item_id, _name(row), format_rights(rights), kind != "page")
+    return TreeRow(kind, item_id, item_name(row), format_rights(rights), kind != "page")
 
 
 async def _own_rows(
@@ -278,7 +292,7 @@ async def _scan(
     for _ in range(SCAN_REQUESTS):
         listed = await reads.list_page(path, offset=read, count=MAX_COUNT)
         for raw in listed.data:
-            if (row := await _row(scope, kind, raw, {})) is not None:
+            if (row := await tree_row(scope, kind, raw, {})) is not None:
                 rows.append(row)
         read += len(listed.data)
         # The end is a short page, never BookStack's total, which counts hidden rows.
@@ -339,7 +353,7 @@ async def _root(
             if len(listed.data) >= PAGE_SIZE:
                 full.append(_LIST_NAMES[kind])
             for raw in listed.data:
-                if (row := await _row(scope, kind, raw, {})) is not None:
+                if (row := await tree_row(scope, kind, raw, {})) is not None:
                     rows.append(row)
         if full:
             more = offset + PAGE_SIZE
@@ -361,9 +375,9 @@ async def _shelf(scope: Scope, reads: Reads, shelf_id: int) -> TreeLevel:
     scope.require_shelf(shelf_id)  # before reading: a hidden shelf is not read
     shelf = await reads("shelf", shelf_id)
     rows = [
-        row for raw in _dicts(shelf.get("books")) if (row := await _row(scope, "book", raw, {}))
+        row for raw in _dicts(shelf.get("books")) if (row := await tree_row(scope, "book", raw, {}))
     ]
-    return TreeLevel(f"Shelf {_name(shelf)}", rows, level_query(shelf=shelf_id), ROOT_QUERY)
+    return TreeLevel(f"Shelf {item_name(shelf)}", rows, level_query(shelf=shelf_id), ROOT_QUERY)
 
 
 async def _book(scope: Scope, reads: Reads, book_id: int) -> TreeLevel:
@@ -376,21 +390,21 @@ async def _book(scope: Scope, reads: Reads, book_id: int) -> TreeLevel:
         kind = raw.get("type")
         if kind == "chapter":
             chapter = {**raw, "book_id": book_id}
-            if (row := await _row(scope, "chapter", chapter)) is not None:
+            if (row := await tree_row(scope, "chapter", chapter)) is not None:
                 rows.append(row)
                 continue
             # A chapter the scope hides may hold pages with their own entry: list those here.
             for page in _dicts(raw.get("pages")):
                 item = {**page, "book_id": book_id, "chapter_id": raw.get("id")}
-                if (row := await _row(scope, "page", item)) is not None:
+                if (row := await tree_row(scope, "page", item)) is not None:
                     rows.append(row)
         elif kind == "page":
             item = {"chapter_id": 0, **raw, "book_id": book_id}
-            if (row := await _row(scope, "page", item)) is not None:
+            if (row := await tree_row(scope, "page", item)) is not None:
                 rows.append(row)
     if rights is None and not rows:
         raise not_found("book")  # as a missing book: the scope reads nothing in it
-    title = f"Book {_name(book)}" if rights is not None else f"Book {book_id}"
+    title = f"Book {item_name(book)}" if rights is not None else f"Book {book_id}"
     return TreeLevel(title, rows, level_query(book=book_id), ROOT_QUERY)
 
 
@@ -402,11 +416,15 @@ async def _chapter(scope: Scope, reads: Reads, chapter_id: int) -> TreeLevel:
     rows = [
         row
         for raw in _dicts(chapter.get("pages"))
-        if (row := await _row(scope, "page", {**raw, "book_id": book_id, "chapter_id": chapter_id}))
+        if (
+            row := await tree_row(
+                scope, "page", {**raw, "book_id": book_id, "chapter_id": chapter_id}
+            )
+        )
     ]
-    book = _id(book_id)
+    book = positive_id(book_id)
     up = level_query(book=book) if book is not None else ROOT_QUERY
-    return TreeLevel(f"Chapter {_name(chapter)}", rows, level_query(chapter=chapter_id), up)
+    return TreeLevel(f"Chapter {item_name(chapter)}", rows, level_query(chapter=chapter_id), up)
 
 
 async def tree_level(

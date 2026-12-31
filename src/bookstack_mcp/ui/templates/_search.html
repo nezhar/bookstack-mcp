@@ -1,0 +1,98 @@
+{% from "_ui.html" import icon, note, rights_badges %}
+<section class="card scroll-mt-4" id="search">
+<div class="card-head">
+<h2>Search BookStack</h2>
+<p class="hint">Finds items by a part of their name. Only what you may grant is listed.</p>
+</div>
+<form method="get" action="{{ editor_path }}#search" class="card-body space-y-4">
+<input type="hidden" name="search" value="1">
+<div>
+<label class="label" for="search-q">Name contains</label>
+<input class="field" type="search" id="search-q" name="q" value="{{ search.term }}" maxlength="{{ term_max }}" autocomplete="off">
+</div>
+<fieldset>
+<legend class="label">Type</legend>
+<div class="flex flex-wrap gap-x-5 gap-y-2">
+{% for value, label in kinds %}
+<label class="inline-flex cursor-pointer items-center gap-2"><input type="checkbox" name="type" value="{{ value }}"{% if value in search.kinds %} checked{% endif %}>{{ label }}</label>
+{% endfor %}
+</div>
+</fieldset>
+<div class="flex flex-wrap items-end gap-3">
+{% for name, dir, text, key, descending in [("sort", "dir", "Sort by", search.sort, search.descending), ("then", "then_dir", "Then by", search.then, search.then_descending)] %}
+<div>
+<label class="label" for="search-{{ name }}">{{ text }}</label>
+<div class="flex gap-2">
+<select class="field" id="search-{{ name }}" name="{{ name }}">
+{% for value, label in sorts.items() %}
+<option value="{{ value }}"{% if value == key %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+<select class="field" name="{{ dir }}" aria-label="{{ text }}: order">
+<option value="asc">Ascending</option>
+<option value="desc"{% if descending %} selected{% endif %}>Descending</option>
+</select>
+</div>
+</div>
+{% endfor %}
+<div>
+<label class="label" for="search-show">Show</label>
+<select class="field" id="search-show" name="show">
+{% for count in shown %}
+<option value="{{ count }}"{% if count == search.show %} selected{% endif %}>{{ count }}</option>
+{% endfor %}
+</select>
+</div>
+<button type="submit" class="btn btn-primary">Search</button>
+</div>
+</form>
+{% if search_message %}
+<div class="px-5 pb-4">{% call note("error") %}{{ search_message }}{% endcall %}</div>
+{% elif found %}
+{% if found.notes %}
+<div class="space-y-2 px-5 pb-4">
+{% for text in found.notes %}
+{% call note("warn") %}{{ text }}{% endcall %}
+{% endfor %}
+</div>
+{% endif %}
+{% if found.rows %}
+<div class="relative overflow-x-auto border-t border-line">
+<table class="table">
+<thead>
+<tr><th scope="col">Item</th><th scope="col">Name</th><th scope="col">In book</th>{% for key in found.dates %}<th scope="col">{{ sorts[key] }}</th>{% endfor %}<th scope="col">You may grant</th><th scope="col"><span class="sr-only">Add</span></th></tr>
+</thead>
+<tbody>
+{% for item in found.rows %}
+{% set row = item.row %}
+<tr>
+<td class="whitespace-nowrap"><span class="badge">{{ row.kind | capitalize }} {{ row.id }}</span></td>
+<td class="min-w-40 wrap-anywhere">{% if row.opens %}<a class="link" href="{{ editor_path }}?{{ row.query }}#browse">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td>
+<td class="hint min-w-32 wrap-anywhere">{% if item.book_id is not none %}{{ item.book or "Book " ~ item.book_id }}{% endif %}</td>
+{% for key in found.dates %}
+<td class="hint whitespace-nowrap">{{ (item.updated if key == "updated" else item.created)[:10] }}</td>
+{% endfor %}
+<td>{{ rights_badges(row.rights) }}</td>
+<td class="text-right">{% if (row.kind ~ ":" ~ row.id) in added %}<span class="badge badge-ok">Added</span>{% else %}<form method="post" action="{{ editor_path }}/add">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="version" value="{{ editor_version }}">
+<input type="hidden" name="kind" value="{{ row.kind }}">
+<input type="hidden" name="id" value="{{ row.id }}">
+<input type="hidden" name="at" value="{{ found.search.query }}">
+<button type="submit" class="btn btn-small" aria-label="Add {{ row.kind }} {{ row.id }}">Add</button>
+</form>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+<div class="flex flex-wrap items-center gap-3 border-t border-line px-5 py-3">
+<p class="hint mr-auto">{{ found.first }} to {{ found.first + found.rows | length - 1 }} of {{ found.count }}{% if found.notes %} found so far{% endif %}</p>
+{% if found.previous is not none %}<a class="btn" href="{{ editor_path }}?{{ found.previous }}#search">{{ icon("back") }}Previous</a>{% endif %}
+{% if found.next is not none %}<a class="btn" href="{{ editor_path }}?{{ found.next }}#search">Next{{ icon("next") }}</a>{% endif %}
+</div>
+{% else %}
+<p class="hint border-t border-line px-5 py-8 text-center">No item you may grant matches.</p>
+{% endif %}
+{% endif %}
+</section>

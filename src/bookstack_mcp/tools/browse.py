@@ -18,6 +18,7 @@ from bookstack_mcp.client.endpoints import (
     SHELVES_LIST,
     SHELVES_READ,
 )
+from bookstack_mcp.client.http import escape_like
 from bookstack_mcp.config import Rights, Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
 from bookstack_mcp.tools._parents import chapter_url
@@ -30,7 +31,6 @@ __all__ = [
     "Tag",
     "browse",
     "browse_book",
-    "escape_like",
 ]
 
 
@@ -101,11 +101,6 @@ async def _both[A, B](first: Coroutine[Any, Any, A], second: Coroutine[Any, Any,
     except BaseExceptionGroup as failed:
         raise failed.exceptions[0] from None
     return one.result(), two.result()
-
-
-def escape_like(term: str) -> str:
-    """Escape `term` for a SQL LIKE pattern: backslash, `%` and `_` get a backslash."""
-    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _item(raw: dict[str, Any], url: str, *, with_updated: bool = False) -> BrowseItem:

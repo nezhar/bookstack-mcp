@@ -8,10 +8,9 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from bookstack_mcp.client.endpoints import TAGS_LIST_NAMES, TAGS_LIST_VALUES
-from bookstack_mcp.client.http import list_params
+from bookstack_mcp.client.http import escape_like, list_params
 from bookstack_mcp.config import Toolset
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.browse import escape_like
 
 
 class TagName(BaseModel):

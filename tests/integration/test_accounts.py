@@ -25,7 +25,8 @@ from bookstack_mcp.http_transport import MCP_PATH, build_auth, http_options
 from bookstack_mcp.scope import Scope
 from bookstack_mcp.server import build_server
 from bookstack_mcp.tools import discover_tools
-from bookstack_mcp.ui.tree import resolve_item, tree_level
+from bookstack_mcp.ui.search import Search, search_items
+from bookstack_mcp.ui.tree import Reads, resolve_item, tree_level
 
 from .conftest import BookStackInstance, _expect, api
 
@@ -74,6 +75,46 @@ async def real_client(bookstack: BookStackInstance) -> AsyncIterator[BookStackCl
 
 
 # -- the picker ---------------------------------------------------------------------------
+
+
+async def test_the_search_finds_what_the_scope_reads(
+    bookstack: BookStackInstance, admin_client: httpx2.Client, sandbox_book: int
+) -> None:
+    """BookStack's name filter, sorts and dates, and an escaped `%` and `_`."""
+    word = uuid.uuid4().hex[:8]
+    names = {name: f"{word} {name}" for name in ("Alpha 5%_x", "beta 5%_x", "carved 5%_x", "50 ax")}
+    items = {
+        name: create(admin_client, "/pages", book_id=sandbox_book, name=full, markdown="Text.")
+        for name, full in names.items()
+    }
+    chapter = create(
+        admin_client, "/chapters", book_id=sandbox_book, name=f"In {word.upper()} 5%_x"
+    )
+    book_name = _expect(api(admin_client, "GET", f"/books/{sandbox_book}"), 200)["name"]
+    entries = parse_grant(f"book:{sandbox_book}=r,page:{items['carved 5%_x']}=")
+
+    async with real_client(bookstack) as client:
+        scope = Scope(entries, client)
+        every = await search_items(scope, Search(term=word), Reads(client))
+        escaped = await search_items(
+            scope, Search(term="5%_x", sort="name", descending=True), Reads(client)
+        )
+        for sort in ("updated", "created"):
+            newest = await search_items(
+                scope, Search(term=word, sort=sort, descending=True), Reads(client)
+            )
+            dates = [getattr(found, sort) for found in newest.rows]
+            assert len(dates) == 4 and all(dates) and dates == sorted(dates, reverse=True)
+
+    assert [(found.row.kind, found.row.id) for found in every.rows] == [
+        ("chapter", chapter),
+        ("page", items["50 ax"]),
+        ("page", items["Alpha 5%_x"]),
+        ("page", items["beta 5%_x"]),
+    ]
+    assert {found.book for found in every.rows} == {book_name}
+    ours = [found.row.id for found in escaped.rows if word in found.row.name.casefold()]
+    assert ours == [chapter, items["beta 5%_x"], items["Alpha 5%_x"]]
 
 
 async def test_picker_levels_show_what_the_scope_reads(

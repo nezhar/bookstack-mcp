@@ -28,12 +28,12 @@
 </table>
 </div>
 <div class="flex flex-wrap items-center justify-between gap-4 border-t border-line px-5 py-4 sm:flex-nowrap">
-<p class="hint">Create means creating inside the item. Create, update and delete include read. An item with no right ticked is hidden, with whatever inside it has no entry of its own.</p>
+<p class="hint">Create means creating inside the item. Create, update and delete include read. An item with no right ticked is hidden, with whatever inside it has no entry of its own.{% if entries | map(attribute="kind") | unique | list | length > 1 %} An item listed here has its own rights only: those of a shelf, book or chapter around it do not apply to it as well.{% endif %}</p>
 <button type="submit" class="btn btn-primary">Save rights</button>
 </div>
 </form>
 {% else %}
-<p class="hint card-body py-8 text-center">No items yet. Add one by its id, or from the library below.</p>
+<p class="hint card-body py-8 text-center">No items yet. Add one by its id, or with the search or the library below.</p>
 {% endif %}
 <form method="post" action="{{ editor_path }}/add" class="flex flex-wrap items-end gap-3 border-t border-line px-5 py-4">
 <input type="hidden" name="csrf" value="{{ csrf }}">

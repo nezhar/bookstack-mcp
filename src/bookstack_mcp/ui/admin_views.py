@@ -50,13 +50,14 @@ from bookstack_mcp.ui.entries import (
     NOT_GRANTABLE,
     TOO_MANY_READS,
     UNREADABLE,
+    Shown,
     back_query,
-    browse_level,
     entry_problems,
     entry_rows,
     form_kind,
     form_version,
-    query_level,
+    picker_view,
+    query_shown,
     reads_for,
 )
 from bookstack_mcp.ui.grant_views import ALL_GRANTS_PATH
@@ -68,7 +69,7 @@ from bookstack_mcp.ui.security import (
     redirect,
     render,
 )
-from bookstack_mcp.ui.tree import TooManyReads, TreeLevel, resolve_item
+from bookstack_mcp.ui.tree import TooManyReads, resolve_item
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -203,13 +204,14 @@ async def _allowance_page(
     target: User,
     *,
     messages: Sequence[str] = (),
-    browse: dict[str, int] | None = None,
+    shown: Shown | None = None,
 ) -> Response:
     record = await ui.store.allowance_record(target.id)
-    level: TreeLevel | None = None
-    browse_message: str | None = None
-    if browse is not None and target.role == "user":
-        level, browse_message = await browse_level(ui, signed.user.id, ui.env_scope, browse)
+
+    async def scope() -> Scope:
+        return ui.env_scope
+
+    picker = await picker_view(ui, signed.user.id, scope, shown if target.role == "user" else None)
     return render(
         ui,
         "allowance.html",
@@ -220,8 +222,7 @@ async def _allowance_page(
         kinds=[(kind, KIND_NAMES[kind]) for kind in GRANT_KINDS],
         max_entries=MAX_ENTRIES,
         messages=list(messages),
-        level=level,
-        browse_message=browse_message,
+        **picker,
         added={entry_key(entry.kind, entry.id) for entry in record.entries},
         editor_path=_allowance_path(target.id),
         editor_version=record.version,
@@ -388,7 +389,7 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
 
     async def allowance(request: Request, signed: Signed) -> Response:
         target = await _target(ui, request)
-        return await _allowance_page(ui, signed, target, browse=query_level(request))
+        return await _allowance_page(ui, signed, target, shown=query_shown(request))
 
     async def allowance_add(request: Request, signed: Signed) -> Response:
         return await _allowance_add(ui, request, signed)

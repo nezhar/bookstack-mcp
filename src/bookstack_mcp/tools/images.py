@@ -31,7 +31,7 @@ from bookstack_mcp.client.endpoints import (
     PAGES_LIST,
     PAGES_READ,
 )
-from bookstack_mcp.client.http import ParamValue
+from bookstack_mcp.client.http import ParamValue, escape_like
 from bookstack_mcp.config import Right, Rights, Toolset
 from bookstack_mcp.fetch.guarded import (
     IMAGE_TYPES,
@@ -42,7 +42,6 @@ from bookstack_mcp.fetch.guarded import (
 )
 from bookstack_mcp.scope import SCAN_MAX_REQUESTS, not_found
 from bookstack_mcp.tools import CurrentDeps, Deps, tool
-from bookstack_mcp.tools.browse import escape_like
 
 DEFAULT_MAX_BYTES = 5_000_000
 MAX_BYTES_LIMIT = 10_000_000
