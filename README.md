@@ -283,8 +283,9 @@ inspect logs with `docker compose logs`, and test the BookStack credentials with
 Stop the stack with `docker compose down`. After changing exported settings or `.env`, run
 `docker compose up -d` again.
 
-For the three BookStack settings and `BOOKSTACK_MCP_PUBLIC_URL`, exports take precedence over
-`.env`. Compose passes additional `.env` settings into the container; to pass another exported
+For the three BookStack settings, `BOOKSTACK_MCP_PUBLIC_URL` and `BOOKSTACK_MCP_TOOLSETS`, exports
+take precedence over `.env`. Creating chapters and books needs
+`BOOKSTACK_MCP_TOOLSETS=core,structure`. Compose passes additional `.env` settings into the container; to pass another exported
 setting, add an explicit mapping under its `environment`. A `BOOKSTACK_MCP_OAUTH_ISSUER` left in
 `.env` turns the built-in sign-in off, so remove it. The server does not read the host's `.env`
 file itself.

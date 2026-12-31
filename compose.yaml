@@ -28,6 +28,8 @@ services:
       # Browsers take every name under .localhost for this machine, and OAuth clients allow
       # plain http for it; compose.vibepod.yaml gives the name to containers too.
       BOOKSTACK_MCP_PUBLIC_URL: ${BOOKSTACK_MCP_PUBLIC_URL:-http://bookstack-mcp.localhost:8000}
+      # Which tools the server offers; core,structure adds creating chapters and books.
+      BOOKSTACK_MCP_TOOLSETS: ${BOOKSTACK_MCP_TOOLSETS:-core}
       # Turns on the web UI at /admin and sign-in with its accounts. Create the first admin with:
       # docker compose run --rm bookstack-mcp admin create --username alice
       BOOKSTACK_MCP_DB_PATH: /data/bookstack-mcp.sqlite3
