@@ -233,7 +233,7 @@ async def export(
         started = time.monotonic()
         exported = await _download(deps, kind, id, format, item.url)
         await _check_unchanged(deps, kind, checked)
-        if format == "html" and kind != "page" and checked and isinstance(exported, str):
+        if kind != "page" and checked and isinstance(exported, str):
             await asyncio.to_thread(_check_shown, exported, kind, checked)
 
     def result(**fields: Any) -> ExportResult:
