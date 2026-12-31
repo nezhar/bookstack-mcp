@@ -1398,3 +1398,20 @@ async def test_connect_timeout_is_not_marked_as_timed_out() -> None:
         with pytest.raises(BookStackUnavailable) as raised:
             await client.get_json("/pages/1")
     assert raised.value.timed_out is False
+
+
+async def test_a_queue_emptied_by_cancels_keeps_nothing() -> None:
+    fake = GatedTime()
+    bucket = TokenBucket(60, burst=1, clock=fake.clock, sleep=fake.sleep)
+    for _ in range(20):  # requests sent already, fewer than are dropped on their own
+        slot = bucket._book(None)
+        assert slot is not None
+        bucket.use(slot)
+    waiting = [asyncio.create_task(bucket.reserve()) for _ in range(30)]
+    await asyncio.sleep(0)
+    for task in waiting:
+        task.cancel()
+    await ended(*waiting)
+    kept = (bucket._times, bucket._undo, bucket._kept, bucket._waiters)
+    assert [len(each) for each in kept] == [0, 0, 0, 0] and bucket._head == 0
+    assert bucket._taken.total == bucket._held.total == bucket._waiting.total == 0

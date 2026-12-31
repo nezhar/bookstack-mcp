@@ -536,6 +536,15 @@ class TokenBucket:
             self._kept.pop()
             self._taken.pop()
             self._held.pop()
+        if self._head == len(self._times):
+            self._clear()
+
+    def _clear(self) -> None:
+        """Drop the used places and the numbers no longer waiting: the queue is empty, so
+        nothing refers to them."""
+        self._head = 0
+        self._times, self._undo, self._kept, self._waiters = [], [], [], []
+        self._taken, self._held, self._waiting, self._asleep = (_Marks() for _ in range(4))
 
     def _wake_first(self, place: int, end: int) -> None:
         """Wake the first request asleep in the places from ``place`` up to ``end``, if it
