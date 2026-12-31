@@ -290,6 +290,18 @@ async def test_list_survives_failed_name_lookups(
     assert "read_page_revision names the author" in note
 
 
+async def test_list_sends_a_name_lookup_once(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/7", PAGE)
+    fake_bookstack.add("GET", "/api/revisions", {"data": [row(33, 4, author=5)], "total": 1})
+    fake_bookstack.add("GET", "/api/revisions/33", {"error": {"message": "down"}}, 503)
+    async with Client(server(make_server)) as mcp:
+        out = await call(mcp, "list_page_revisions", page_id=7)
+    assert out["revisions"][0]["author"] is None
+    assert paths(fake_bookstack).count("/api/revisions/33") == 1
+
+
 async def test_list_drops_rows_of_other_pages(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
