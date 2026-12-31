@@ -15,7 +15,7 @@ issuing, rotating and revoking a grant's token.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -43,13 +43,14 @@ from bookstack_mcp.ui.entries import (
     NOT_GRANTABLE,
     TOO_MANY_READS,
     UNREADABLE,
+    Shown,
     back_query,
-    browse_level,
     entry_problems,
     entry_rows,
     form_kind,
     form_version,
-    query_level,
+    picker_view,
+    query_shown,
     reads_for,
 )
 from bookstack_mcp.ui.security import (
@@ -61,7 +62,7 @@ from bookstack_mcp.ui.security import (
     redirect,
     render,
 )
-from bookstack_mcp.ui.tree import TooManyReads, TreeLevel, resolve_item
+from bookstack_mcp.ui.tree import TooManyReads, resolve_item
 
 if TYPE_CHECKING:
     from bookstack_mcp.ui.app import Ui
@@ -131,17 +132,18 @@ async def _list(ui: Ui, signed: Signed, *, message: str | None = None, name: str
     )
 
 
-async def _browse(
-    ui: Ui, signed: Signed, level: dict[str, int]
-) -> tuple[TreeLevel | None, str | None]:
-    """The picker level through the user's picker scope, or why it cannot be shown. A user's
-    root also lists the chapters and pages their allowance names by their own entry."""
+async def _picker(ui: Ui, signed: Signed, shown: Shown | None) -> dict[str, Any]:
+    """The search and picker panels through the user's picker scope. A user's library also
+    lists the chapters and pages their allowance names by their own entry."""
     user = signed.user
-    scope = await picker_scope(ui.env_scope, ui.store, user)
+
+    async def scope() -> Scope:
+        return await picker_scope(ui.env_scope, ui.store, user)
+
     own: Sequence[GrantEntry] = ()
-    if user.role != "admin":
+    if shown is not None and user.role != "admin":
         own, _labels = await ui.store.allowance(user.id)
-    return await browse_level(ui, user.id, scope, level, own=own)
+    return await picker_view(ui, user.id, scope, shown, own=own)
 
 
 async def _editor(
@@ -150,12 +152,9 @@ async def _editor(
     grant: Grant,
     *,
     messages: Sequence[str] = (),
-    browse: dict[str, int] | None = None,
+    shown: Shown | None = None,
 ) -> Response:
-    level: TreeLevel | None = None
-    browse_message: str | None = None
-    if browse is not None and grant.revoked_at is None:
-        level, browse_message = await _browse(ui, signed, browse)
+    picker = await _picker(ui, signed, shown if grant.revoked_at is None else None)
     return render(
         ui,
         "grant.html",
@@ -169,8 +168,7 @@ async def _editor(
         default_lifetime=DEFAULT_LIFETIME_DAYS,
         max_entries=MAX_ENTRIES,
         messages=list(messages),
-        level=level,
-        browse_message=browse_message,
+        **picker,
         added={entry_key(entry.kind, entry.id) for entry in grant.entries},
         editor_path=_grant_path(grant.id),
         editor_version=grant.version,
@@ -371,7 +369,7 @@ def routes(ui: Ui) -> list[tuple[str, list[str], Endpoint]]:
 
     async def editor(request: Request, signed: Signed) -> Response:
         grant = await _grant(ui, request, signed)
-        return await _editor(ui, signed, grant, browse=query_level(request))
+        return await _editor(ui, signed, grant, shown=query_shown(request))
 
     async def add(request: Request, signed: Signed) -> Response:
         return await _add(ui, request, signed)

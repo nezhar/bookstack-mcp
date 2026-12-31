@@ -20,12 +20,12 @@ from bookstack_mcp.accounts.grants import GRANT_KINDS, check_entries_within, ent
 from bookstack_mcp.client import BookStackError, BookStackNotFound
 from bookstack_mcp.config import GrantEntry, GrantKind, Rights
 from bookstack_mcp.scope import GrantLayer, Scope
+from bookstack_mcp.ui.search import SHOWN, SORTS, TERM_MAX, Search, parse_search, search_items
 from bookstack_mcp.ui.security import Signed, parse_id
 from bookstack_mcp.ui.tree import (
     PAGE_SIZE,
     Reads,
     TooManyReads,
-    TreeLevel,
     level_query,
     rights_on,
     tree_level,
@@ -40,15 +40,17 @@ __all__ = [
     "NOT_GRANTABLE",
     "TOO_MANY_READS",
     "UNREADABLE",
+    "Shown",
     "back_query",
-    "browse_level",
     "detail",
     "entry_problems",
     "entry_rows",
     "form_kind",
     "form_version",
     "parse_level",
-    "query_level",
+    "parse_shown",
+    "picker_view",
+    "query_shown",
     "reads_for",
 ]
 
@@ -60,9 +62,12 @@ TOO_MANY_READS = (
 )
 BROWSE_TOO_MANY_READS = (
     "Too many BookStack reads from your editor pages in the last minute. "
-    "Wait a minute and browse again."
+    "Wait a minute and try again."
 )
 KIND_NAMES = {"shelf": "Shelf", "book": "Book", "chapter": "Chapter", "page": "Page"}
+Shown = dict[str, int] | Search
+"""What the editor's query asks to show: a picker level (`tree_level`'s arguments) or a search."""
+
 _LEVEL_KINDS = ("shelf", "book", "chapter")
 _OFFSET_MAX = 1_000_000
 
@@ -93,19 +98,34 @@ def parse_level(params: Mapping[str, Sequence[str]]) -> dict[str, int] | None:
     return {"offset": offset}
 
 
-def query_level(request: Request) -> dict[str, int] | None:
+def parse_shown(params: Mapping[str, Sequence[str]]) -> Shown | None:
+    """The search (`parse_search`) or picker level (`parse_level`) a query names, if any;
+    `HTTPException(400)` for a malformed one."""
+    try:
+        search = parse_search(params)
+    except ValueError:
+        raise HTTPException(400) from None
+    return search if search is not None else parse_level(params)
+
+
+def query_shown(request: Request) -> Shown | None:
     params = request.query_params
-    return parse_level({key: params.getlist(key) for key in params})
+    return parse_shown({key: params.getlist(key) for key in params})
 
 
 def back_query(signed: Signed) -> str:
-    """Where an add from the picker returns to: the level in the form field `at` (`shelf=3`),
-    rebuilt from its numbers; empty when it names none or is malformed."""
+    """Where an add from the picker or a search returns to: what the form field `at` names
+    (`shelf=3`), rebuilt from its checked values; empty when it names nothing or is
+    malformed."""
     try:
-        level = parse_level(parse_qs(signed.form.get("at", ""), keep_blank_values=True))
-    except HTTPException:
+        shown = parse_shown(parse_qs(signed.form.get("at", ""), keep_blank_values=True))
+    except (HTTPException, ValueError):
         return ""
-    return f"?{level_query(**level)}#browse" if level is not None else ""
+    if shown is None:
+        return ""
+    if isinstance(shown, Search):
+        return f"?{shown.query}#search"
+    return f"?{level_query(**shown)}#browse"
 
 
 def form_version(signed: Signed, *, zero: bool = False) -> int:
@@ -146,27 +166,47 @@ def entry_rows(entries: Sequence[GrantEntry], labels: Mapping[str, str]) -> list
     ]
 
 
-async def browse_level(
+async def picker_view(
     ui: Ui,
     user_id: int,
-    scope: Scope,
-    level: dict[str, int],
+    scope: Callable[[], Awaitable[Scope]],
+    shown: Shown | None,
     *,
     own: Sequence[GrantEntry] = (),
-) -> tuple[TreeLevel | None, str | None]:
-    """The picker level through `scope`, read on `user_id`'s read limit, or why it cannot be
-    shown. `own`: entries whose items the root lists too (a user's allowance)."""
+) -> dict[str, Any]:
+    """What `_search.html` and `_browse.html` render: the search or picker level `shown` asks
+    for, through `scope` (built only when needed) and on `user_id`'s read limit, or why it
+    cannot be shown. `own`: entries whose items the root lists too (a user's allowance)."""
+    search = shown if isinstance(shown, Search) else Search()
+    view: dict[str, Any] = {
+        "search": search,
+        "sorts": SORTS,
+        "shown": SHOWN,
+        "term_max": TERM_MAX,
+        "found": None,
+        "search_message": None,
+        "level": None,
+        "browse_message": None,
+    }
+    if shown is None:
+        return view
+    reads = reads_for(ui, user_id)
     try:
-        found = await tree_level(
-            ui.client, scope, **level, own_entries=own, reads=reads_for(ui, user_id)
-        )
+        if isinstance(shown, Search):
+            view["found"] = await search_items(await scope(), search, reads)
+        else:
+            view["level"] = await tree_level(
+                ui.client, await scope(), **shown, own_entries=own, reads=reads
+            )
+        return view
     except BookStackNotFound:
-        return None, NOT_GRANTABLE
+        message = NOT_GRANTABLE
     except TooManyReads:
-        return None, BROWSE_TOO_MANY_READS
+        message = BROWSE_TOO_MANY_READS
     except BookStackError:
-        return None, UNREADABLE
-    return found, None
+        message = UNREADABLE
+    view["search_message" if isinstance(shown, Search) else "browse_message"] = message
+    return view
 
 
 async def entry_problems(
