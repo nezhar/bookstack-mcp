@@ -1170,6 +1170,23 @@ def test_chained_html_edit_lost_in_an_id_after_a_value_with_a_lt_is_unverified(v
     assert not verify(lost, "html", checks).verified
 
 
+@pytest.mark.parametrize("value", ["<", "a < b", "</", "<!", "<?", "<1", "a <b", "</b"])
+def test_chained_html_edit_lost_that_writes_a_value_with_a_lt_is_unverified(value: str) -> None:
+    before = '<p id="bkmrk-ab">Text</p><p id="bkmrk-end">end</p>'
+    edits = [
+        Edit('<p id="bkmrk-ab">', f'<p data-a="{value}" id="bkmrk-ab">'),
+        Edit('mrk-ab">', 'mrk-abQ">'),
+        Edit("mrk-abQ", "x"),
+    ]
+    after = apply_edits(before, edits).text
+    checks = checks_for_edits(before, after, edits, "html")
+    assert verify(after, "html", checks).verified
+    stored = after.replace(f'"{value}"', f'"{value.replace("<", "&lt;")}"')  # libxml2's form
+    assert verify(stored, "html", checks).verified
+    lost = apply_edits(before, edits[1:]).text  # the first edit was not stored
+    assert not verify(lost, "html", checks).verified
+
+
 # libxml2 makes an attribute of a name with a quote right after it: up to 2.13 without the
 # quote, from 2.14 with it.
 @pytest.mark.parametrize("stored_as", ["gamma", 'gamma=""', 'gamma"', 'gamma"=""'])
