@@ -520,7 +520,8 @@ def test_env_file_path_may_start_with_the_home_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (tmp_path / "bookstack.env").write_text(FILE_SETTINGS, encoding="utf-8")
-    monkeypatch.setenv("HOME", str(tmp_path))
+    for variable in ("HOME", "USERPROFILE"):  # the second on Windows
+        monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setenv("BOOKSTACK_MCP_ENV_FILE", "~/bookstack.env")
     assert Settings.load().env_file == tmp_path / "bookstack.env"
 
@@ -777,7 +778,7 @@ def test_http_transport_needs_a_public_url_and_a_way_to_sign_in(
     monkeypatch.setenv("BOOKSTACK_MCP_OAUTH_ISSUER", "https://keycloak.example.com/realms/team")
     assert Settings.load().transport == "http"
     monkeypatch.delenv("BOOKSTACK_MCP_OAUTH_ISSUER")
-    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", "/data/store.sqlite3")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(Path("/data/store.sqlite3").absolute()))
     assert Settings.load().oauth_issuer is None
 
 
@@ -791,7 +792,7 @@ def test_keycloak_settings_without_an_issuer_are_refused(
     """They would do nothing, and whoever set them expects a check that is not made."""
     monkeypatch.setenv("BOOKSTACK_MCP_TRANSPORT", "http")
     monkeypatch.setenv("BOOKSTACK_MCP_PUBLIC_URL", "https://mcp.example.com")
-    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", "/data/store.sqlite3")
+    monkeypatch.setenv("BOOKSTACK_MCP_DB_PATH", str(Path("/data/store.sqlite3").absolute()))
     monkeypatch.setenv(var, "x")
     error = load_error()
     assert var in error and "BOOKSTACK_MCP_OAUTH_ISSUER" in error
