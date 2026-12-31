@@ -9,6 +9,7 @@ import logging
 import tracemalloc
 from collections.abc import Callable
 from datetime import UTC, datetime
+from http.cookiejar import CookieJar
 from typing import Any
 
 import httpx2
@@ -21,8 +22,14 @@ from bookstack_mcp.client import (
     BookStackError,
     BookStackNotFound,
     BookStackResponseTooLarge,
+    BookStackServerError,
 )
-from bookstack_mcp.client.http import MAX_JSON_BYTES, MAX_SMALL_JSON_BYTES, list_params
+from bookstack_mcp.client.http import (
+    MAX_JSON_BYTES,
+    MAX_SMALL_JSON_BYTES,
+    _NoCookies,
+    list_params,
+)
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
@@ -82,7 +89,29 @@ async def test_keeps_no_cookies() -> None:
         for path in ("/no-such-route", "/pages/1"):
             with pytest.raises(BookStackNotFound):
                 await client.get_json(path)
+        assert list(client._http.cookies.jar) == []
     assert [r.headers.get("Cookie") for r in rec.requests] == [None, None]
+
+
+async def test_reads_no_set_cookie_header() -> None:
+    policy = _NoCookies()
+    seen: list[object] = []
+    policy.set_ok = lambda cookie, request: bool(seen.append(cookie))  # type: ignore[method-assign]
+    jar = CookieJar(policy=policy)
+    response = httpx2.Response(
+        200, headers={"Set-Cookie": "a=b; path=/"}, request=httpx2.Request("GET", "https://h/")
+    )
+    httpx2.Cookies(jar).extract_cookies(response)
+    assert seen == [] and list(jar) == []
+
+
+async def test_a_best_effort_read_is_sent_once_with_its_timeout() -> None:
+    rec = Recorder(httpx2.Response(503, text="down"))
+    async with make_client(rec) as client:
+        with pytest.raises(BookStackServerError):
+            await client.get_json("/pages/1", timeout=5.0, retry=False)
+    [request] = rec.requests
+    assert request.extensions["timeout"]["read"] == 5.0
 
 
 def test_repr_hides_token() -> None:

@@ -30,6 +30,9 @@ COUNT_MAX = 100
 AUTHOR_LOOKUPS_MAX = 5
 """Most revisions `list_page_revisions` reads to name authors the page does not name."""
 
+AUTHOR_LOOKUP_TIMEOUT_S = 5.0
+"""How long one such read may take. It is sent once: the list does without the name."""
+
 REVISION_NOT_FOUND = "The requested resource could not be found."
 """BookStack's message for a revision id it does not find (Eloquent's `ModelNotFoundException`)."""
 
@@ -243,7 +246,9 @@ async def _author_names(
             first.setdefault(author, row["id"])
     for author, revision_id in list(first.items())[:AUTHOR_LOOKUPS_MAX]:
         try:
-            revision = await deps.client.get_json(REVISIONS_READ.path(revision_id))
+            revision = await deps.client.get_json(
+                REVISIONS_READ.path(revision_id), timeout=AUTHOR_LOOKUP_TIMEOUT_S, retry=False
+            )
         except BookStackNotFound:
             continue
         except BookStackError:

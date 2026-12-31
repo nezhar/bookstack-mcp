@@ -52,8 +52,11 @@ MAX_NAME_CHARS = 180
 BOOKS_READ_ONE_BY_ONE = SCAN_MAX_REQUESTS
 """Most books in the grant whose pages `list_images` reads book by book. A book of up to 500
 pages takes one request, so a grant of such books costs no more than one read of the
-instance's page list; a larger book takes up to `SCAN_MAX_REQUESTS`, so the pages of 10 large
-books take up to 100 requests, and the images up to 10 more."""
+instance's page list."""
+BOOK_PAGES_REQUESTS = BOOKS_READ_ONE_BY_ONE + SCAN_MAX_REQUESTS
+"""Most requests for the pages of all those books together: one for each book, and as many as
+one list may take for the further pages of large ones. The images take up to
+`SCAN_MAX_REQUESTS` more."""
 
 URL_COLUMN_CHARS = 191
 """How long an image's stored `url` may be: BookStack makes its string columns 191 characters
@@ -205,8 +208,9 @@ async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[in
     """The ids of the pages the grant may read, and notes on what a bound left unchecked.
 
     Without chapter or page entries, up to `BOOKS_READ_ONE_BY_ONE` books are read one at a
-    time (`filter[book_id]`), so pages outside the grant take no part in the bound, each book
-    bounded on its own, at up to `SCAN_MAX_REQUESTS` requests; for more, the instance's page
+    time (`filter[book_id]`), so pages outside the grant take no part in the bound: up to
+    `SCAN_MAX_REQUESTS` requests for a book and `BOOK_PAGES_REQUESTS` for all, one of them
+    kept for each book still to come; for more books, the instance's page
     list is read and filtered, at up to `SCAN_MAX_REQUESTS` requests in all. Each list is
     read newest first, so a bound leaves out the oldest pages.
     """
@@ -216,20 +220,27 @@ async def _scoped_pages(deps: Deps, books: Mapping[int, Rights]) -> tuple[set[in
     if not deps.scope.has_item_entries and not readable:
         return page_ids, notes
     if not deps.scope.has_item_entries and len(readable) <= BOOKS_READ_ONE_BY_ONE:
-        for book_id in sorted(readable):
+        left = BOOK_PAGES_REQUESTS
+        cut: list[str] = []
+        for waiting, book_id in zip(
+            range(len(readable) - 1, -1, -1), sorted(readable), strict=True
+        ):
             pages = await deps.scope.scan_list(
                 PAGES_LIST.path(),
                 keep=_in_book(book_id),
                 sort="-id",
                 filters={"book_id": book_id},
+                max_requests=min(SCAN_MAX_REQUESTS, left - waiting),
             )
+            left -= pages.requests
             page_ids |= {i for row in pages.rows if (i := _id(row.get("id"))) is not None}
             if not pages.complete:
-                notes.append(
-                    f"Book {book_id} has more than {pages.read} pages; only images on its "
-                    f"{pages.read} newest pages were checked, so images on its older pages are "
-                    "not listed, and the total counts only those found. Use page_id for one page."
-                )
+                cut.append(f"book {book_id} (its {pages.read} newest pages were read)")
+        if cut:
+            notes.append(
+                f"Not every page was checked in {', '.join(cut)}: images on older pages there are "
+                "not listed, and the total counts only those found. Use page_id for one page."
+            )
         return page_ids, notes
     pages = await deps.scope.scan_list(
         PAGES_LIST.path(),

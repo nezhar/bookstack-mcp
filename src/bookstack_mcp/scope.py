@@ -166,6 +166,8 @@ class ScanResult:
     rows: list[dict[str, Any]]
     complete: bool
     read: int = 0
+    requests: int = 0
+    """How many requests reading it took."""
 
 
 def _id(value: object) -> int | None:
@@ -1383,25 +1385,26 @@ class Scope:
         keep: Callable[[dict[str, Any]], bool],
         sort: str | None = None,
         filters: Mapping[str, ParamValue] | None = None,
+        max_requests: int = SCAN_MAX_REQUESTS,
     ) -> ScanResult:
         """Read the list endpoint `path` 500 rows at a time and keep the rows `keep` accepts.
 
         For lists BookStack cannot filter by book: the tool filters, then pages the kept rows
-        itself. Stops at the end of the list or after `SCAN_MAX_REQUESTS` requests; then
+        itself. Stops at the end of the list or after `max_requests` requests; then
         `complete` is false, and the tool must say in a note what was left unchecked.
         """
         rows: list[dict[str, Any]] = []
         read = 0
-        for _ in range(SCAN_MAX_REQUESTS):
+        for sent in range(1, max_requests + 1):
             page = await self._client.list_page(
                 path, count=MAX_COUNT, offset=read, sort=sort, filters=filters
             )
             rows += [row for row in page.data if keep(row)]
             read += len(page.data)
             if len(page.data) < MAX_COUNT or read >= page.total:
-                return ScanResult(rows, complete=True, read=read)
+                return ScanResult(rows, complete=True, read=read, requests=sent)
         logger.warning(
             "stopped reading a list for the grant; later items are left out",
             extra={"path": path, "count": read},
         )
-        return ScanResult(rows, complete=False, read=read)
+        return ScanResult(rows, complete=False, read=read, requests=max_requests)

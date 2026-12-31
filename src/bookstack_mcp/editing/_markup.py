@@ -189,14 +189,14 @@ _BLANK = r"[ \t\n\r]"
 # or none, and maybe the slash of an empty element.
 _PLAIN_TAG = re.compile(
     rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
-    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?)*{_BLANK}*/?>"
 )
 # One where names without a value may have quotes right after them, as a cut through a value
 # leaves them (`<p gamma">`). Every libxml2 makes an attribute of such a name: up to 2.13
 # without the quotes, from 2.14 with them.
 _STRAY_QUOTE_TAG = re.compile(
     rf"<[A-Za-z][A-Za-z0-9]*(?:{_BLANK}+[A-Za-z_:][A-Za-z0-9_:.-]*"
-    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"<]*\"|'[^'<]*'|[^\s\"'=<>`]+)"
+    rf"(?:{_BLANK}*={_BLANK}*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+)"
     rf"|[\"']+(?={_BLANK}|/?>)(?!{_BLANK}*=))?)*{_BLANK}*/?>"
 )
 # A start tag up to its id, where libxml2 reads that id as it is written: a name, then

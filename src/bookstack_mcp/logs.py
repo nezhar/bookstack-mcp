@@ -80,6 +80,10 @@ _QUIET_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2", "uvicorn")
 # FastMCP installs its own (rich) handler on this logger; we route it through ours instead.
 _FASTMCP_LOGGER = "fastmcp"
 
+_ESCAPED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+"""Unicode categories a log line holds only as escapes: controls, format characters such as
+bidirectional overrides, lone surrogates, line and paragraph separators."""
+
 _request_id: ContextVar[str | None] = ContextVar("bookstack_mcp_request_id", default=None)
 
 
@@ -128,7 +132,18 @@ class JsonFormatter(logging.Formatter):
             exc = record.exc_info[1]
             # Type only: exception messages can carry URLs with query strings or page text.
             entry["exc_type"] = type(exc).__name__
-        return json.dumps(entry, default=str, ensure_ascii=False)
+        return _escaped(json.dumps(entry, default=str, ensure_ascii=False))
+
+
+def _escaped(line: str) -> str:
+    """`line`, one JSON object, with the characters that could make it look like more than one
+    line or hide what it says as JSON escapes: whatever a library logs, a reader sees them."""
+    if line.isascii() and "\x7f" not in line:
+        return line
+    return "".join(
+        json.dumps(ch)[1:-1] if ch == "\x7f" or unicodedata.category(ch) in _ESCAPED else ch
+        for ch in line
+    ).replace("\x7f", "\\u007f")
 
 
 def printable(text: str, limit: int = 200) -> str:

@@ -222,7 +222,7 @@ class _NoCookies(CookiePolicy):
     unknown `/api/...` path reaches BookStack's web routes, whose answer starts a session for a
     guest, so one such request would turn every later call into a guest's."""
 
-    netscape = True
+    netscape = False  # with both kinds off, the jar parses no `Set-Cookie`
     rfc2965 = False
     hide_cookie2 = True
 
@@ -335,6 +335,7 @@ class BookStackClient:
         max_bytes: int | None = None,
         timeout: float | None = None,
         resend_slow: bool = True,
+        retry: bool = True,
     ) -> RawResponse:
         """Send a request and return the response, or raise a ``BookStackError``.
 
@@ -352,7 +353,8 @@ class BookStackClient:
         (``_json_ceiling``), past which a ``BookStackError`` says so. ``timeout`` replaces the
         client's timeout for this request, retries included. With ``resend_slow=False`` a
         request that timed out after it was sent, or got a 504 from a proxy, is not sent again:
-        BookStack may still be working on it, as on a large export.
+        BookStack may still be working on it, as on a large export. With ``retry=False`` it is
+        sent once, however it fails.
         """
         api_path = _api_path(path)
         json_ceiling = self._json_ceiling(method, api_path)
@@ -382,7 +384,7 @@ class BookStackClient:
                     timeout=attempt_timeout,
                 )
             except BookStackError as error:
-                if not resend_slow and _slow(error):
+                if not retry or (not resend_slow and _slow(error)):
                     raise
                 delay = self._retry.delay(method, error, attempt, spent_s())
                 if delay is None or not _rewind_files(files, file_positions):
@@ -490,8 +492,21 @@ class BookStackClient:
 
     # JSON.
 
-    async def get_json(self, path: str, params: Mapping[str, ParamValue] | None = None) -> Any:
-        return _json(await self._request("GET", path, params=encode_params(params)))
+    async def get_json(
+        self,
+        path: str,
+        params: Mapping[str, ParamValue] | None = None,
+        *,
+        timeout: float | None = None,
+        retry: bool = True,
+    ) -> Any:
+        """``timeout`` replaces the client's timeout for this request; ``retry=False`` sends it
+        once, for a read the caller can do without."""
+        return _json(
+            await self._request(
+                "GET", path, params=encode_params(params), timeout=timeout, retry=retry
+            )
+        )
 
     async def post_json(self, path: str, body: Any) -> Any:
         return _json(await self._request("POST", path, json=body))
