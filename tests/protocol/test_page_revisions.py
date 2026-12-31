@@ -456,6 +456,21 @@ async def test_read_checks_the_page_of_the_revision_it_reads(
     assert "{{@12}}" not in text
 
 
+async def test_read_of_a_revision_deleted_after_the_list_looks_missing(
+    make_server: MakeServer, fake_bookstack: FakeBookStack
+) -> None:
+    fake_bookstack.add("GET", "/api/pages/7", PAGE)
+    fake_bookstack.add("GET", "/api/revisions", store(row(30, 2)))
+    fake_bookstack.add("GET", "/api/revisions/30", MODEL_NOT_FOUND, 404)
+    async with Client(server(make_server)) as mcp:
+        deleted = await error(mcp, "read_page_revision", page_id=7, revision_id=30)
+        assert paths(fake_bookstack)[-1] == "/api/revisions/30"
+        fake_bookstack.add("GET", "/api/revisions", store())
+        missing = await error(mcp, "read_page_revision", page_id=7, revision_id=30)
+    assert deleted == missing
+    assert "Revision 30 is not a revision of page 7" in deleted
+
+
 async def test_read_of_a_page_outside_the_scope_looks_missing(
     make_server: MakeServer, fake_bookstack: FakeBookStack
 ) -> None:
