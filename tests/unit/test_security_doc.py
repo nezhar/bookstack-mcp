@@ -33,6 +33,48 @@ def _test_names(path: Path) -> set[str]:
     }
 
 
+def _defined(path: Path) -> set[str]:
+    """What `path` defines, dotted from the top of the module: classes, functions and assigned
+    names, `Class.method`, `Class.field` and what methods assign on `self`; methods and fields
+    also without their class. A note may also name a parameter, an argument given by name or a
+    string, such as a variable's name. For a file that is not Python, each word in it."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix != ".py":
+        return set(re.findall(r"[A-Za-z_]\w*", text))
+    names: set[str] = set()
+
+    def targets(node: ast.AST) -> list[ast.expr]:
+        if isinstance(node, ast.Assign):
+            return node.targets
+        return [node.target] if isinstance(node, ast.AnnAssign | ast.TypeAlias) else []
+
+    def visit(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                names.add(prefix + node.name)
+                visit(node.body, f"{prefix}{node.name}.")
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                names.add(prefix + node.name)
+                for inner in ast.walk(node):
+                    for target in targets(inner):
+                        if isinstance(target, ast.Attribute) and prefix:
+                            names.add(prefix + target.attr)
+            elif isinstance(node, ast.If | ast.Try):
+                visit([*node.body, *node.orelse], prefix)
+            else:
+                names.update(prefix + t.id for t in targets(node) if isinstance(t, ast.Name))
+
+    tree = ast.parse(text)
+    visit(tree.body, "")
+    names |= {name.rsplit(".", 1)[-1] for name in names}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg | ast.keyword) and node.arg:
+            names.add(node.arg)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.add(node.value)
+    return names
+
+
 def test_every_cited_test_exists() -> None:
     cited = sorted(set(_TEST.findall(_doc())))
     assert len(cited) > 100
@@ -55,25 +97,26 @@ def test_every_cited_file_exists() -> None:
     assert missing == []
 
 
-def test_every_symbol_a_code_line_names_is_in_its_file() -> None:
-    # On a Code line, `path`, `name`, `Class.method`; `path`, ...: each name in the file before
-    # it, up to the next `;`. A name with no file before it is looked up in all of src/.
-    sources = [path.read_text(encoding="utf-8") for path in (ROOT / "src").rglob("*.py")]
+def test_every_symbol_a_code_line_names_is_defined_in_its_file() -> None:
+    # On a Code line, `path`, `name`, `Class.method`; `path`, ...: each name defined in the file
+    # before it, up to the next `;`. A name with no file before it is looked up in all of src/.
+    sources = set[str]().union(*(_defined(path) for path in (ROOT / "src").rglob("*.py")))
     checked, missing = 0, []
     for line in _CODE_LINE.findall(_doc()):
         for segment in line.split(";"):
-            texts = sources
+            defined = sources
             for item in _TICKED.findall(segment):
                 if _PATH.fullmatch(item):
                     if (ROOT / item).is_file():
-                        texts = [(ROOT / item).read_text(encoding="utf-8")]
+                        defined = _defined(ROOT / item)
                     continue
                 symbol = _SYMBOL.fullmatch(item)
                 if symbol is None:
                     continue  # code in a note, such as `mcp.disable(tags={"write"})`
-                parts = symbol.group(1).split(".")
+                if "." in symbol.group(1) and symbol.group(1)[0].islower():
+                    continue  # a call in a note, such as `mcp.disable(...)`
                 checked += 1
-                if not any(all(re.search(rf"\b{p}\b", text) for p in parts) for text in texts):
-                    missing.append(symbol.group(1))
+                if symbol.group(1) not in defined:
+                    missing.append(f"{symbol.group(1)} ({segment.strip()[:60]!r})")
     assert checked > 50
     assert missing == []
