@@ -28,6 +28,7 @@ def test_compose_resolves_bookstack_settings_from_exports_or_dotenv(
         "BOOKSTACK_URL": "https://bookstack.example.test",
         "BOOKSTACK_TOKEN_ID": "test-only-id",
         "BOOKSTACK_TOKEN_SECRET": "test-only-secret",
+        "BOOKSTACK_MCP_TOOLSETS": "core,structure",
     }
     # Do not read real host settings or credentials during config validation.
     env = {"PATH": os.defpath, "HOME": str(Path.home())}
@@ -66,6 +67,7 @@ def test_local_compose_is_one_service_with_built_in_sign_in() -> None:
     assert env["BOOKSTACK_MCP_PUBLIC_URL"] == (
         "${BOOKSTACK_MCP_PUBLIC_URL:-http://bookstack-mcp.localhost:8000}"
     )
+    assert env["BOOKSTACK_MCP_TOOLSETS"] == "${BOOKSTACK_MCP_TOOLSETS:-core}"
     for name in ("BOOKSTACK_URL", "BOOKSTACK_TOKEN_ID", "BOOKSTACK_TOKEN_SECRET"):
         assert env[name] == f"${{{name}:?Set {name}}}"
     assert server["env_file"] == [{"path": ".env", "required": False}]
