@@ -113,3 +113,26 @@ def test_printable_drops_what_could_split_or_hide_a_line(text: str, kept: str) -
 
 def test_printable_cuts_after_dropping() -> None:
     assert printable("\n" * 10 + "x" * 300, limit=200) == "x" * 200
+
+
+@pytest.mark.parametrize(
+    "ch", ["\x7f", "\x85", "\u2028", "\u2029", "\u202e", "\u200b", "\ufeff", "\U000e0001", "\ud800"]
+)
+def test_escapes_what_could_split_or_hide_a_line_of_any_logger(
+    capsys: pytest.CaptureFixture[str], ch: str
+) -> None:
+    setup_logging("INFO")
+    logging.getLogger("fastmcp.server.auth").warning("client %s refused", f"a{ch}b")
+    logging.getLogger("bookstack_mcp").info("caller", extra={"azp": f"a{ch}b"})
+    out = capsys.readouterr().err
+    assert ch not in out
+    lines = out.splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["msg"] == f"client a{ch}b refused"
+    assert json.loads(lines[1])["azp"] == f"a{ch}b"
+
+
+def test_keeps_other_scripts_readable(capsys: pytest.CaptureFixture[str]) -> None:
+    setup_logging("INFO")
+    logging.getLogger("bookstack_mcp").info("Größe 日本 \U0001f600")
+    assert "Größe 日本 \U0001f600" in capsys.readouterr().err
